@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tasknexus-plugin-ai"
+version = "1.0.0"
+description = "TaskNexus AI chat, model groups, and project MCP server configuration plugin"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.0.0",
+    "google-genai>=1.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tasknexus_ai*"]
