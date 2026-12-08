@@ -1,60 +1,118 @@
 import { useQuery } from '@tanstack/react-query'
-import { http, streamSse } from '@tasknexus/plugin-sdk'
+import { http } from '@tasknexus/plugin-sdk'
 
-export type ChatSession = {
-  id: number
-  user: number
-  project_id: number | null
-  model_group: string | null
-  model: string | null
-  title: string
-  source: string
-  created_at: string
-  updated_at: string
+export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'timeout'
+
+export const finishedRunStatuses: ReadonlySet<string> = new Set([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'timeout',
+])
+
+export function isRunFinished(status: string | null | undefined) {
+  return Boolean(status && finishedRunStatuses.has(status))
 }
 
-export type ChatHistoryMessage = {
-  id: number
-  role: string
-  content: string
-  created_at: string
+export type AgentInfo = {
+  id: string
+  name: string
+  provider: string
+  provider_display_name: string
+  icon: string
+  available: boolean
+  unavailable_reason: string
+  default_model: string
+  available_models: string[]
+  supports_native_session: boolean
+  supports_model_override: boolean
 }
-
-export type ChatModel = { name: string; enabled?: boolean }
-
-export type ChatModelGroup = { title: string; enabled?: boolean; models?: ChatModel[] }
 
 export type ChatProject = {
   id: number
   name: string
-  model_groups?: ChatModelGroup[]
+  default_agent_id: string
+  agents: AgentInfo[]
 }
 
-export type ChatToolCall = { name: string; arguments: Record<string, unknown> }
-
-export type ChatToolResult = { name: string; content: string }
-
-export type ChatStreamEvent =
-  | { type: 'message'; role: string; content: string }
-  | { type: 'tool_call'; calls: ChatToolCall[]; status: string }
-  | { type: 'tool_result'; results: ChatToolResult[] }
-  | { type: 'done'; session_id: number; session_title: string }
-  | { type: 'error'; error: string }
-
-export type ChatCompletionPayload = {
-  session_id: number | null
-  project_id: number
-  model_group: string
+export type ChatSession = {
+  id: number
+  project_id: number | null
+  agent_id: string
+  provider: string
+  title: string
+  source: string
   model: string
-  messages: Array<{ role: string; content: string }>
+  native_session_id: string
+  working_dir: string
+  legacy: boolean
+  active_run_id: number | null
+  external_session_key: string
+  created_at: string
+  updated_at: string
 }
 
-export type McpTestResult = {
-  success: boolean
-  tools_count?: number
-  tools?: Array<{ name: string; description?: string }>
-  error?: string
+export type RunUsage = {
+  input_tokens?: number
+  output_tokens?: number
+  cache_read_tokens?: number
+  cost_usd?: number
+  duration_ms?: number
 }
+
+export type ToolCallRecord = {
+  id: string
+  name: string
+  input: unknown
+  output?: string | null
+  is_error?: boolean
+}
+
+export type ChatMessageRole = 'user' | 'assistant' | 'system' | 'tool' | 'error'
+
+export type ChatHistoryMessage = {
+  id: number
+  role: ChatMessageRole | string
+  content: string
+  metadata?: Record<string, unknown> | null
+  created_at: string
+}
+
+export type AgentRun = {
+  id: number
+  session_id: number
+  project_id: number
+  agent_id: string
+  provider: string
+  model: string
+  source: string
+  status: RunStatus
+  cancel_requested: boolean
+  exit_code: number | null
+  error: string
+  usage: RunUsage
+  last_seq: number
+  assistant_message_id: number | null
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+export type RunEvent = {
+  seq: number
+  type: string
+  payload: Record<string, unknown>
+}
+
+export type CreateRunPayload = {
+  project_id: number
+  agent_id: string
+  prompt: string
+  session_id?: number
+  model?: string
+}
+
+export type CreateRunResponse = { run: AgentRun; session: ChatSession }
 
 export const chatKeys = {
   all: ['ai-plugin-chat'] as const,
@@ -64,32 +122,45 @@ export const chatKeys = {
 }
 
 export const chatApi = {
-  sessions: () => http.get<ChatSession[]>('/api/chat/sessions/').then((response) => response.data),
+  projects: () => http.get<ChatProject[]>('/api/chat/projects/').then((response) => response.data),
+  sessions: (projectId?: number) =>
+    http
+      .get<ChatSession[]>('/api/chat/sessions/', {
+        params: projectId === undefined ? undefined : { project_id: projectId },
+      })
+      .then((response) => response.data),
   messages: (sessionId: number) =>
     http
       .get<ChatHistoryMessage[]>(`/api/chat/${sessionId}/messages/`)
       .then((response) => response.data),
+  renameSession: (sessionId: number, title: string) =>
+    http
+      .patch<ChatSession>(`/api/chat/${sessionId}/session/`, { title })
+      .then((response) => response.data),
   removeSession: (sessionId: number) => http.delete(`/api/chat/${sessionId}/session/`),
-  projects: () => http.get<ChatProject[]>('/api/chat/projects/').then((response) => response.data),
-  testMcpServer: (url: string) =>
-    http.post<McpTestResult>('/api/mcp/test/', { url }).then((response) => response.data),
-  stream: (
-    payload: ChatCompletionPayload,
-    onEvent: (event: ChatStreamEvent) => void,
-    signal: AbortSignal,
-  ) =>
-    streamSse(
-      '/api/chat/completions/stream/',
-      payload,
-      (event) => onEvent(JSON.parse(event.data) as ChatStreamEvent),
-      signal,
-    ),
+  createRun: (payload: CreateRunPayload) =>
+    http.post<CreateRunResponse>('/api/chat/runs/', payload).then((response) => response.data),
+  getRun: (runId: number) =>
+    http.get<AgentRun>(`/api/chat/runs/${runId}/`).then((response) => response.data),
+  cancelRun: (runId: number) =>
+    http.post<AgentRun>(`/api/chat/runs/${runId}/cancel/`).then((response) => response.data),
 }
 
 export function useChatSessions() {
-  return useQuery({ queryKey: chatKeys.sessions(), queryFn: chatApi.sessions })
+  return useQuery({ queryKey: chatKeys.sessions(), queryFn: () => chatApi.sessions() })
 }
 
 export function useChatProjects() {
   return useQuery({ queryKey: chatKeys.projects(), queryFn: chatApi.projects, staleTime: 60_000 })
+}
+
+/** Reads the HTTP status and backend error code ({"error", "code"}) from an axios-like error. */
+export function apiErrorInfo(error: unknown): { status: number; code: string } {
+  const response = (error as { response?: { status?: number; data?: unknown } } | null)?.response
+  const data = response?.data
+  const code =
+    data && typeof data === 'object' && typeof (data as { code?: unknown }).code === 'string'
+      ? (data as { code: string }).code
+      : ''
+  return { status: response?.status ?? 0, code }
 }

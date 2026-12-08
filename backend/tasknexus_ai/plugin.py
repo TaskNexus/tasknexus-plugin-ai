@@ -3,38 +3,61 @@ from __future__ import annotations
 from typing import Any
 
 from plugin_system.base import (
+    PluginBackgroundWorker,
     PluginPermissionGroup,
     PluginUrlMount,
     TaskNexusPlugin,
 )
 
-from .config_schema import (
-    AiProjectConfigHandler,
-    McpServersService,
-    ModelGroupsService,
-)
+# 本模块在宿主读取 settings 时就被导入（此时 Django apps 尚未就绪），
+# 因此这里只能导入 plugin_system.base；其余模块一律在方法内延迟导入。
+PLUGIN_ID = "ai"
 
 
 class AiPlugin(TaskNexusPlugin):
-    plugin_id = "ai"
-    name = "AI 助手与模型管理"
-    version = "1.0.0"
+    plugin_id = PLUGIN_ID
+    name = "AI Agent 底座"
+    version = "2.0.0"
+    description = "调度各平台 CLI Agent（由厂商插件提供），提供 Web 对话、外部 PAT 接口与跨插件服务。"
 
     def get_django_apps(self) -> list[str]:
         return ["tasknexus_ai.apps.TaskNexusAiConfig"]
+
+    def get_celery_imports(self) -> list[str]:
+        return ["tasknexus_ai.tasks"]
 
     def get_url_mounts(self) -> list[PluginUrlMount]:
         return [
             PluginUrlMount(prefix="api/chat/", urlconf="tasknexus_ai.chat_urls"),
             PluginUrlMount(prefix="api/ai/", urlconf="tasknexus_ai.ai_urls"),
-            PluginUrlMount(prefix="api/mcp/", urlconf="tasknexus_ai.mcp_urls"),
+            PluginUrlMount(prefix="api/public/ai/", urlconf="tasknexus_ai.public_urls"),
+            PluginUrlMount(prefix="api/stream/ai/", urlconf="tasknexus_ai.stream_urls"),
+            PluginUrlMount(prefix="api/stream/public/ai/", urlconf="tasknexus_ai.public_stream_urls"),
         ]
 
+    def get_background_workers(self) -> list[PluginBackgroundWorker]:
+        from .reaper import run_reaper
+
+        return [
+            PluginBackgroundWorker(
+                name="ai_run_reaper",
+                target=run_reaper,
+                description="回收心跳超时的 AI Agent 运行并清理过期事件",
+            )
+        ]
+
+    def get_global_config_handler(self):
+        from .config_schema import AiGlobalConfigHandler
+
+        return AiGlobalConfigHandler()
+
     def get_project_config_handler(self):
+        from .config_schema import AiProjectConfigHandler
+
         return AiProjectConfigHandler()
 
     def get_permissions(self) -> dict[str, str]:
-        return {"agent.chat": "REPORTER"}
+        return {"agent.chat": "REPORTER", "agent.run": "DEVELOPER"}
 
     def get_permission_groups(self) -> list[PluginPermissionGroup]:
         return [
@@ -46,15 +69,23 @@ class AiPlugin(TaskNexusPlugin):
                     {
                         "key": "agent.chat",
                         "default_role": "REPORTER",
-                        "label_zh": "使用 AI 对话",
-                        "label_en": "Use AI chat",
+                        "label_zh": "访问 AI 对话",
+                        "label_en": "Access AI chat",
+                    },
+                    {
+                        "key": "agent.run",
+                        "default_role": "DEVELOPER",
+                        "label_zh": "发起 AI Agent 运行",
+                        "label_en": "Run AI agents",
                     },
                 ),
             ),
         ]
 
     def get_services(self) -> dict[str, Any]:
+        from .services import registry_service, runtime_service
+
         return {
-            "ai.model_groups": ModelGroupsService(),
-            "ai.mcp_servers": McpServersService(),
+            "ai.agents": registry_service,
+            "ai.runtime": runtime_service,
         }

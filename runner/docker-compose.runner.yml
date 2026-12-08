@@ -1,0 +1,67 @@
+# AI Agent Runner 叠加文件，在主仓根目录执行：
+#   docker compose -f docker-compose.yml -f tasknexus-plugin-ai/runner/docker-compose.runner.yml up -d
+#
+# 多个 -f 时，所有相对路径都以第一个文件（主仓 docker-compose.yml）所在目录为基准。
+# 需要先设置 AI_RUNNER_TOKEN（例如写进主仓根目录的 .env），底座全局配置里的 runner_token 填同一个值。
+services:
+  ai-agent-runner:
+    build:
+      context: ./tasknexus-plugin-ai/runner
+      args:
+        INSTALL_CLAUDE: ${AI_RUNNER_INSTALL_CLAUDE:-1}
+        INSTALL_CODEX: ${AI_RUNNER_INSTALL_CODEX:-1}
+        INSTALL_GEMINI: ${AI_RUNNER_INSTALL_GEMINI:-1}
+    image: tasknexus-ai-agent-runner:2.0.0
+    restart: unless-stopped
+    environment:
+      - RUNNER_TOKEN=${AI_RUNNER_TOKEN:?请设置 AI_RUNNER_TOKEN（Runner 的 Bearer Token）}
+      - RUNNER_BIND=0.0.0.0:8790
+      - RUNNER_MAX_CONCURRENCY=${AI_RUNNER_MAX_CONCURRENCY:-4}
+      - RUNNER_MAX_TIMEOUT_SECONDS=${AI_RUNNER_MAX_TIMEOUT_SECONDS:-7200}
+      - RUNNER_ALLOWED_EXECUTABLES=${AI_RUNNER_ALLOWED_EXECUTABLES:-claude,codex,gemini,cursor-agent,kiro-cli,codebuddy,dsh}
+      - TZ=Asia/Shanghai
+    volumes:
+      - ai_runner_home:/data/home
+      - ai_runner_workspaces:/data/workspaces
+    # 不映射端口：只有同在 ai_runner 网络上的 celery worker 能访问
+    networks:
+      - ai_runner
+    # Linux 宿主上让 CLI 能通过 host.docker.internal 访问宿主代理（Docker Desktop 自带）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Runner 只需要切换用户、chown 目录、给子进程发信号；no-new-privileges 让 CLI 无法通过 setuid 程序提权
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - KILL
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+
+  # 需要访问 Runner 的服务：db、redis 不加入 ai_runner，Runner 里的 CLI 访问不到数据库和 Redis
+  # celery_execute：执行 execute_agent_run（默认队列 celery），并在心跳里转发取消
+  celery_execute:
+    networks:
+      - default
+      - ai_runner
+  # backend：「检测可用性」（POST /check）和取消运行（POST /runs/<id>/cancel）
+  backend:
+    networks:
+      - default
+      - ai_runner
+  # websocket：run_plugin_workers 里的 ai_run_reaper 回收运行时通知 Runner 终止
+  websocket:
+    networks:
+      - default
+      - ai_runner
+
+networks:
+  ai_runner:
+
+volumes:
+  ai_runner_home:
+  ai_runner_workspaces:

@@ -1,231 +1,238 @@
-import json
-import logging
+"""普通 HTTP 接口（gunicorn）。长连接（SSE、同步等待）在 stream_views.py，挂在 /api/stream/ 下由 daphne 承载。"""
 
-from django.http import StreamingHttpResponse
+from __future__ import annotations
+
+import logging
+from functools import wraps
+
 from django.shortcuts import get_object_or_404
 from projects.models import Project
-from rest_framework import status, viewsets
-from rest_framework.decorators import action
+from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from users.authentication import PersonalAccessTokenAuthentication
 
-from .config_schema import get_project_model_groups
-from .mcp.mcp_client import MCPClient
-from .models import ChatSession
-from .serializers import ChatMessageSerializer, ChatSessionSerializer
-from .services import ChatService
+from .config_schema import get_project_default_agent_id, list_project_agents
+from .models import AgentRun, ChatSession
+from .serializers import serialize_message, serialize_run, serialize_session, serialize_sessions
+from .services import AgentRunError, registry_service, runtime_service
+from .services.runtime import can_chat
 
 logger = logging.getLogger("django")
 
 
-class ChatViewSet(viewsets.ViewSet):
+def handle_errors(method):
+    @wraps(method)
+    def wrapper(self, request, *args, **kwargs):
+        try:
+            return method(self, request, *args, **kwargs)
+        except AgentRunError as exc:
+            return Response(exc.to_dict(), status=exc.status)
+
+    return wrapper
+
+
+def _visible_projects(user):
+    queryset = (
+        Project.objects.all()
+        if getattr(user, "platform_role", "") == "OWNER"
+        else Project.objects.filter(members__user=user).distinct()
+    )
+    return [project for project in queryset.order_by("id") if can_chat(user, project)]
+
+
+def _start_kwargs(request, source: str) -> dict:
+    data = request.data if isinstance(request.data, dict) else {}
+    return {
+        "user": request.user,
+        "project_id": data.get("project_id"),
+        "prompt": data.get("prompt") or "",
+        "agent_id": str(data.get("agent_id") or ""),
+        "session_id": data.get("session_id"),
+        "external_session_key": str(data.get("external_session_key") or ""),
+        "native_session_id": str(data.get("native_session_id") or ""),
+        "model": str(data.get("model") or ""),
+        "source": source,
+    }
+
+
+def _own_session(user, pk) -> ChatSession:
+    return get_object_or_404(ChatSession, pk=pk, user=user)
+
+
+def _delete_session(session: ChatSession) -> Response:
+    if AgentRun.objects.filter(session=session, status__in=AgentRun.ACTIVE_STATUSES).exists():
+        return Response({"error": "该会话有进行中的运行，请先停止。", "code": "session_busy"}, status=status.HTTP_409_CONFLICT)
+    session.delete()
+    return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------------------
+# Web（JWT）
+# ---------------------------------------------------------------------------
+
+
+class ChatProjectsView(APIView):
     permission_classes = [IsAuthenticated]
 
-    @action(detail=False, methods=["get"], url_path="projects")
-    def projects(self, request):
-        user = request.user
-        queryset = (
-            Project.objects.all()
-            if getattr(user, "platform_role", "") == "OWNER"
-            else Project.objects.filter(members__user=user).distinct()
-        )
+    def get(self, request):
         items = []
-        for project in queryset.order_by("id"):
-            groups = [
+        for project in _visible_projects(request.user):
+            agents = list_project_agents(project.id)
+            items.append(
                 {
-                    "title": group.get("title", ""),
-                    "enabled": bool(group.get("enabled", True)),
-                    "models": group.get("models") if isinstance(group.get("models"), list) else [],
+                    "id": project.id,
+                    "name": project.name,
+                    "default_agent_id": get_project_default_agent_id(project.id),
+                    "agents": [agent.to_public_dict() for agent in agents],
                 }
-                for group in get_project_model_groups(project.id, include_secrets=False)
-            ]
-            items.append({"id": project.id, "name": project.name, "model_groups": groups})
+            )
         return Response(items)
 
-    @action(detail=False, methods=["get", "post"], url_path="sessions")
-    def sessions(self, request):
-        if request.method == "GET":
-            sessions = ChatSession.objects.filter(user=request.user)
-            return Response(ChatSessionSerializer(sessions, many=True).data)
-        serializer = ChatSessionSerializer(data=request.data, context={"request": request})
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=True, methods=["get"], url_path="messages")
-    def get_messages(self, request, pk=None):
-        session = get_object_or_404(ChatSession, pk=pk, user=request.user)
-        return Response(ChatMessageSerializer(session.messages.all(), many=True).data)
-
-    @action(detail=True, methods=["patch", "delete"], url_path="session")
-    def manage_session(self, request, pk=None):
-        session = get_object_or_404(ChatSession, pk=pk, user=request.user)
-        if request.method == "DELETE":
-            session.delete()
-            return Response(status=status.HTTP_204_NO_CONTENT)
-        title = request.data.get("title")
-        if title:
-            session.title = title
-            session.save()
-            return Response(ChatSessionSerializer(session).data)
-        return Response({"error": "标题不能为空。"}, status=status.HTTP_400_BAD_REQUEST)
-
-    @action(detail=False, methods=["post"], url_path="completions")
-    def completions(self, request):
-        data = request.data
-        project_id = data.get("project_id")
-        model_group_name = data.get("model_group")
-        model_name = data.get("model")
-        messages_payload = data.get("messages", [])
-        session_id = data.get("session_id")
-
-        user_content = None
-        if messages_payload:
-            last_message = messages_payload[-1]
-            if last_message.get("role") == "user":
-                user_content = last_message.get("content")
-
-        if not all([project_id, model_group_name]):
-            return Response(
-                {"error": "缺少必填字段：project_id、model_group。"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        try:
-            service = ChatService(
-                user=request.user,
-                session_id=session_id,
-                project_id=project_id,
-                model_group=model_group_name,
-                model_name=model_name,
-            )
-            return Response(
-                service.process_message(
-                    user_content=user_content,
-                    messages_payload=messages_payload,
-                )
-            )
-        except Project.DoesNotExist:
-            return Response({"error": "项目不存在。"}, status=status.HTTP_404_NOT_FOUND)
-        except ValueError as exc:
-            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-        except Exception as exc:
-            logger.exception("Chat completion failed")
-            return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-    @action(detail=False, methods=["post"], url_path="completions/stream")
-    def completions_stream(self, request):
-        data = request.data
-        project_id = data.get("project_id")
-        model_group_name = data.get("model_group")
-        model_name = data.get("model")
-        messages_payload = data.get("messages", [])
-        session_id = data.get("session_id")
-
-        user_content = None
-        if messages_payload:
-            last_message = messages_payload[-1]
-            if last_message.get("role") == "user":
-                user_content = last_message.get("content")
-
-        if not all([project_id, model_group_name]):
-            return Response(
-                {"error": "缺少必填字段：project_id、model_group。"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        def event_stream():
-            try:
-                service = ChatService(
-                    user=request.user,
-                    session_id=session_id,
-                    project_id=project_id,
-                    model_group=model_group_name,
-                    model_name=model_name,
-                )
-                for event in service.process_message_stream(
-                    user_content=user_content,
-                    messages_payload=messages_payload,
-                ):
-                    yield f"data: {json.dumps(event)}\n\n"
-            except Exception as exc:
-                logger.exception("Streaming chat completion failed")
-                yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
-
-        response = StreamingHttpResponse(event_stream(), content_type="text/event-stream")
-        response["Cache-Control"] = "no-cache"
-        response["X-Accel-Buffering"] = "no"
-        return response
-
-
-class AgentViewSet(viewsets.ViewSet):
+class ChatSessionsView(APIView):
     permission_classes = [IsAuthenticated]
 
-    @action(detail=False, methods=["post"], url_path="chat")
-    def chat(self, request):
-        data = request.data
-        project_id = data.get("project_id")
-        model_group_name = data.get("model_group")
-        model_name = data.get("model")
-        messages_payload = data.get("messages", [])
-        session_id = data.get("session_id")
-
-        user_content = None
-        if messages_payload:
-            last_message = messages_payload[-1]
-            if last_message.get("role") == "user":
-                user_content = last_message.get("content")
-
-        if not all([project_id, model_group_name]):
-            return Response(
-                {"error": "缺少必填字段：project_id、model_group。"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        try:
-            service = ChatService(
-                user=request.user,
-                session_id=session_id,
-                project_id=project_id,
-                model_group=model_group_name,
-                model_name=model_name,
-            )
-            return Response(
-                service.process_message(
-                    user_content=user_content,
-                    messages_payload=messages_payload,
-                )
-            )
-        except Exception as exc:
-            logger.exception("Agent chat failed")
-            return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    def get(self, request):
+        sessions = ChatSession.objects.filter(user=request.user)
+        project_id = request.query_params.get("project_id")
+        if project_id:
+            sessions = sessions.filter(project_id=project_id)
+        return Response(serialize_sessions(sessions))
 
 
-class MCPTestConnectionView(APIView):
+class ChatMessagesView(APIView):
     permission_classes = [IsAuthenticated]
 
+    def get(self, request, pk):
+        session = _own_session(request.user, pk)
+        return Response([serialize_message(message) for message in session.messages.all()])
+
+
+class ChatSessionManageView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, pk):
+        session = _own_session(request.user, pk)
+        title = str(request.data.get("title") or "").strip()
+        if not title:
+            return Response({"error": "标题不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
+        session.title = title[:255]
+        session.save(update_fields=["title", "updated_at"])
+        return Response(serialize_session(session))
+
+    def delete(self, request, pk):
+        return _delete_session(_own_session(request.user, pk))
+
+
+class ChatRunsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
     def post(self, request):
-        server_url = request.data.get("url", "")
-        if not server_url:
-            return Response({"detail": "MCP 服务地址不能为空。"}, status=status.HTTP_400_BAD_REQUEST)
-        try:
-            client = MCPClient(server_url, timeout=10)
-            tools = client.list_tools()
-            return Response(
-                {
-                    "success": True,
-                    "tools_count": len(tools),
-                    "tools": [
-                        {
-                            "name": tool.get("name", ""),
-                            "description": tool.get("description", "")[:100],
-                        }
-                        for tool in tools
-                    ],
-                }
-            )
-        except Exception as exc:
-            logger.exception("MCP connection test failed for %s", server_url)
-            return Response({"success": False, "error": str(exc)}, status=status.HTTP_200_OK)
+        run, session = runtime_service.start_run(**_start_kwargs(request, "web"))
+        return Response(
+            {"run": serialize_run(run), "session": serialize_session(session, active_run_id=run.id)},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ChatRunDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def get(self, request, pk):
+        return Response(serialize_run(runtime_service.get_run(user=request.user, run_id=pk)))
+
+
+class ChatRunCancelView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request, pk):
+        return Response(serialize_run(runtime_service.cancel_run(user=request.user, run_id=pk)))
+
+
+class ProvidersView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(registry_service.list_providers())
+
+
+class AgentsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def get(self, request):
+        return Response(registry_service.list_agents(request.user, request.query_params.get("project_id")))
+
+
+class AgentCheckView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request):
+        agent_id = str(request.data.get("agent_id") or "").strip()
+        if not agent_id:
+            return Response({"error": "agent_id 不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(registry_service.check_agent(request.user, agent_id, request.data.get("project_id")))
+
+
+# ---------------------------------------------------------------------------
+# 外部（PAT）
+# ---------------------------------------------------------------------------
+
+
+class PublicView(APIView):
+    authentication_classes = [PersonalAccessTokenAuthentication]
+    permission_classes = [IsAuthenticated]
+
+
+class PublicAgentsView(PublicView):
+    @handle_errors
+    def get(self, request):
+        return Response(registry_service.list_agents(request.user, request.query_params.get("project_id")))
+
+
+class PublicRunsView(PublicView):
+    @handle_errors
+    def post(self, request):
+        run, session = runtime_service.start_run(**_start_kwargs(request, "api"))
+        return Response(
+            {"run": serialize_run(run), "session": serialize_session(session, active_run_id=run.id)},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class PublicRunDetailView(PublicView):
+    @handle_errors
+    def get(self, request, pk):
+        return Response(serialize_run(runtime_service.get_run(user=request.user, run_id=pk)))
+
+
+class PublicRunCancelView(PublicView):
+    @handle_errors
+    def post(self, request, pk):
+        return Response(serialize_run(runtime_service.cancel_run(user=request.user, run_id=pk)))
+
+
+class PublicSessionsView(PublicView):
+    def get(self, request):
+        sessions = ChatSession.objects.filter(user=request.user)
+        project_id = request.query_params.get("project_id")
+        if project_id:
+            sessions = sessions.filter(project_id=project_id)
+        return Response(serialize_sessions(sessions))
+
+
+class PublicSessionDetailView(PublicView):
+    def get(self, request, pk):
+        session = _own_session(request.user, pk)
+        payload = serialize_session(session)
+        payload["messages"] = [serialize_message(message) for message in session.messages.all()]
+        return Response(payload)
+
+    def delete(self, request, pk):
+        return _delete_session(_own_session(request.user, pk))

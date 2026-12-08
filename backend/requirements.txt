@@ -1,2 +1,1 @@
-openai>=1.0.0
-google-genai>=1.0.0
+# 只依赖宿主已安装的 requests、celery、redis、django-redis

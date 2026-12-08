@@ -1,8 +1,9 @@
 import { definePlugin } from '@tasknexus/plugin-sdk'
-import { aiPluginLocales } from '@/features/chat/locales'
+import { chatLocale } from '@/features/chat/locales'
 import ChatPage from '@/features/chat/pages/chat'
-import { ProjectAiModelsSection } from '@/features/project-settings/ai-section'
-import { ProjectMcpServersSection } from '@/features/project-settings/mcp-section'
+import { ProjectAiSection } from '@/features/project-settings/ai-section'
+import { GeneralAiSection } from '@/features/settings/general-ai-section'
+import { aiSettingsLocale } from '@/features/settings/locales'
 import './style.css'
 
 const aiPlugin = definePlugin({
@@ -31,34 +32,35 @@ const aiPlugin = definePlugin({
           activeIcon: 'icon-[ri--sparkling-2-fill]',
           routeNames: ['chat'],
           permission: 'agent.chat',
-          keywords: 'ai chat assistant zhushou duihua',
+          keywords: 'ai chat assistant agent claude codex gemini zhushou duihua',
         },
       ],
     },
   ],
   settings: {
+    general: [
+      {
+        key: 'agents',
+        labelKey: 'nav.general',
+        titleKey: 'generalTitle',
+        descriptionKey: 'generalDescription',
+        namespace: 'aiSettings',
+        icon: 'icon-[ri--robot-2-line]',
+        wide: true,
+        component: GeneralAiSection,
+      },
+    ],
     project: [
       {
         key: 'ai',
         group: 'integration',
-        labelKey: 'settings.aiTab',
-        titleKey: 'settings.aiTitle',
-        descriptionKey: 'settings.aiDescription',
-        namespace: 'chat',
+        labelKey: 'nav.project',
+        titleKey: 'projectTitle',
+        descriptionKey: 'projectDescription',
+        namespace: 'aiSettings',
         icon: 'icon-[ri--robot-2-line]',
         wide: true,
-        component: ProjectAiModelsSection,
-      },
-      {
-        key: 'mcp',
-        group: 'integration',
-        labelKey: 'settings.mcpTab',
-        titleKey: 'settings.mcpTitle',
-        descriptionKey: 'settings.mcpDescription',
-        namespace: 'chat',
-        icon: 'icon-[ri--plug-line]',
-        wide: true,
-        component: ProjectMcpServersSection,
+        component: ProjectAiSection,
       },
     ],
   },
@@ -71,13 +73,22 @@ const aiPlugin = definePlugin({
         {
           key: 'agent.chat',
           defaultRole: 'REPORTER',
-          labelZh: '使用 AI 对话',
-          labelEn: 'Use AI chat',
+          labelZh: '访问 AI 对话',
+          labelEn: 'Access AI chat',
+        },
+        {
+          key: 'agent.run',
+          defaultRole: 'DEVELOPER',
+          labelZh: '发起 AI Agent 运行',
+          labelEn: 'Run AI agents',
         },
       ],
     },
   ],
-  locales: aiPluginLocales,
+  locales: {
+    zh: { chat: chatLocale.zh, aiSettings: aiSettingsLocale.zh },
+    en: { chat: chatLocale.en, aiSettings: aiSettingsLocale.en },
+  },
 })
 
 export default aiPlugin

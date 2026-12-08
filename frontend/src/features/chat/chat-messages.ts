@@ -1,83 +1,56 @@
-import type { ChatModelGroup, ChatProject, ChatToolCall, ChatToolResult } from '@/service/chat'
-
-export type ChatMessage = {
-  role: string
-  content: string
-  toolCalls?: ChatToolCall[]
-  toolResults?: ChatToolResult[]
-  toolStatus?: 'calling' | 'done'
-}
-
-export type VisibleMessage =
-  | { kind: 'user'; content: string }
-  | { kind: 'assistant'; content: string; thought?: string }
-  | { kind: 'tool'; calls: ChatToolCall[]; results?: ChatToolResult[]; done: boolean }
-
-const thinkPattern = /<think>([\s\S]*?)<\/think>/i
-
-export function visibleMessages(messages: ChatMessage[]): VisibleMessage[] {
-  return messages.flatMap<VisibleMessage>((message) => {
-    if (message.role === 'tool') return []
-    if (message.role === 'tool_call') {
-      return [
-        {
-          kind: 'tool',
-          calls: message.toolCalls ?? [],
-          results: message.toolResults,
-          done: message.toolStatus === 'done',
-        },
-      ]
-    }
-    if (!message.content.trim()) return []
-    if (message.role === 'user') return [{ kind: 'user', content: message.content }]
-    const match = thinkPattern.exec(message.content)
-    if (!match) return [{ kind: 'assistant', content: message.content }]
-    return [
-      {
-        kind: 'assistant',
-        thought: match[1].trim(),
-        content: message.content.replace(match[0], '').trim(),
-      },
-    ]
-  })
-}
-
-export function toolShortName(name: string) {
-  return name.split('__').pop()
-}
+import type { AgentInfo, ChatProject } from '@/service/chat'
 
 export type ChatSelection = {
   projectId: number | null
-  modelGroup: string | null
+  agentId: string | null
+  /** Empty string or null = the agent's default model. */
   model: string | null
 }
 
 export type ResolvedSelection = {
   projectId: number | null
-  modelGroup: string
+  project: ChatProject | undefined
+  agentId: string
+  agent: AgentInfo | undefined
+  agents: AgentInfo[]
   model: string
-  groups: ChatModelGroup[]
   models: string[]
 }
 
+/**
+ * Resolves the Project -> Agent -> Model chain. When `locked` (an existing session is open),
+ * the agent never falls back to another one: a session belongs to exactly one agent.
+ */
 export function resolveSelection(
   projects: ChatProject[],
   selection: ChatSelection,
   fallbackProjectId: number | null,
+  locked = false,
 ): ResolvedSelection {
   const projectId = selection.projectId ?? fallbackProjectId
   const project = projects.find((item) => item.id === projectId)
-  const groups = (project?.model_groups ?? []).filter((group) => group.enabled !== false)
-  const group = groups.find((item) => item.title === selection.modelGroup) ?? groups[0]
-  const models = (group?.models ?? [])
-    .filter((model) => model.enabled !== false)
-    .map((model) => model.name)
-  const model = models.find((name) => name === selection.model) ?? models[0]
+  const agents = project?.agents ?? []
+  const requested = selection.agentId
+    ? agents.find((agent) => agent.id === selection.agentId)
+    : undefined
+  const agent = locked
+    ? requested
+    : (requested ??
+      agents.find((item) => item.id === project?.default_agent_id && item.available) ??
+      agents.find((item) => item.available) ??
+      agents[0])
+  const models =
+    agent?.supports_model_override === false
+      ? []
+      : Array.from(new Set((agent?.available_models ?? []).filter(Boolean)))
+  const model = selection.model && models.includes(selection.model) ? selection.model : ''
   return {
     projectId,
-    modelGroup: group?.title ?? '',
-    model: model ?? '',
-    groups,
+    project,
+    agentId: agent?.id ?? (locked ? (selection.agentId ?? '') : ''),
+    agent,
+    agents,
+    model,
     models,
   }
 }
@@ -110,4 +83,8 @@ function nodeToMarkdown(node: Node): string {
 export function clipboardHtmlToMarkdown(html: string) {
   const document = new DOMParser().parseFromString(html, 'text/html')
   return nodeToMarkdown(document.body).trim()
+}
+
+export function toolShortName(name: string) {
+  return name.split('__').pop() || name
 }

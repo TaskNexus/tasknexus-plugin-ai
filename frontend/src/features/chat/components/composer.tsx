@@ -17,9 +17,13 @@ type ComposerProps = {
   onSubmit: () => void
   onStop: () => void
   streaming: boolean
+  stopping?: boolean
   readOnly: boolean
+  /** Overrides the read-only placeholder (legacy session, missing permission, ...). */
+  readOnlyPlaceholder?: string
   sendDisabled: boolean
   toolbar: ReactNode
+  footer?: ReactNode
 }
 
 export function Composer({
@@ -28,9 +32,12 @@ export function Composer({
   onSubmit,
   onStop,
   streaming,
+  stopping = false,
   readOnly,
+  readOnlyPlaceholder,
   sendDisabled,
   toolbar,
+  footer,
 }: ComposerProps) {
   const { t } = useTranslation('chat')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -72,7 +79,7 @@ export function Composer({
           rows={1}
           value={value}
           disabled={readOnly}
-          placeholder={readOnly ? t('readOnlyPlaceholder') : t('placeholder')}
+          placeholder={readOnly ? (readOnlyPlaceholder ?? t('readOnlyPlaceholder')) : t('placeholder')}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
@@ -87,6 +94,7 @@ export function Composer({
               label={t('stop')}
               variant="secondary"
               size="lg"
+              disabled={stopping}
               onClick={onStop}
             />
           ) : (
@@ -102,7 +110,9 @@ export function Composer({
           )}
         </div>
       </div>
-      <div className="mt-1.5 text-center text-text-quaternary system-2xs-regular">{t('hint')}</div>
+      <div className="mt-1.5 text-center text-text-quaternary system-2xs-regular">
+        {footer ?? t('hint')}
+      </div>
     </div>
   )
 }

@@ -1,0 +1,283 @@
+# AI Agent 运行时契约（底座 2.0.0）
+
+本文件是底座插件、Runner、厂商插件、前端之间的唯一契约。修改任何一项都要同步修改本文件。
+
+## 1. 厂商插件 Provider 契约
+
+厂商插件只依赖标准库和 `plugin_system.base`，不导入底座代码。
+在 `get_services()` 中返回 `{"ai.provider.<key>": Provider()}`，Provider 为无状态对象，鸭子类型：
+
+```python
+class Provider:
+    def get_metadata(self) -> dict: ...
+    def create_parse_state(self) -> dict: ...
+    def build_command(self, request: dict) -> dict: ...        # {"argv": [...], "stdin": str | None}
+    def parse_stdout_line(self, line: str, state: dict) -> list[dict]: ...
+    def finalize(self, return_code: int, stderr_text: str, state: dict) -> list[dict]: ...
+    def build_version_command(self, executable: str) -> list[str]: ...
+```
+
+### get_metadata()
+
+```json
+{
+  "provider": "claude",
+  "display_name": "Claude Code",
+  "icon": "icon-[ri--claude-line]",
+  "default_executable": "claude",
+  "supports_native_session": true,
+  "supports_model_override": true,
+  "suggested_models": ["sonnet", "opus"],
+  "secret_env_keys": ["ANTHROPIC_API_KEY"],
+  "option_fields": [
+    {
+      "key": "permission_mode",
+      "label": "权限模式",
+      "type": "select",
+      "choices": [{"value": "default", "label": "默认"}, {"value": "bypassPermissions", "label": "跳过所有确认"}],
+      "default": "default",
+      "dangerous_values": ["bypassPermissions"],
+      "description": "..."
+    },
+    {"key": "full_auto", "label": "...", "type": "bool", "default": false, "dangerous": true}
+  ]
+}
+```
+
+- `type`：`bool` / `select` / `string`。
+- 危险判定：`dangerous: true` 表示该字段取非默认值即危险；`dangerous_values` 表示取这些值时危险。危险值只能出现在全局配置中，项目级无法设置任何 `options`。
+
+### build_command(request)
+
+`request` 字段：
+
+| 字段 | 说明 |
+| :-- | :-- |
+| `prompt` | 用户输入（字符串） |
+| `executable` | 可执行文件（全局配置，默认 `default_executable`） |
+| `model` | 模型，可为空字符串 |
+| `native_session_id` | 续聊时的原生会话 ID，首轮为空字符串 |
+| `extra_args` | 全局配置的额外参数（list[str]），追加在厂商参数之后、prompt 之前 |
+| `options` | 全局配置的选项（dict） |
+
+返回 `{"argv": [...], "stdin": str | None}`：
+
+- **prompt 默认通过 stdin 传入**，`stdin` 为 prompt 文本。
+- 若 CLI 不支持 stdin，必须把 prompt 放在 `--` 之后，`stdin` 为 `None`。
+- `argv[0]` 必须是 `request["executable"]`。
+- 选项值非法或 `extra_args` 类型错误时抛 `ValueError`，底座把该运行置为 failed 并显示错误信息。
+- `cwd`、`env`、`HOME` 由底座处理，厂商不参与。
+
+### 事件（parse_stdout_line / finalize 的返回值）
+
+| type | 字段 | 说明 |
+| :-- | :-- | :-- |
+| `session` | `native_session_id` | 原生会话 ID，可多次出现，底座取第一次 |
+| `delta` | `text` | 助手正文增量 |
+| `thought` | `text` | 思考增量 |
+| `tool_call` | `id`, `name`, `input`（任意 JSON） | 工具调用 |
+| `tool_result` | `id`, `output`（字符串）, `is_error`（bool） | 工具结果 |
+| `message` | `text` | 最后一段回答（如 Claude `result`、Codex 最后一条 agent_message）。底座的助手正文以拼接全部 `delta` 为准，只有没有任何 `delta` 时才用它 |
+| `usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cost_usd`, `duration_ms`（均可缺省） | 用量。`input_tokens` 是全部输入（含缓存写入与命中），`cache_read_tokens` 是其中缓存命中的部分 |
+| `error` | `message` | 错误 |
+
+- 无法解析的行返回 `[]`，不要抛异常。
+- `finalize` 在进程退出后调用：返回码非 0 且没有产生过 `error` 时，应返回一个 `error`，内容取 `stderr_text` 末尾。
+
+## 2. Transport 接口（底座 `tasknexus_ai/runners/`）
+
+```python
+class TransportError(Exception): ...          # 连接失败、401、5xx 等
+class TransportBusy(TransportError): ...      # 429，并发已满
+
+class Transport:
+    def check(self, *, argv: list[str], home: str, env: dict[str, str], timeout_seconds: int = 20) -> dict: ...
+        # -> {"ok": bool, "return_code": int | None, "stdout": str, "stderr": str, "error": str}
+    def run(self, *, run_id: str, argv: list[str], stdin: str | None, cwd: str, home: str,
+            env: dict[str, str], timeout_seconds: int) -> Iterator[dict]: ...
+        # 逐个产出第 3 节的 Runner 事件
+    def cancel(self, run_id: str) -> bool: ...
+
+def get_transport(execution_config: dict) -> Transport  # mode: remote_runner（默认）/ local
+```
+
+- `RemoteHttpTransport(runner_url, runner_token, connect_timeout=10)`：用 `requests` 流式读取 NDJSON。
+- `LocalTransport()`：开发用，在当前进程用 `subprocess` 执行，语义与 Runner 一致（stdin、进程组、超时、环境变量白名单、全局并发信号量 `LOCAL_MAX_CONCURRENCY=2`）。在 gevent worker 里也要能用。
+
+## 3. Runner HTTP 协议
+
+所有接口都要求 `Authorization: Bearer <RUNNER_TOKEN>`，否则 401。
+
+### POST /run
+
+请求：
+
+```json
+{"run_id": "123", "argv": ["claude", "-p", "--output-format", "stream-json"], "stdin": "hello",
+ "cwd": "/data/workspaces/1", "home": "/data/home/claude-main", "env": {"ANTHROPIC_API_KEY": "..."},
+ "timeout_seconds": 1800}
+```
+
+错误（进程启动前，返回 JSON）：400 校验失败（可执行文件不在白名单、路径不在白名单、env 键被禁止）、409 `run_id` 正在运行、429 并发已满。
+
+成功：`200`，`Content-Type: application/x-ndjson`，每行一个 JSON：
+
+```json
+{"type": "started", "pid": 4321}
+{"type": "stdout", "line": "..."}
+{"type": "stderr", "line": "..."}
+{"type": "exit", "return_code": 0, "timed_out": false, "cancelled": false, "stderr_tail": "..."}
+{"type": "error", "message": "..."}
+```
+
+- `stdout` 每行去掉行尾换行；单行上限 4 MiB，超出截断。
+- `exit` 一定是最后一行（除非连接异常）。`timed_out` / `cancelled` 表示由 Runner 终止。
+- 客户端断开连接时，Runner 终止整个进程组。
+
+### POST /runs/<run_id>/cancel
+
+`{"cancelled": true}`；没有该运行时 `{"cancelled": false}`（仍为 200）。
+
+### POST /check
+
+请求 `{"argv": [...], "home": "...", "env": {...}, "timeout_seconds": 20}`，返回 `{"ok": bool, "return_code": int|null, "stdout": "...", "stderr": "...", "error": ""}`。cwd 用 home。
+
+### GET /health
+
+`{"status": "ok", "version": "2.0.0", "active_runs": 0, "max_concurrency": 4}`。
+
+### Runner 安全规则
+
+| 环境变量 | 默认 | 说明 |
+| :-- | :-- | :-- |
+| `RUNNER_TOKEN` | 无（必填，空则拒绝启动） | Bearer Token |
+| `RUNNER_BIND` | `0.0.0.0:8790` | 监听地址（compose 不映射端口） |
+| `RUNNER_ALLOWED_EXECUTABLES` | `claude,codex,gemini,cursor-agent,kiro-cli,codebuddy,dsh` | `argv[0]` 必须是其中的名字（在固定 PATH 中解析）或其中的绝对路径 |
+| `RUNNER_ALLOWED_WORKDIRS` | `/data/workspaces` | cwd 必须在其下（`os.path.realpath` 后校验），不存在则创建 |
+| `RUNNER_ALLOWED_HOMES` | `/data/home` | home 必须在其下，不存在则创建，权限 700 |
+| `RUNNER_MAX_CONCURRENCY` | `4` | 超过返回 429 |
+| `RUNNER_MAX_TIMEOUT_SECONDS` | `7200` | 请求超时取较小值 |
+| `RUNNER_RUN_AS_UID` / `RUNNER_RUN_AS_GID` | `10001` / `10001` | CLI 以该用户运行；服务非 root 时不切换并打印警告 |
+| `RUNNER_PATH` | `/usr/local/bin:/usr/bin:/bin` | CLI 的 PATH，请求不能覆盖 |
+
+- CLI 环境从空白构造：`PATH=RUNNER_PATH`、`HOME=home`、`USER`/`LOGNAME=agent`、`LANG=C.UTF-8`、`TERM=dumb`、`NO_COLOR=1`，再合并请求 `env`。
+- 请求 `env` 禁止的键（400）：`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`NODE_OPTIONS`、`NODE_PATH`、`PYTHONPATH`、`PYTHONHOME`、`PYTHONSTARTUP`、`BASH_ENV`、`ENV`、`PROMPT_COMMAND`、`IFS`、`GIT_SSH_COMMAND`，以及 `LD_*`、`DYLD_*` 前缀。键必须匹配 `^[A-Z_][A-Z0-9_]*$`。
+- 进程以新会话启动（`start_new_session=True`），终止时先 SIGTERM 整个进程组，5 秒后 SIGKILL。
+
+## 4. 底座 Web / 外部 API
+
+`/api/stream/` 前缀由 nginx / vite 转发到 daphne。
+
+### 对象
+
+Agent（有效配置，不含密钥）：
+
+```json
+{"id": "claude-main", "name": "Claude", "provider": "claude", "provider_display_name": "Claude Code",
+ "icon": "...", "available": true, "unavailable_reason": "", "default_model": "sonnet",
+ "available_models": ["sonnet", "opus"], "supports_native_session": true, "supports_model_override": true}
+```
+
+Session：
+
+```json
+{"id": 1, "project_id": 3, "agent_id": "claude-main", "provider": "claude", "title": "...", "source": "web",
+ "model": "sonnet", "native_session_id": "uuid", "working_dir": "/data/workspaces/3", "legacy": false,
+ "active_run_id": 9, "external_session_key": "", "created_at": "...", "updated_at": "..."}
+```
+
+`legacy=true` 表示 1.x 的旧会话（没有 `agent_id`），只读。
+
+Message：`{"id", "role": "user|assistant|system|tool|error", "content", "metadata", "created_at"}`。
+助手消息 `metadata`：`{"run_id", "tool_calls": [{"id","name","input","output","is_error"}], "thoughts": "...", "usage": {...}, "native_session_id": "..."}`。
+
+Run：
+
+```json
+{"id": 9, "session_id": 1, "project_id": 3, "agent_id": "claude-main", "provider": "claude", "model": "sonnet",
+ "source": "web", "status": "queued|running|succeeded|failed|cancelled|timeout", "cancel_requested": false,
+ "exit_code": null, "error": "", "usage": {}, "last_seq": 12, "assistant_message_id": null,
+ "created_at": "...", "started_at": null, "finished_at": null}
+```
+
+### Web（JWT）
+
+| 方法与路径 | 说明 |
+| :-- | :-- |
+| `GET /api/chat/projects/` | `[{"id","name","default_agent_id","agents":[Agent]}]`，只含有 `agent.chat` 权限的项目 |
+| `GET /api/chat/sessions/?project_id=` | `[Session]`（只含自己的） |
+| `GET /api/chat/<id>/messages/` | `[Message]` |
+| `PATCH /api/chat/<id>/session/` `{"title"}`、`DELETE` | 改名 / 删除 |
+| `POST /api/chat/runs/` | `{"project_id","agent_id","prompt","session_id"?,"model"?}` → 201 `{"run": Run, "session": Session}` |
+| `GET /api/chat/runs/<id>/` | Run |
+| `POST /api/chat/runs/<id>/cancel/` | Run |
+| `GET /api/stream/ai/runs/<id>/events/?after=<seq>` | SSE，见下 |
+| `GET /api/ai/providers/` | `[metadata + {"enabled": true}]` |
+| `GET /api/ai/agents/?project_id=` | `[Agent]` |
+| `POST /api/ai/agents/check/` `{"agent_id","project_id"?}` | `{"ok","version","error"}`；不带 project_id 需要 `platform.plugin_manage` |
+
+错误统一 `{"error": "中文说明", "code": "..."}`：400 `invalid`、403 `forbidden`、404 `not_found`、409 `session_busy`、429 `concurrency_limit`、503 `provider_unavailable`。
+
+### SSE 格式
+
+```
+id: 5
+event: delta
+data: {"seq": 5, "type": "delta", "payload": {"text": "..."}}
+
+: keepalive
+
+event: done
+data: {"run": Run}
+```
+
+- `id` 为事件 seq，断线后用 `Last-Event-ID` 头或 `?after=` 续传。
+- 运行已结束时先补发剩余事件，再发 `done` 并关闭。
+- 事件类型：第 1 节的全部类型，外加底座的 `status`（`{"status": "running"}`）。
+
+### 外部（PAT，JWT 返回 401）
+
+| 方法与路径 | 说明 |
+| :-- | :-- |
+| `GET /api/public/ai/agents/?project_id=` | `[Agent]` |
+| `POST /api/public/ai/runs/` | `{"project_id","agent_id"?,"prompt","session_id"? \| "external_session_key"? \| "native_session_id"?,"model"?}` → 201 `{"run","session"}` |
+| `GET /api/public/ai/runs/<id>/` | Run |
+| `POST /api/public/ai/runs/<id>/cancel/` | Run |
+| `GET /api/public/ai/sessions/?project_id=` | `[Session]` |
+| `GET /api/public/ai/sessions/<id>/`、`DELETE` | `Session + {"messages": [Message]}` |
+| `GET /api/stream/public/ai/runs/<id>/events/` | SSE |
+| `POST /api/stream/public/ai/invoke/` | 同 runs 入参外加 `wait_seconds`（默认 60，≤100）；结束 200 `{"run","session","message": Message}`，超时 202 `{"run","session"}` |
+
+## 5. 配置结构（序列化后，密钥为 `***`）
+
+全局：
+
+```json
+{
+  "execution": {"mode": "remote_runner", "runner_url": "http://ai-agent-runner:8790", "runner_token": "***",
+                "default_timeout_seconds": 1800, "max_timeout_seconds": 7200, "max_concurrency": 4,
+                "max_runs_per_user": 2, "workspace_root": "/data/workspaces"},
+  "agents": [{"id": "claude-main", "name": "Claude", "provider": "claude", "enabled": true, "executable": "",
+              "default_model": "", "available_models": [], "working_dir": "/data/workspaces/{project_id}",
+              "home_dir": "", "timeout_seconds": 0, "extra_args": [], "env": {}, "secret_env": {"ANTHROPIC_API_KEY": "***"},
+              "options": {}}]
+}
+```
+
+- `executable` 空 = 厂商默认；`home_dir` 空 = `/data/home/<agent_id>`；`timeout_seconds` 0 = 默认值。
+- `working_dir` 支持 `{project_id}` 占位符。
+
+项目：
+
+```json
+{"inherit_global_agents": true, "bound_agent_ids": [], "default_agent_id": "",
+ "agent_overrides": {"claude-main": {"working_dir": "/data/workspaces/3/repo", "default_model": "opus",
+                                       "timeout_seconds": 600, "secret_env": {"ANTHROPIC_API_KEY": "***"}}}}
+```
+
+- 项目级 `working_dir` 必须位于 `<workspace_root>/<project_id>/` 下（`PurePosixPath` 词法校验，拒绝 `..`）。
+- `default_model` 必须在 `available_models` 内（`available_models` 为空时不限制）。
+- `timeout_seconds` 不能超过 `max_timeout_seconds`。
+- `secret_env` 的键必须在厂商 `secret_env_keys` 内。
+- 提交 `executable`、`extra_args`、`env`、`options` 等字段返回 400。
+- 密钥字段提交 `***` 或 `__TN_SECRET_KEEP__` 表示保留原值，空字符串表示删除。

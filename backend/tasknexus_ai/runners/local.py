@@ -1,0 +1,403 @@
+"""LocalTransport：在当前进程用 subprocess 执行 CLI，仅供本机开发调试。
+
+语义与 Runner 一致：prompt 走 stdin、独立进程组、超时与取消时先 SIGTERM 再 SIGKILL、
+环境变量从空白构造并拒绝危险键、全局并发上限 LOCAL_MAX_CONCURRENCY。
+不切换用户，也不校验目录白名单。
+
+gevent：所有阻塞操作（subprocess、管道读写、queue、time.sleep、threading）都在调用时
+通过模块属性取得，monkeypatch 之后自动变成协作式实现；不使用 os.waitid 等未被 patch 的调用。
+Windows：可以 import；运行时没有进程组，只终止 CLI 主进程。
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from typing import Iterator
+
+from .base import (
+    DEFAULT_CHECK_TIMEOUT_SECONDS,
+    KILL_GRACE_SECONDS,
+    MAX_LINE_BYTES,
+    STDERR_TAIL_BYTES,
+    Transport,
+    TransportBusy,
+    TransportError,
+    check_result,
+    validate_argv,
+    validate_env,
+)
+
+LOCAL_MAX_CONCURRENCY = 2
+DEFAULT_RUN_TIMEOUT_SECONDS = 7200
+EXIT_DRAIN_SECONDS = 2.0
+CHECK_OUTPUT_LIMIT = 64 * 1024
+
+_POSIX = os.name == "posix"
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+_WINDOWS_ENV_KEYS = ("SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR", "TEMP", "TMP")
+
+_registry_lock = threading.Lock()
+_active_runs: dict = {}
+
+
+def _read_line(stream, limit: int):
+    """读取一行并去掉行尾换行。返回 bytes；EOF 返回 None。超长行截断到 limit 字节。"""
+    chunk = stream.readline(limit + 1)
+    if not chunk:
+        return None
+    if chunk.endswith(b"\n"):
+        line = chunk[:-1]
+    elif len(chunk) > limit:
+        line = chunk[:limit]
+        while True:
+            rest = stream.readline(65536)
+            if not rest or rest.endswith(b"\n"):
+                break
+    else:
+        line = chunk
+    if line.endswith(b"\r"):
+        line = line[:-1]
+    return line
+
+
+class _LocalProcess:
+    def __init__(self, *, argv, executable, cwd, env, stdin_text, kill_grace_seconds, max_line_bytes):
+        self.argv = argv
+        self.executable = executable
+        self.cwd = cwd
+        self.env = env
+        self.stdin_text = stdin_text
+        self.kill_grace_seconds = kill_grace_seconds
+        self.max_line_bytes = max_line_bytes
+        self.events = queue.Queue()
+        self.proc = None
+        self.stop_reason = None
+        self._pending_reason = None
+        self._lock = threading.Lock()
+        self._tail = bytearray()
+
+    def start(self) -> None:
+        kwargs = {
+            "executable": self.executable,
+            "cwd": self.cwd,
+            "env": self.env,
+            "stdin": subprocess.PIPE if self.stdin_text is not None else subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if _POSIX:
+            kwargs["start_new_session"] = True
+        else:
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        proc = subprocess.Popen(self.argv, **kwargs)
+        with self._lock:
+            self.proc = proc
+            pending = self._pending_reason
+        for stream, kind in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
+            threading.Thread(target=self._pump, args=(stream, kind), daemon=True).start()
+        if self.stdin_text is not None:
+            threading.Thread(target=self._feed_stdin, daemon=True).start()
+        if pending:
+            self.terminate(pending)
+
+    def _pump(self, stream, kind: str) -> None:
+        try:
+            while True:
+                line = _read_line(stream, self.max_line_bytes)
+                if line is None:
+                    break
+                if kind == "stderr":
+                    self._tail += line + b"\n"
+                    overflow = len(self._tail) - STDERR_TAIL_BYTES
+                    if overflow > 0:
+                        del self._tail[:overflow]
+                self.events.put((kind, line.decode("utf-8", "replace")))
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+            self.events.put(("eof", kind))
+
+    def _feed_stdin(self) -> None:
+        pipe = self.proc.stdin
+        try:
+            pipe.write(self.stdin_text.encode("utf-8", "replace"))
+            pipe.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
+
+    def stderr_tail(self) -> str:
+        return bytes(self._tail).decode("utf-8", "replace").rstrip("\n")
+
+    def _signal(self, sig) -> None:
+        proc = self.proc
+        if proc is None:
+            return
+        try:
+            if _POSIX:
+                os.killpg(proc.pid, sig)
+            elif sig == _SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    def request_stop(self, reason: str) -> bool:
+        with self._lock:
+            if self.proc is None:
+                self._pending_reason = self._pending_reason or reason
+                return True
+        if self.proc.poll() is not None:
+            return False
+        self.terminate(reason)
+        return True
+
+    def terminate(self, reason: str) -> bool:
+        with self._lock:
+            if self.stop_reason is not None:
+                return False
+            self.stop_reason = reason
+        threading.Thread(target=self._kill_sequence, daemon=True).start()
+        return True
+
+    def _kill_sequence(self) -> None:
+        self._signal(signal.SIGTERM)
+        deadline = time.monotonic() + self.kill_grace_seconds
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                return
+            time.sleep(0.05)
+        if self.proc.poll() is None:
+            self._signal(_SIGKILL)
+
+    def iter_output(self, deadline: float):
+        """产出 (kind, text) 直到进程退出；超时则终止进程组。"""
+        eof_count = 0
+        exited_at = None
+        while True:
+            now = time.monotonic()
+            if exited_at is None and self.proc.poll() is not None:
+                exited_at = now
+                if _POSIX:
+                    self._signal(_SIGKILL)  # 清理进程组里残留的子进程
+            if exited_at is not None:
+                if eof_count >= 2 or now - exited_at >= EXIT_DRAIN_SECONDS:
+                    break
+            elif now >= deadline:
+                self.terminate("timeout")
+            try:
+                kind, text = self.events.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if kind == "eof":
+                eof_count += 1
+                continue
+            yield kind, text
+        while True:
+            try:
+                kind, text = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind != "eof":
+                yield kind, text
+
+    def is_running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+
+def _validate_timeout(value, default: float) -> float:
+    if value is None:
+        return float(default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        raise TransportError("timeout_seconds 必须是正数", status_code=400)
+    return float(value)
+
+
+def _validate_dir(value, label: str) -> str:
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise TransportError(f"{label} 必须是非空字符串", status_code=400)
+    if not os.path.isabs(value):
+        raise TransportError(f"{label} 必须是绝对路径", status_code=400)
+    return value
+
+
+class LocalTransport(Transport):
+    def __init__(
+        self,
+        *,
+        path: str | None = None,
+        allowed_executables=None,
+        kill_grace_seconds: float = KILL_GRACE_SECONDS,
+        max_line_bytes: int = MAX_LINE_BYTES,
+    ):
+        # 本地开发时 CLI 一般装在开发者自己的 PATH 里，默认沿用当前进程的 PATH（请求不能覆盖）
+        self.path = path if path is not None else (os.environ.get("PATH") or os.defpath)
+        self.allowed_executables = None if allowed_executables is None else tuple(allowed_executables)
+        self.kill_grace_seconds = kill_grace_seconds
+        self.max_line_bytes = max_line_bytes
+
+    # ------------------------------------------------------------------ 公共接口
+
+    def run(self, *, run_id, argv, stdin, cwd, home, env, timeout_seconds) -> Iterator[dict]:
+        run_key = str(run_id)
+        argv = validate_argv(argv)
+        clean_env = validate_env(env)
+        if stdin is not None and not isinstance(stdin, str):
+            raise TransportError("stdin 必须是字符串或 None", status_code=400)
+        cwd = _validate_dir(cwd, "cwd")
+        home = _validate_dir(home, "home")
+        timeout = _validate_timeout(timeout_seconds, DEFAULT_RUN_TIMEOUT_SECONDS)
+        executable = self._resolve_executable(argv[0])
+        if executable is None:
+            raise TransportError(f"找不到可执行文件：{argv[0]}", status_code=400)
+        process = _LocalProcess(
+            argv=argv,
+            executable=executable,
+            cwd=cwd,
+            env=self._build_env(home, clean_env),
+            stdin_text=stdin,
+            kill_grace_seconds=self.kill_grace_seconds,
+            max_line_bytes=self.max_line_bytes,
+        )
+        with _registry_lock:
+            if run_key in _active_runs:
+                raise TransportError(f"run_id {run_key} 正在运行", status_code=409)
+            if len(_active_runs) >= LOCAL_MAX_CONCURRENCY:
+                raise TransportBusy(f"本地并发已满（最多 {LOCAL_MAX_CONCURRENCY} 个）", status_code=429)
+            _active_runs[run_key] = process
+        try:
+            self._prepare_dirs(cwd, home)
+            try:
+                process.start()
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                raise TransportError(f"启动进程失败：{exc}") from exc
+            yield {"type": "started", "pid": process.proc.pid}
+            for kind, text in process.iter_output(time.monotonic() + timeout):
+                yield {"type": kind, "line": text}
+            reason = process.stop_reason
+            yield {
+                "type": "exit",
+                "return_code": process.proc.returncode,
+                "timed_out": reason == "timeout",
+                "cancelled": reason == "cancelled",
+                "stderr_tail": process.stderr_tail(),
+            }
+        finally:
+            # 调用方提前关闭生成器（相当于客户端断开）时终止整个进程组
+            if process.is_running():
+                process.terminate("closed")
+            with _registry_lock:
+                if _active_runs.get(run_key) is process:
+                    del _active_runs[run_key]
+
+    def cancel(self, run_id) -> bool:
+        with _registry_lock:
+            process = _active_runs.get(str(run_id))
+        if process is None:
+            return False
+        return process.request_stop("cancelled")
+
+    def check(self, *, argv, home, env, timeout_seconds: int = DEFAULT_CHECK_TIMEOUT_SECONDS) -> dict:
+        argv = validate_argv(argv)
+        clean_env = validate_env(env)
+        home = _validate_dir(home, "home")
+        timeout = _validate_timeout(timeout_seconds, DEFAULT_CHECK_TIMEOUT_SECONDS)
+        executable = self._resolve_executable(argv[0])
+        if executable is None:
+            return check_result(False, None, error=f"找不到可执行文件：{argv[0]}")
+        self._prepare_dirs(home, home)
+        process = _LocalProcess(
+            argv=argv,
+            executable=executable,
+            cwd=home,
+            env=self._build_env(home, clean_env),
+            stdin_text=None,
+            kill_grace_seconds=self.kill_grace_seconds,
+            max_line_bytes=self.max_line_bytes,
+        )
+        try:
+            process.start()
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            return check_result(False, None, error=f"启动进程失败：{exc}")
+        outputs = {"stdout": [], "stderr": []}
+        sizes = {"stdout": 0, "stderr": 0}
+        try:
+            for kind, text in process.iter_output(time.monotonic() + timeout):
+                if sizes[kind] < CHECK_OUTPUT_LIMIT:
+                    piece = text[: CHECK_OUTPUT_LIMIT - sizes[kind]]
+                    outputs[kind].append(piece)
+                    sizes[kind] += len(piece) + 1
+        finally:
+            if process.is_running():
+                process.terminate("closed")
+        return_code = process.proc.returncode
+        timed_out = process.stop_reason == "timeout"
+        ok = return_code == 0 and not timed_out
+        if ok:
+            error = ""
+        elif timed_out:
+            error = f"检测超时（{timeout:g} 秒）"
+        else:
+            error = f"进程退出码 {return_code}"
+        return check_result(ok, return_code, "\n".join(outputs["stdout"]), "\n".join(outputs["stderr"]), error)
+
+    # ------------------------------------------------------------------ 内部
+
+    def _resolve_executable(self, argv0: str):
+        has_separator = "/" in argv0 or (os.sep in argv0) or bool(os.altsep and os.altsep in argv0)
+        if self.allowed_executables is not None:
+            names = {item for item in self.allowed_executables if not os.path.isabs(item)}
+            paths = {os.path.normpath(item) for item in self.allowed_executables if os.path.isabs(item)}
+            allowed = argv0 in names if not has_separator else os.path.normpath(argv0) in paths
+            if not allowed:
+                raise TransportError(f"可执行文件不在白名单中：{argv0}", status_code=400)
+        if has_separator:
+            if not os.path.isabs(argv0):
+                raise TransportError("可执行文件必须是名字或绝对路径", status_code=400)
+            return argv0 if os.path.isfile(argv0) else None
+        return shutil.which(argv0, path=self.path)
+
+    def _build_env(self, home: str, extra: dict) -> dict:
+        env = {
+            "PATH": self.path,
+            "HOME": home,
+            "USER": "agent",
+            "LOGNAME": "agent",
+            "LANG": "C.UTF-8",
+            "TERM": "dumb",
+            "NO_COLOR": "1",
+        }
+        if _POSIX:
+            env["SHELL"] = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+        else:
+            for key in _WINDOWS_ENV_KEYS:
+                if os.environ.get(key):
+                    env[key] = os.environ[key]
+            env["USERPROFILE"] = home
+        env.update(extra)
+        return env
+
+    @staticmethod
+    def _prepare_dirs(cwd: str, home: str) -> None:
+        try:
+            os.makedirs(home, exist_ok=True)
+            if _POSIX:
+                os.chmod(home, 0o700)
+            os.makedirs(cwd, exist_ok=True)
+        except OSError as exc:
+            raise TransportError(f"无法准备目录：{exc}", status_code=400) from exc

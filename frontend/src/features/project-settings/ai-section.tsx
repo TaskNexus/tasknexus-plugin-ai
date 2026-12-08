@@ -1,267 +1,424 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  Button,
-  Checkbox,
+  Alert,
+  Badge,
   EmptyState,
   Field,
+  FieldGroup,
   IconButton,
   Input,
   Loading,
+  MultiSelect,
   Panel,
   SaveBar,
   Select,
   Switch,
+  cn,
   errorMessage,
   pluginKeys,
   pluginsApi,
   toast,
   type PluginProjectSettingsSectionProps,
 } from '@tasknexus/plugin-sdk'
-import { MODEL_PROTOCOLS, resolveModelProtocol, type ModelProtocol } from '@/lib/modelProtocols'
+import { agentIconClass } from '@/lib/provider-icons'
+import { aiApi, aiKeys, providerMap, useProviders, type ProviderMeta } from '@/service/ai'
+import { chatKeys, type AgentInfo } from '@/service/chat'
+import {
+  emptyOverride,
+  normalizeProjectConfig,
+  projectConfigHints,
+  serializeProjectConfig,
+  workingDirProblem,
+  type AgentOverride,
+  type AiProjectConfig,
+} from '@/features/settings/config'
+import { NumberInput, SecretEnvEditor } from '@/features/settings/form-controls'
+import { PatExamples } from './pat-examples'
 
-type ModelItem = { name: string; enabled: boolean }
+const PLUGIN_ID = 'ai'
 
-type ModelGroup = {
-  title: string
-  enabled: boolean
-  protocol?: ModelProtocol
-  api_url: string
-  api_key: string
-  models: ModelItem[]
-}
-
-function normalizeGroups(raw: unknown): ModelGroup[] {
-  if (!Array.isArray(raw)) return []
-  return raw
-    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
-    .map((item) => ({
-      title: String(item.title ?? ''),
-      enabled: item.enabled !== false,
-      protocol: resolveModelProtocol(item),
-      api_url: String(item.api_url ?? ''),
-      api_key: String(item.api_key ?? ''),
-      models: Array.isArray(item.models)
-        ? item.models
-            .filter((model): model is Record<string, unknown> => Boolean(model) && typeof model === 'object')
-            .map((model) => ({ name: String(model.name ?? ''), enabled: model.enabled !== false }))
-        : [],
-    }))
-}
-
-function ModelGroupCard({
-  group,
-  onChange,
-  onRemove,
-}: {
-  group: ModelGroup
-  onChange: (next: ModelGroup) => void
-  onRemove: () => void
-}) {
-  const { t } = useTranslation('chat')
-  const updateModel = (modelIndex: number, patch: Partial<ModelItem>) =>
-    onChange({
-      ...group,
-      models: group.models.map((model, index) =>
-        index === modelIndex ? { ...model, ...patch } : model,
-      ),
-    })
-
-  return (
-    <Panel className="flex flex-col gap-4 p-4">
-      <div className="flex items-center gap-3">
-        <Switch
-          checked={!!group.enabled}
-          onChange={(enabled) => onChange({ ...group, enabled })}
-          label={<span className="sr-only">{t('settings.ai.enabled')}</span>}
-        />
-        <Input
-          className="grow system-md-semibold"
-          value={group.title}
-          placeholder={t('settings.ai.groupTitlePlaceholder')}
-          onChange={(event) => onChange({ ...group, title: event.target.value })}
-        />
-        <IconButton
-          variant="destructive"
-          icon="icon-[ri--delete-bin-line]"
-          label={t('settings.ai.removeGroup')}
-          onClick={onRemove}
-        />
-      </div>
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <Field label={t('settings.ai.protocol')}>
-          <Select
-            value={resolveModelProtocol(group)}
-            options={MODEL_PROTOCOLS.map((protocol) => ({
-              value: protocol,
-              label: t(`settings.ai.protocols.${protocol}`),
-            }))}
-            onChange={(protocol) => onChange({ ...group, protocol: protocol as ModelProtocol })}
-          />
-        </Field>
-        <Field label={t('settings.ai.apiUrl')}>
-          <Input
-            value={group.api_url}
-            placeholder="https://api.example.com/..."
-            onChange={(event) => onChange({ ...group, api_url: event.target.value })}
-          />
-        </Field>
-        <Field label={t('settings.ai.apiKey')}>
-          <Input
-            type="password"
-            autoComplete="new-password"
-            value={group.api_key}
-            placeholder="sk-..."
-            onChange={(event) => onChange({ ...group, api_key: event.target.value })}
-          />
-        </Field>
-      </div>
-      <div className="flex flex-col gap-2 rounded-lg bg-background-section p-3">
-        <div className="flex items-center justify-between">
-          <span className="text-text-tertiary system-xs-medium-uppercase">
-            {t('settings.ai.models')}
-          </span>
-          <Button
-            size="small"
-            variant="ghost-accent"
-            onClick={() =>
-              onChange({ ...group, models: [...group.models, { name: '', enabled: true }] })
-            }
-          >
-            <span className="icon-[ri--add-line] size-3.5" />
-            {t('settings.ai.addModel')}
-          </Button>
-        </div>
-        {group.models.length === 0 ? (
-          <p className="py-1 text-text-tertiary system-xs-regular">{t('settings.ai.noModels')}</p>
-        ) : (
-          group.models.map((model, modelIndex) => (
-            <div key={modelIndex} className="flex items-center gap-2">
-              <Checkbox
-                checked={!!model.enabled}
-                onChange={(enabled) => updateModel(modelIndex, { enabled })}
-              />
-              <Input
-                size="small"
-                className="grow"
-                value={model.name}
-                placeholder={t('settings.ai.modelPlaceholder')}
-                onChange={(event) => updateModel(modelIndex, { name: event.target.value })}
-              />
-              <IconButton
-                size="md"
-                variant="destructive"
-                icon="icon-[ri--close-line]"
-                label={t('settings.ai.removeModel')}
-                onClick={() =>
-                  onChange({
-                    ...group,
-                    models: group.models.filter((_, index) => index !== modelIndex),
-                  })
-                }
-              />
-            </div>
-          ))
-        )}
-      </div>
-    </Panel>
+function hasOverride(override: AgentOverride | undefined) {
+  return Boolean(
+    override &&
+      (override.working_dir.trim() ||
+        override.default_model.trim() ||
+        override.timeout_seconds > 0 ||
+        Object.keys(override.secret_env).length > 0),
   )
 }
 
-export function ProjectAiModelsSection({ projectId }: PluginProjectSettingsSectionProps) {
-  const { t } = useTranslation('chat')
-  const queryClient = useQueryClient()
-  const configQuery = useQuery({
-    queryKey: pluginKeys.projectConfig(projectId, 'ai'),
-    queryFn: () => pluginsApi.getProjectConfig(projectId, 'ai'),
-  })
-
-  const [groups, setGroups] = useState<ModelGroup[]>([])
-  const [baseline, setBaseline] = useState<ModelGroup[]>([])
-
-  useEffect(() => {
-    if (!configQuery.data) return
-    const next = normalizeGroups(configQuery.data.config?.model_groups)
-    setGroups(next)
-    setBaseline(next)
-  }, [configQuery.data])
-
-  const saveMutation = useMutation({
-    mutationFn: (nextGroups: ModelGroup[]) =>
-      pluginsApi.updateProjectConfig(projectId, 'ai', { model_groups: nextGroups }),
-    onSuccess: (response) => {
-      const next = normalizeGroups(response.config?.model_groups)
-      setGroups(next)
-      setBaseline(next)
-      queryClient.invalidateQueries({ queryKey: pluginKeys.projectConfig(projectId, 'ai') })
-      toast.success(t('settings.saved'))
-    },
-    onError: (error) => toast.error(errorMessage(error)),
-  })
-
-  if (configQuery.isPending) {
-    return <Loading />
-  }
-
-  const dirty = JSON.stringify(groups) !== JSON.stringify(baseline)
+function OverrideCard({
+  agent,
+  provider,
+  override,
+  savedSecretKeys,
+  projectId,
+  workspaceRoot,
+  maxTimeout,
+  onChange,
+}: {
+  agent: AgentInfo
+  provider: ProviderMeta | undefined
+  override: AgentOverride
+  savedSecretKeys: string[]
+  projectId: string
+  workspaceRoot: string
+  maxTimeout: number
+  onChange: (next: AgentOverride) => void
+}) {
+  const { t } = useTranslation('aiSettings')
+  const [open, setOpen] = useState(false)
+  const root = workspaceRoot.replace(/\/+$/, '')
+  const dirProblem = workingDirProblem(override.working_dir, root, projectId)
+  const timeoutTooLong = override.timeout_seconds > maxTimeout
+  const models = agent.available_models ?? []
+  const modelInvalid =
+    models.length > 0 && override.default_model !== '' && !models.includes(override.default_model)
+  const update = (patch: Partial<AgentOverride>) => onChange({ ...override, ...patch })
+  const overridden = hasOverride(override)
+  const invalid = Boolean(dirProblem) || timeoutTooLong || modelInvalid
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex items-center justify-between gap-4">
-        <p className="text-text-tertiary system-sm-regular">{t('settings.ai.intro')}</p>
-        <Button
-          variant="secondary-accent"
-          onClick={() =>
-            setGroups((current) => [
-              ...current,
-              {
-                title: 'New Provider',
-                enabled: true,
-                protocol: 'openai_compatible',
-                api_url: '',
-                api_key: '',
-                models: [],
-              },
-            ])
-          }
-        >
-          <span className="icon-[ri--add-line] size-4" />
-          {t('settings.ai.addGroup')}
-        </Button>
-      </div>
-      {groups.length === 0 ? (
-        <Panel>
-          <EmptyState
-            icon="icon-[ri--robot-2-line]"
-            title={t('settings.ai.empty')}
-            description={t('settings.ai.emptyHint')}
-          />
-        </Panel>
-      ) : (
-        <div className="flex flex-col gap-3">
-          {groups.map((group, groupIndex) => (
-            <ModelGroupCard
-              key={groupIndex}
-              group={group}
-              onChange={(next) =>
-                setGroups((current) =>
-                  current.map((item, index) => (index === groupIndex ? next : item)),
-                )
+    <div
+      className={cn(
+        'overflow-hidden rounded-xl border-[0.5px] bg-components-panel-bg',
+        invalid ? 'border-state-destructive-border' : 'border-components-panel-border',
+      )}
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex h-11 w-full items-center gap-2 px-3 text-left hover:bg-state-base-hover"
+      >
+        <span
+          className={cn(
+            'icon-[ri--arrow-right-s-line] size-4 shrink-0 text-text-quaternary transition-transform',
+            open && 'rotate-90',
+          )}
+        />
+        <span className={cn(agentIconClass(agent.icon), 'size-4 shrink-0')} />
+        <span className="min-w-0 truncate text-text-primary system-sm-semibold">
+          {agent.name || agent.id}
+        </span>
+        <span className="truncate text-text-tertiary code-xs-regular">{agent.id}</span>
+        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          {!agent.available && (
+            <Badge tone="orange" icon="icon-[ri--error-warning-line]">
+              {agent.unavailable_reason || t('project.unavailable')}
+            </Badge>
+          )}
+          {overridden && <Badge tone="accent">{t('project.overridden')}</Badge>}
+          {invalid && (
+            <Badge tone="red" icon="icon-[ri--error-warning-line]">
+              {t('project.invalid')}
+            </Badge>
+          )}
+        </span>
+      </button>
+      {open && (
+        <div className="flex flex-col gap-4 border-t-[0.5px] border-divider-regular p-4">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <Field
+              label={t('project.workingDir')}
+              hint={t('project.workingDirHint', { root, projectId })}
+              error={dirProblem ? t(`project.workingDirProblem.${dirProblem}`, { root, projectId }) : undefined}
+              className="md:col-span-2"
+            >
+              <Input
+                value={override.working_dir}
+                invalid={Boolean(dirProblem)}
+                className="font-mono"
+                placeholder={`${root}/${projectId}/repo`}
+                onChange={(event) => update({ working_dir: event.target.value })}
+              />
+            </Field>
+            <Field
+              label={t('project.defaultModel')}
+              hint={
+                agent.default_model
+                  ? t('project.defaultModelInherit', { model: agent.default_model })
+                  : t('project.defaultModelHint')
               }
-              onRemove={() =>
-                setGroups((current) => current.filter((_, index) => index !== groupIndex))
-              }
+              error={modelInvalid ? t('project.modelNotAllowed') : undefined}
+            >
+              {models.length > 0 ? (
+                <Select
+                  value={override.default_model}
+                  options={[
+                    { value: '', label: t('project.inherit') },
+                    ...models.map((model) => ({ value: model, label: model })),
+                  ]}
+                  onChange={(default_model) => update({ default_model })}
+                />
+              ) : (
+                <Input
+                  value={override.default_model}
+                  placeholder={t('project.inherit')}
+                  onChange={(event) => update({ default_model: event.target.value })}
+                />
+              )}
+            </Field>
+            <Field
+              label={t('project.timeout')}
+              hint={t('project.timeoutHint', { max: maxTimeout })}
+              error={timeoutTooLong ? t('project.timeoutTooLong', { max: maxTimeout }) : undefined}
+            >
+              <NumberInput
+                value={override.timeout_seconds}
+                max={maxTimeout}
+                invalid={timeoutTooLong}
+                onChange={(timeout_seconds) => update({ timeout_seconds })}
+              />
+            </Field>
+          </div>
+          <Field label={t('project.secretEnv')} hint={t('project.secretEnvHint')}>
+            {provider ? (
+              <SecretEnvEditor
+                value={override.secret_env}
+                savedKeys={savedSecretKeys}
+                allowedKeys={provider.secret_env_keys ?? []}
+                onChange={(secret_env) => update({ secret_env })}
+              />
+            ) : (
+              <span className="text-text-destructive system-xs-regular">
+                {t('agent.providerDisabledDescription', { provider: agent.provider })}
+              </span>
+            )}
+          </Field>
+          {overridden && (
+            <IconButton
+              icon="icon-[ri--arrow-go-back-line]"
+              label={t('project.resetOverride')}
+              className="self-end"
+              onClick={() => onChange(emptyOverride())}
             />
-          ))}
+          )}
         </div>
       )}
-      <SaveBar
-        dirty={dirty}
-        loading={saveMutation.isPending}
-        label={t('settings.save')}
-        onSave={() => saveMutation.mutate(groups)}
+    </div>
+  )
+}
+
+export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSettingsSectionProps) {
+  const { t } = useTranslation('aiSettings')
+  const queryClient = useQueryClient()
+  const configQuery = useQuery({
+    queryKey: pluginKeys.projectConfig(projectId, PLUGIN_ID),
+    queryFn: () => pluginsApi.getProjectConfig(projectId, PLUGIN_ID),
+    enabled: Boolean(projectId),
+  })
+  // All global agents (candidates for binding). Falls back to the project's effective agents.
+  const agentsQuery = useQuery({
+    queryKey: [...aiKeys.agents(null), 'for-project', projectId],
+    queryFn: async () => {
+      try {
+        return await aiApi.agents(null)
+      } catch {
+        return aiApi.agents(projectId)
+      }
+    },
+    enabled: Boolean(projectId),
+  })
+  const providersQuery = useProviders()
+  const providersByKey = useMemo(() => providerMap(providersQuery.data), [providersQuery.data])
+
+  const [form, setForm] = useState<AiProjectConfig>(() => normalizeProjectConfig({}))
+  const [baseline, setBaseline] = useState<AiProjectConfig>(() => normalizeProjectConfig({}))
+  const [initialized, setInitialized] = useState(false)
+
+  useEffect(() => {
+    if (!configQuery.data || initialized) return
+    const next = normalizeProjectConfig(configQuery.data.config)
+    setForm(next)
+    setBaseline(next)
+    setInitialized(true)
+  }, [configQuery.data, initialized])
+
+  const dirty = initialized && JSON.stringify(form) !== JSON.stringify(baseline)
+
+  useEffect(() => {
+    onDirtyChange(dirty)
+    return () => onDirtyChange(false)
+  }, [dirty, onDirtyChange])
+
+  const allAgents = useMemo(() => agentsQuery.data ?? [], [agentsQuery.data])
+  const hints = projectConfigHints(configQuery.data?.config)
+  const effectiveAgents = form.inherit_global_agents
+    ? allAgents
+    : allAgents.filter((agent) => form.bound_agent_ids.includes(agent.id))
+  const secretKeysFor = (agentId: string) => {
+    const agent = allAgents.find((item) => item.id === agentId)
+    return agent ? providersByKey.get(agent.provider)?.secret_env_keys : undefined
+  }
+
+  const saveMutation = useMutation({
+    mutationFn: () =>
+      pluginsApi.updateProjectConfig(
+        projectId,
+        PLUGIN_ID,
+        serializeProjectConfig(form, baseline, {
+          knownAgentIds: agentsQuery.isSuccess ? allAgents.map((agent) => agent.id) : undefined,
+          secretKeysFor,
+        }),
+      ),
+    onSuccess: (response) => {
+      queryClient.setQueryData(pluginKeys.projectConfig(projectId, PLUGIN_ID), response)
+      void queryClient.invalidateQueries({ queryKey: chatKeys.projects() })
+      void queryClient.invalidateQueries({ queryKey: aiKeys.all })
+      const next = normalizeProjectConfig(response.config)
+      setForm(next)
+      setBaseline(next)
+      toast.success(t('saved'))
+    },
+    onError: (error) => toast.error(errorMessage(error, t('saveFailed'))),
+  })
+
+  if (configQuery.isPending || agentsQuery.isPending) return <Loading className="py-12" />
+  if (configQuery.isError) {
+    return (
+      <Alert tone="error" title={t('loadFailed')}>
+        {errorMessage(configQuery.error)}
+      </Alert>
+    )
+  }
+
+  const root = hints.workspace_root.replace(/\/+$/, '')
+  const save = () => {
+    for (const agent of effectiveAgents) {
+      const override = form.agent_overrides[agent.id]
+      if (!override) continue
+      const models = agent.available_models ?? []
+      if (
+        workingDirProblem(override.working_dir, root, projectId) ||
+        override.timeout_seconds > hints.max_timeout_seconds ||
+        (models.length > 0 && override.default_model && !models.includes(override.default_model))
+      ) {
+        toast.error(t('validation.title'), t('project.fixOverride', { name: agent.name || agent.id }))
+        return
+      }
+    }
+    saveMutation.mutate()
+  }
+
+  const defaultMissing =
+    form.default_agent_id !== '' &&
+    !effectiveAgents.some((agent) => agent.id === form.default_agent_id)
+  const updateOverride = (agentId: string, next: AgentOverride) =>
+    setForm((current) => ({
+      ...current,
+      agent_overrides: { ...current.agent_overrides, [agentId]: next },
+    }))
+
+  return (
+    <div className="flex flex-col gap-6">
+      {agentsQuery.isError && (
+        <Alert tone="error" title={t('project.agentsFailed')}>
+          {errorMessage(agentsQuery.error)}
+        </Alert>
+      )}
+      <Panel className="p-5">
+        <FieldGroup title={t('project.bindingTitle')} description={t('project.bindingDescription')}>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-text-primary system-sm-medium">
+                {t('project.inheritGlobal')}
+              </span>
+              <span className="text-text-tertiary system-xs-regular">
+                {t('project.inheritHint')}
+              </span>
+            </div>
+            <Switch
+              checked={form.inherit_global_agents}
+              onChange={(inherit_global_agents) =>
+                setForm((current) => ({ ...current, inherit_global_agents }))
+              }
+            />
+          </div>
+          {!form.inherit_global_agents && (
+            <Field label={t('project.boundAgents')} hint={t('project.boundAgentsHint')}>
+              <MultiSelect
+                value={form.bound_agent_ids}
+                placeholder={t('project.boundAgentsPlaceholder')}
+                options={allAgents.map((agent) => ({
+                  value: agent.id,
+                  label: agent.name || agent.id,
+                  icon: agentIconClass(agent.icon),
+                  description: agent.provider_display_name || agent.provider,
+                }))}
+                onChange={(bound_agent_ids) =>
+                  setForm((current) => ({ ...current, bound_agent_ids }))
+                }
+              />
+            </Field>
+          )}
+          <Field
+            label={t('project.defaultAgent')}
+            hint={t('project.defaultAgentHint')}
+            error={defaultMissing ? t('project.defaultAgentMissing') : undefined}
+          >
+            <Select
+              value={form.default_agent_id}
+              options={[
+                { value: '', label: t('project.defaultAgentAuto') },
+                ...effectiveAgents.map((agent) => ({
+                  value: agent.id,
+                  label: agent.name || agent.id,
+                  icon: agentIconClass(agent.icon),
+                })),
+                ...(defaultMissing
+                  ? [{ value: form.default_agent_id, label: form.default_agent_id, disabled: true }]
+                  : []),
+              ]}
+              onChange={(default_agent_id) =>
+                setForm((current) => ({ ...current, default_agent_id }))
+              }
+            />
+          </Field>
+        </FieldGroup>
+      </Panel>
+
+      <Panel className="p-5">
+        <FieldGroup
+          title={t('project.overridesTitle')}
+          description={t('project.overridesDescription')}
+        >
+          {effectiveAgents.length === 0 ? (
+            <EmptyState
+              icon="icon-[ri--robot-2-line]"
+              title={t('project.noAgents')}
+              description={
+                allAgents.length === 0 ? t('project.noGlobalAgents') : t('project.noBoundAgents')
+              }
+            />
+          ) : (
+            <div className="flex flex-col gap-2">
+              {effectiveAgents.map((agent) => (
+                <OverrideCard
+                  key={agent.id}
+                  agent={agent}
+                  provider={providersByKey.get(agent.provider)}
+                  override={form.agent_overrides[agent.id] ?? emptyOverride()}
+                  savedSecretKeys={Object.keys(baseline.agent_overrides[agent.id]?.secret_env ?? {})}
+                  projectId={projectId}
+                  workspaceRoot={root}
+                  maxTimeout={hints.max_timeout_seconds}
+                  onChange={(next) => updateOverride(agent.id, next)}
+                />
+              ))}
+            </div>
+          )}
+        </FieldGroup>
+      </Panel>
+
+      <PatExamples
+        projectId={projectId}
+        agentId={form.default_agent_id || effectiveAgents[0]?.id || '<agent_id>'}
       />
+
+      <SaveBar dirty={dirty} loading={saveMutation.isPending} label={t('save')} onSave={save} />
     </div>
   )
 }

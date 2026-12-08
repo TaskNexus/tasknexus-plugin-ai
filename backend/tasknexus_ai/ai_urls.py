@@ -1,11 +1,9 @@
-from django.urls import include, path
-from rest_framework.routers import DefaultRouter
+from django.urls import path
 
-from .views import AgentViewSet
-
-router = DefaultRouter()
-router.register(r"", AgentViewSet, basename="ai")
+from . import views
 
 urlpatterns = [
-    path("", include(router.urls)),
+    path("providers/", views.ProvidersView.as_view(), name="ai-providers"),
+    path("agents/", views.AgentsView.as_view(), name="ai-agents"),
+    path("agents/check/", views.AgentCheckView.as_view(), name="ai-agents-check"),
 ]

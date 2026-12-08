@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next'
 import type { ChatSession } from '@/service/chat'
-import { Badge, Button, IconButton, Skeleton, cn } from '@tasknexus/plugin-sdk'
+import { Badge, Button, IconButton, Skeleton, StatusDot, cn } from '@tasknexus/plugin-sdk'
 
 type SessionSidebarProps = {
   sessions: ChatSession[]
@@ -76,6 +76,14 @@ export function SessionSidebar({
                 <span className="min-w-0 grow truncate system-sm-medium">
                   {session.title || t('untitled')}
                 </span>
+                {session.active_run_id ? (
+                  <StatusDot tone="success" pulse className="shrink-0" />
+                ) : null}
+                {session.legacy && (
+                  <Badge tone="gray" className="group-focus-within:hidden group-hover:hidden">
+                    {t('legacy')}
+                  </Badge>
+                )}
                 {pipeline ? (
                   <Badge tone="orange">{t('pipeline')}</Badge>
                 ) : (

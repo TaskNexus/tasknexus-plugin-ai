@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { ChatToolCall, ChatToolResult } from '@/service/chat'
-import { Badge, Spinner, cn } from '@tasknexus/plugin-sdk'
+import { Alert, Badge, Spinner, cn } from '@tasknexus/plugin-sdk'
+import type { RunUsage } from '@/service/chat'
 import { toolShortName } from '../chat-messages'
+import { visibleParts, type AssistantTurn, type ToolCallView } from '../run-reducer'
 import { Markdown } from './markdown'
 
 function AssistantAvatar() {
@@ -34,13 +35,14 @@ export function UserMessage({ content }: { content: string }) {
   )
 }
 
-function ThoughtBlock({ thought }: { thought: string }) {
+function ThoughtBlock({ text, defaultOpen }: { text: string; defaultOpen: boolean }) {
   const { t } = useTranslation('chat')
-  const [open, setOpen] = useState(true)
+  const [open, setOpen] = useState(defaultOpen)
   return (
-    <div className="mb-2">
+    <div>
       <button
         type="button"
+        aria-expanded={open}
         onClick={() => setOpen(!open)}
         className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-text-tertiary system-xs-medium hover:bg-state-base-hover"
       >
@@ -50,34 +52,14 @@ function ThoughtBlock({ thought }: { thought: string }) {
       </button>
       {open && (
         <div className="ml-2 mt-1 whitespace-pre-wrap border-l-2 border-divider-regular pl-3 text-text-tertiary body-sm-regular">
-          {thought}
+          {text}
         </div>
       )}
     </div>
   )
 }
 
-export function AssistantMessage({
-  content,
-  thought,
-  continued,
-}: {
-  content: string
-  thought?: string
-  continued: boolean
-}) {
-  return (
-    <div className={cn('flex gap-3', continued && '-mt-2')}>
-      {continued ? <div className="w-7 shrink-0" /> : <AssistantAvatar />}
-      <div className="min-w-0 grow pt-1 text-text-primary body-md-regular">
-        {thought && <ThoughtBlock thought={thought} />}
-        {content && <Markdown content={content} />}
-      </div>
-    </div>
-  )
-}
-
-function JsonBlock({ children, className }: { children: string; className?: string }) {
+function CodeBlock({ children, className }: { children: string; className?: string }) {
   return (
     <pre
       className={cn(
@@ -90,65 +72,173 @@ function JsonBlock({ children, className }: { children: string; className?: stri
   )
 }
 
-export function ToolCallMessage({
-  calls,
-  results,
-  done,
-}: {
-  calls: ChatToolCall[]
-  results?: ChatToolResult[]
-  done: boolean
-}) {
+function formatInput(input: unknown) {
+  if (input === null || input === undefined) return ''
+  if (typeof input === 'string') return input
+  try {
+    const text = JSON.stringify(input, null, 2)
+    return text === '{}' ? '' : text
+  } catch {
+    return String(input)
+  }
+}
+
+function toolSummary(input: unknown) {
+  if (!input || typeof input !== 'object') return typeof input === 'string' ? input : ''
+  const record = input as Record<string, unknown>
+  for (const key of ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'description']) {
+    if (typeof record[key] === 'string' && record[key]) return record[key] as string
+  }
+  return ''
+}
+
+export function ToolCallCard({ call, done }: { call: ToolCallView; done: boolean }) {
   const { t } = useTranslation('chat')
   const [open, setOpen] = useState(false)
+  const input = formatInput(call.input)
+  const summary = toolSummary(call.input)
+  const finished = done || call.output !== null
   return (
-    <div className="pl-10">
-      <div className="overflow-hidden rounded-xl border-[0.5px] border-components-panel-border bg-components-panel-bg shadow-xs">
-        <button
-          type="button"
-          onClick={() => setOpen(!open)}
-          className="flex h-9 w-full items-center gap-2 px-3 text-left hover:bg-state-base-hover"
-        >
-          <Chevron open={open} />
-          <span className="icon-[ri--hammer-line] size-4 shrink-0 text-text-warning" />
-          <span className="shrink-0 text-text-secondary system-sm-medium">{t('toolCall')}</span>
-          <span className="min-w-0 grow truncate text-text-tertiary system-xs-regular">
-            {calls.map((call) => toolShortName(call.name)).join(', ')}
-          </span>
-          {done ? (
-            <Badge tone="green" icon="icon-[ri--check-line]">
-              {t('toolDone')}
-            </Badge>
-          ) : (
-            <Spinner size={12} className="text-text-warning" />
+    <div className="overflow-hidden rounded-xl border-[0.5px] border-components-panel-border bg-components-panel-bg shadow-xs">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex h-9 w-full items-center gap-2 px-3 text-left hover:bg-state-base-hover"
+      >
+        <Chevron open={open} />
+        <span
+          className={cn(
+            'icon-[ri--hammer-line] size-4 shrink-0',
+            call.isError ? 'text-text-destructive' : 'text-text-warning',
           )}
-        </button>
-        {open && (
-          <div className="border-t-[0.5px] border-divider-regular">
-            {calls.map((call, index) => (
-              <div
-                key={index}
-                className="flex flex-col gap-2 border-b-[0.5px] border-divider-subtle px-3 py-2.5 last:border-b-0"
+        />
+        <span className="shrink-0 text-text-secondary system-sm-medium">
+          {toolShortName(call.name)}
+        </span>
+        <span className="min-w-0 grow truncate text-text-tertiary code-xs-regular">{summary}</span>
+        {call.isError ? (
+          <Badge tone="red" icon="icon-[ri--close-line]">
+            {t('toolFailed')}
+          </Badge>
+        ) : call.output !== null ? (
+          <Badge tone="green" icon="icon-[ri--check-line]">
+            {t('toolDone')}
+          </Badge>
+        ) : finished ? null : (
+          <Spinner size={12} className="text-text-warning" />
+        )}
+      </button>
+      {open && (
+        <div className="flex flex-col gap-2 border-t-[0.5px] border-divider-regular px-3 py-2.5">
+          {input && (
+            <div className="flex flex-col gap-1">
+              <span className="text-text-tertiary system-xs-medium">{t('arguments')}</span>
+              <CodeBlock className="max-h-60 overflow-y-auto">{input}</CodeBlock>
+            </div>
+          )}
+          {call.output !== null && (
+            <div className="flex flex-col gap-1">
+              <span
+                className={cn(
+                  'system-xs-medium',
+                  call.isError ? 'text-text-destructive' : 'text-text-success',
+                )}
               >
-                <span className="w-fit rounded-md bg-badge-orange-bg px-1.5 py-0.5 text-badge-orange-text code-xs-regular">
-                  {toolShortName(call.name)}
-                </span>
-                {Object.keys(call.arguments).length > 0 && (
-                  <div className="flex flex-col gap-1">
-                    <span className="text-text-tertiary system-xs-medium">{t('arguments')}</span>
-                    <JsonBlock>{JSON.stringify(call.arguments, null, 2)}</JsonBlock>
-                  </div>
-                )}
-                {results?.[index] && (
-                  <div className="flex flex-col gap-1">
-                    <span className="text-text-success system-xs-medium">{t('result')}</span>
-                    <JsonBlock className="max-h-40 overflow-y-auto">
-                      {results[index].content}
-                    </JsonBlock>
-                  </div>
-                )}
-              </div>
-            ))}
+                {t('result')}
+              </span>
+              <CodeBlock className="max-h-60 overflow-y-auto">
+                {call.output || t('emptyOutput')}
+              </CodeBlock>
+            </div>
+          )}
+          {!input && call.output === null && (
+            <span className="text-text-quaternary system-xs-regular">{t('toolRunning')}</span>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function formatNumber(value: number) {
+  return new Intl.NumberFormat().format(value)
+}
+
+function UsageLine({ usage }: { usage: RunUsage }) {
+  const { t } = useTranslation('chat')
+  const entries: string[] = []
+  if (usage.input_tokens !== undefined)
+    entries.push(t('usage.input', { value: formatNumber(usage.input_tokens) }))
+  if (usage.output_tokens !== undefined)
+    entries.push(t('usage.output', { value: formatNumber(usage.output_tokens) }))
+  if (usage.cache_read_tokens)
+    entries.push(t('usage.cache', { value: formatNumber(usage.cache_read_tokens) }))
+  if (usage.cost_usd !== undefined) entries.push(`$${usage.cost_usd.toFixed(4)}`)
+  if (usage.duration_ms !== undefined)
+    entries.push(t('usage.duration', { value: (usage.duration_ms / 1000).toFixed(1) }))
+  if (entries.length === 0) return null
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-text-quaternary system-2xs-regular">
+      <span className="icon-[ri--bar-chart-2-line] size-3" />
+      {entries.map((entry, index) => (
+        <span key={index}>{entry}</span>
+      ))}
+    </div>
+  )
+}
+
+const statusTone = { cancelled: 'gray', timeout: 'orange', failed: 'red' } as const
+
+export function AssistantTurnMessage({
+  turn,
+  continued,
+}: {
+  turn: AssistantTurn
+  continued: boolean
+}) {
+  const { t } = useTranslation('chat')
+  const parts = visibleParts(turn)
+  const waiting = !turn.finished && parts.length === 0
+  const tone =
+    turn.status === 'cancelled' || turn.status === 'timeout' || turn.status === 'failed'
+      ? statusTone[turn.status]
+      : null
+  return (
+    <div className={cn('flex gap-3', continued && '-mt-2')}>
+      {continued ? <div className="w-7 shrink-0" /> : <AssistantAvatar />}
+      <div className="flex min-w-0 grow flex-col gap-2 pt-1 text-text-primary body-md-regular">
+        {parts.map((part, index) =>
+          part.kind === 'text' ? (
+            part.text.trim() ? <Markdown key={index} content={part.text} /> : null
+          ) : part.kind === 'thought' ? (
+            <ThoughtBlock key={index} text={part.text} defaultOpen={!turn.finished} />
+          ) : (
+            <ToolCallCard key={index} call={part.call} done={turn.finished} />
+          ),
+        )}
+        {waiting && (
+          <div className="flex items-center gap-2 text-text-tertiary system-sm-regular">
+            <Spinner size={16} className="text-text-accent" />
+            {turn.status === 'queued' ? t('queued') : t('thinking')}
+          </div>
+        )}
+        {!turn.finished && parts.length > 0 && (
+          <Spinner size={12} className="text-text-quaternary" />
+        )}
+        {turn.errors.map((error, index) => (
+          <Alert key={index} tone="error">
+            <span className="whitespace-pre-wrap break-words">{error}</span>
+          </Alert>
+        ))}
+        {(tone || turn.usage) && (
+          <div className="flex flex-wrap items-center gap-2">
+            {tone && turn.status && (
+              <Badge tone={tone} size="small">
+                {t(`runStatus.${turn.status}`)}
+              </Badge>
+            )}
+            {turn.usage && <UsageLine usage={turn.usage} />}
           </div>
         )}
       </div>
@@ -156,15 +246,12 @@ export function ToolCallMessage({
   )
 }
 
-export function PendingMessage() {
-  const { t } = useTranslation('chat')
+export function NoticeMessage({ tone, content }: { tone: 'error' | 'info'; content: string }) {
   return (
-    <div className="flex gap-3">
-      <AssistantAvatar />
-      <div className="flex items-center gap-2 pt-1 text-text-tertiary system-sm-regular">
-        <Spinner size={16} className="text-text-accent" />
-        {t('thinking')}
-      </div>
+    <div className="pl-10">
+      <Alert tone={tone}>
+        <span className="whitespace-pre-wrap break-words">{content}</span>
+      </Alert>
     </div>
   )
 }

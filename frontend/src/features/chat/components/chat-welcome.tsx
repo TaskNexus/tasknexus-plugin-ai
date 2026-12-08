@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next'
 import { useAuthStore } from '@tasknexus/plugin-sdk'
 
-const suggestionKeys = ['workflows', 'workflowInfo', 'periodicTask', 'currentTime']
+const suggestionKeys = ['explainRepo', 'findBugs', 'writeTests', 'reviewChanges']
 
 function resolveDisplayName(
   user: { nickname?: string; alias?: string; username?: string } | null | undefined,
