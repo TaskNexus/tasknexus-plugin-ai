@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tasknexus-plugin-ai"
-version = "2.2.0"
+version = "2.2.1"
 description = "TaskNexus AI agent base: schedules CLI agents provided by vendor plugins, web chat, PAT API and cross-plugin services"
 requires-python = ">=3.11"
 dependencies = []
