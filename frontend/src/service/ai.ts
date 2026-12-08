@@ -4,6 +4,18 @@ import type { AgentInfo } from './chat'
 
 export type ProviderOptionChoice = { value: string; label: string }
 
+export type ProviderCredentialFieldType = 'secret' | 'url' | 'text' | 'select'
+
+export type ProviderCredentialField = {
+  key: string
+  label: string
+  type: ProviderCredentialFieldType
+  placeholder?: string
+  description?: string
+  choices?: ProviderOptionChoice[]
+  default?: string
+}
+
 export type ProviderOptionField = {
   key: string
   label: string
@@ -25,6 +37,7 @@ export type ProviderMeta = {
   supports_native_session: boolean
   supports_model_override: boolean
   suggested_models: string[]
+  credential_fields?: ProviderCredentialField[]
   secret_env_keys: string[]
   option_fields: ProviderOptionField[]
   enabled: boolean

@@ -27,7 +27,12 @@ class Provider:
   "default_executable": "claude",
   "supports_native_session": true,
   "supports_model_override": true,
+  "supports_dynamic_mcp": true,
   "suggested_models": ["sonnet", "opus"],
+  "credential_fields": [
+    {"key": "ANTHROPIC_API_KEY", "label": "API Key", "type": "secret", "placeholder": "sk-ant-...", "description": "..."},
+    {"key": "ANTHROPIC_BASE_URL", "label": "API Base URL", "type": "url", "placeholder": "https://api.anthropic.com", "description": "..."}
+  ],
   "secret_env_keys": ["ANTHROPIC_API_KEY"],
   "option_fields": [
     {
@@ -59,8 +64,10 @@ class Provider:
 | `native_session_id` | 续聊时的原生会话 ID，首轮为空字符串 |
 | `extra_args` | 全局配置的额外参数（list[str]），追加在厂商参数之后、prompt 之前 |
 | `options` | 全局配置的选项（dict） |
+| `mcp_servers` | 可选，本次运行动态挂载的 HTTP MCP 列表（`[{"name","transport":"http","url","headers"}]`） |
+| `runtime_dir` | 可选，Runner 临时运行时目录（`<cwd>/.tn_runtime/<run_id>`），供 `temp_files` 引用 |
 
-返回 `{"argv": [...], "stdin": str | None}`：
+返回 `{"argv": [...], "stdin": str | None, "env"?: dict[str, str], "temp_files"?: list[dict]}`：
 
 - **prompt 默认通过 stdin 传入**，`stdin` 为 prompt 文本。
 - 若 CLI 不支持 stdin，必须把 prompt 放在 `--` 之后，`stdin` 为 `None`。
@@ -102,7 +109,7 @@ def get_transport(execution_config: dict) -> Transport  # mode: remote_runner（
 ```
 
 - `RemoteHttpTransport(runner_url, runner_token, connect_timeout=10)`：用 `requests` 流式读取 NDJSON。
-- `LocalTransport()`：开发用，在当前进程用 `subprocess` 执行，语义与 Runner 一致（stdin、进程组、超时、环境变量白名单、全局并发信号量 `LOCAL_MAX_CONCURRENCY=2`）。在 gevent worker 里也要能用。
+- `LocalTransport(max_concurrency=2)`：开发用，在当前进程用 `subprocess` 执行，语义与 Runner 一致（stdin、进程组、超时、环境变量白名单、默认并发上限 `LOCAL_MAX_CONCURRENCY=2`，可通过 `execution.max_concurrency` 透传覆盖）。在 gevent worker 里也要能用。
 
 ## 3. Runner HTTP 协议
 
@@ -115,8 +122,11 @@ def get_transport(execution_config: dict) -> Transport  # mode: remote_runner（
 ```json
 {"run_id": "123", "argv": ["claude", "-p", "--output-format", "stream-json"], "stdin": "hello",
  "cwd": "/data/workspaces/1", "home": "/data/home/claude-main", "env": {"ANTHROPIC_API_KEY": "..."},
+ "temp_files": [{"rel_path": "mcp.json", "content": "...", "mode": "0600"}],
  "timeout_seconds": 1800}
 ```
+
+- `temp_files`（可选，最多 32 个文件、总计 ≤ 2 MiB）：仅写入 `<cwd>/.tn_runtime/<run_id>/` 下（禁止 `..` 与绝对路径），退出后由 Runner 自动清理，不入日志。
 
 错误（进程启动前，返回 JSON）：400 校验失败（可执行文件不在白名单、路径不在白名单、env 键被禁止）、409 `run_id` 正在运行、429 并发已满。
 
@@ -159,9 +169,14 @@ def get_transport(execution_config: dict) -> Transport  # mode: remote_runner（
 | `RUNNER_MAX_TIMEOUT_SECONDS` | `7200` | 请求超时取较小值 |
 | `RUNNER_RUN_AS_UID` / `RUNNER_RUN_AS_GID` | `10001` / `10001` | CLI 以该用户运行；服务非 root 时不切换并打印警告 |
 | `RUNNER_PATH` | `/usr/local/bin:/usr/bin:/bin` | CLI 的 PATH，请求不能覆盖 |
+| `RUNNER_ENABLE_PATH_ISOLATION` | `true` | 开启 Linux Landlock 按次路径隔离（内核不支持时 fail-closed，退出码 `125`）；设 `false` 可显式关闭 |
+| `RUNNER_LANDLOCK_RO_PATHS` | 空 | 额外追加到 Landlock 只读白名单的绝对路径列表（逗号分隔） |
+| `RUNNER_LANDLOCK_RW_PATHS` | 空 | 额外追加到 Landlock 读写白名单的绝对路径列表（逗号分隔） |
 
-- CLI 环境从空白构造：`PATH=RUNNER_PATH`、`HOME=home`、`USER`/`LOGNAME=agent`、`LANG=C.UTF-8`、`TERM=dumb`、`NO_COLOR=1`，再合并请求 `env`。
-- 请求 `env` 禁止的键（400）：`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`NODE_OPTIONS`、`NODE_PATH`、`PYTHONPATH`、`PYTHONHOME`、`PYTHONSTARTUP`、`BASH_ENV`、`ENV`、`PROMPT_COMMAND`、`IFS`、`GIT_SSH_COMMAND`，以及 `LD_*`、`DYLD_*` 前缀。键必须匹配 `^[A-Z_][A-Z0-9_]*$`。
+- CLI 环境从空白构造：`PATH=RUNNER_PATH`、`HOME=home`、`TMPDIR=TMP=TEMP=cwd`、`USER`/`LOGNAME=agent`、`LANG=C.UTF-8`、`TERM=dumb`、`NO_COLOR=1`，再合并请求 `env`。
+- 请求 `env` 禁止的键（400）：`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`TMP`、`TEMP`、`NODE_OPTIONS`、`NODE_PATH`、`PYTHONPATH`、`PYTHONHOME`、`PYTHONSTARTUP`、`BASH_ENV`、`ENV`、`PROMPT_COMMAND`、`IFS`、`GIT_SSH_COMMAND`、`_TN_LANDLOCK_CONFIG`，以及 `LD_*`、`DYLD_*` 前缀。键必须匹配 `^[A-Z_][A-Z0-9_]*$`。
+- 开启路径隔离时，子进程通过 `/opt/runner/landlock_exec.py` 施加 Linux Landlock V1 规则后 `execve` 到目标 CLI：仅允许读写本次 `home`、`cwd` 与基础 `/dev/*` 设备，只读系统目录与 CLI 安装目录（不包含 `/opt/runner`），拒绝跨 Agent `home` 与跨项目 `cwd` 访问。
+- `/data/workspaces` 根目录属主为 `root:root 755`（只读），允许 `cwd` 等于根目录但 CLI 无写权限；项目级工作目录为其下子目录。
 - 进程以新会话启动（`start_new_session=True`），终止时先 SIGTERM 整个进程组，5 秒后 SIGKILL。
 
 ## 4. 底座 Web / 外部 API
@@ -239,7 +254,7 @@ data: {"run": Run}
 
 | 方法与路径 | 说明 |
 | :-- | :-- |
-| `GET /api/public/ai/agents/?project_id=` | `[Agent]` |
+| `GET /api/public/ai/agents/?project_id=<id>` | `[Agent]`（`project_id` 必填，缺失返回 400） |
 | `POST /api/public/ai/runs/` | `{"project_id","agent_id"?,"prompt","session_id"? \| "external_session_key"? \| "native_session_id"?,"model"?}` → 201 `{"run","session"}` |
 | `GET /api/public/ai/runs/<id>/` | Run |
 | `POST /api/public/ai/runs/<id>/cancel/` | Run |
@@ -259,7 +274,9 @@ data: {"run": Run}
                 "max_runs_per_user": 2, "workspace_root": "/data/workspaces"},
   "agents": [{"id": "claude-main", "name": "Claude", "provider": "claude", "enabled": true, "executable": "",
               "default_model": "", "available_models": [], "working_dir": "/data/workspaces/{project_id}",
-              "home_dir": "", "timeout_seconds": 0, "extra_args": [], "env": {}, "secret_env": {"ANTHROPIC_API_KEY": "***"},
+              "home_dir": "", "timeout_seconds": 0, "extra_args": [], "env": {},
+              "credentials": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+              "secret_env": {"ANTHROPIC_API_KEY": "***"},
               "options": {}}]
 }
 ```
@@ -272,12 +289,15 @@ data: {"run": Run}
 ```json
 {"inherit_global_agents": true, "bound_agent_ids": [], "default_agent_id": "",
  "agent_overrides": {"claude-main": {"working_dir": "/data/workspaces/3/repo", "default_model": "opus",
-                                       "timeout_seconds": 600, "secret_env": {"ANTHROPIC_API_KEY": "***"}}}}
+                                       "timeout_seconds": 600,
+                                       "credentials": {"ANTHROPIC_BASE_URL": "https://proxy.example.com"},
+                                       "secret_env": {"ANTHROPIC_API_KEY": "***"}}}}
 ```
 
 - 项目级 `working_dir` 必须位于 `<workspace_root>/<project_id>/` 下（`PurePosixPath` 词法校验，拒绝 `..`）。
-- `default_model` 必须在 `available_models` 内（`available_models` 为空时不限制）。
+- `default_model` 必须在 `available_models` 内（`available_models` 为空时不限制，但一律拒绝 `-` 开头或含控制字符的模型名）。
 - `timeout_seconds` 不能超过 `max_timeout_seconds`。
-- `secret_env` 的键必须在厂商 `secret_env_keys` 内。
+- `credentials`（明文 `url`/`text`/`select`）和 `secret_env`（加密 `secret`）的键必须在厂商 `credential_fields` 声明范围内。
+- **原子凭证包隔离**：项目级若配置任意 `url` 类型凭证（自定义 Base URL），必须同时配置至少一个项目级 `secret`（API Key）；只要项目配置了任意 `credentials` 或 `secret_env`，运行时整包替换该 Agent 的全局凭证（不继承全局密钥与全局 `credentials`），且配置自定义 Base URL 时自动将 `home_dir` 隔离为 `<agent_home_dir>/project_<project_id>`。
 - 提交 `executable`、`extra_args`、`env`、`options` 等字段返回 400。
-- 密钥字段提交 `***` 或 `__TN_SECRET_KEEP__` 表示保留原值，空字符串表示删除。
+- 密钥字段提交 `***` 或 `__TN_SECRET_KEEP__` 表示保留原值，空字符串表示删除。厂商插件临时禁用时允许原样保留或删除既有凭证。

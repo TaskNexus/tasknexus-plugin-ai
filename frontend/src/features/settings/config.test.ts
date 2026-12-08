@@ -2,11 +2,14 @@ import type { ProviderMeta, ProviderOptionField } from '@/service/ai'
 import {
   SECRET_MASK,
   agentIdProblem,
+  credentialFieldsProblem,
+  credentialUrlProblem,
   dangerousFields,
   envKeyProblem,
   isDangerousValue,
   normalizeGlobalConfig,
   normalizeProjectConfig,
+  providerCredentialFields,
   secretEnvPayload,
   serializeGlobalConfig,
   serializeProjectConfig,
@@ -35,6 +38,10 @@ const claude: ProviderMeta = {
   supports_native_session: true,
   supports_model_override: true,
   suggested_models: ['sonnet', 'opus'],
+  credential_fields: [
+    { key: 'ANTHROPIC_API_KEY', label: 'API Key', type: 'secret' },
+    { key: 'ANTHROPIC_BASE_URL', label: 'API Base URL', type: 'url' },
+  ],
   secret_env_keys: ['ANTHROPIC_API_KEY'],
   option_fields: [permissionMode, fullAuto],
   enabled: true,
@@ -98,6 +105,45 @@ describe('validation', () => {
     expect(workingDirProblem('/data/workspaces/33', '/data/workspaces', 3)).toBe('outside')
     expect(workingDirProblem('/tmp', '/data/workspaces', 3)).toBe('outside')
   })
+
+  it('validates credential URLs and project atomic credential bundles', () => {
+    const fields = providerCredentialFields(claude)
+    expect(credentialUrlProblem('')).toBeNull()
+    expect(credentialUrlProblem('https://api.anthropic.com')).toBeNull()
+    expect(credentialUrlProblem('ftp://bad.example.com')).toBe('invalidUrl')
+
+    expect(
+      credentialFieldsProblem(fields, { ANTHROPIC_BASE_URL: 'https://proxy.example.com' }, {}, [], {
+        requireSecretForUrl: true,
+      }),
+    ).toBe('urlRequiresSecret')
+    expect(
+      credentialFieldsProblem(
+        fields,
+        { ANTHROPIC_BASE_URL: 'https://proxy.example.com' },
+        { ANTHROPIC_API_KEY: SECRET_MASK },
+        ['ANTHROPIC_API_KEY'],
+        { requireSecretForUrl: true },
+      ),
+    ).toBeNull()
+    expect(
+      credentialFieldsProblem(
+        fields,
+        { ANTHROPIC_BASE_URL: 'https://proxy.example.com' },
+        { ANTHROPIC_API_KEY: 'sk-proj' },
+        [],
+        { requireSecretForUrl: true },
+      ),
+    ).toBeNull()
+
+    const badGlobal = normalizeGlobalConfig({
+      agents: [{ id: 'c', provider: 'claude', credentials: { ANTHROPIC_BASE_URL: 'not-a-url' } }],
+    })
+    expect(validateGlobalConfig(badGlobal, new Map([['claude', claude]]))).toEqual({
+      agentIndex: 0,
+      code: 'credentials.invalidUrl',
+    })
+  })
 })
 
 describe('secrets', () => {
@@ -122,6 +168,7 @@ describe('serialization', () => {
           provider: 'claude',
           extra_args: ['--verbose', ' ', ''],
           env: { FOO: 'bar' },
+          credentials: { ANTHROPIC_BASE_URL: ' https://proxy.example.com ', IGNORED_URL: 'https://no.example.com' },
           secret_env: { ANTHROPIC_API_KEY: SECRET_MASK },
           options: { permission_mode: 'bypassPermissions', removed_option: 1, full_auto: 'true' },
           available_models: ['sonnet', 'sonnet', ' opus '],
@@ -137,6 +184,7 @@ describe('serialization', () => {
       name: 'claude-main',
       extra_args: ['--verbose'],
       env: { FOO: 'bar' },
+      credentials: { ANTHROPIC_BASE_URL: 'https://proxy.example.com' },
       secret_env: { ANTHROPIC_API_KEY: SECRET_MASK },
       options: { permission_mode: 'bypassPermissions', full_auto: true },
       available_models: ['sonnet', 'opus'],
@@ -161,15 +209,17 @@ describe('serialization', () => {
           working_dir: ' /data/workspaces/3/repo ',
           default_model: 'opus',
           timeout_seconds: 600,
+          credentials: { ANTHROPIC_BASE_URL: ' https://proj.example.com ' },
           secret_env: {},
         },
-        codex: { working_dir: '', default_model: '', timeout_seconds: 0, secret_env: {} },
-        gone: { working_dir: '/data/workspaces/3', default_model: '', timeout_seconds: 0, secret_env: {} },
+        codex: { working_dir: '', default_model: '', timeout_seconds: 0, credentials: {}, secret_env: {} },
+        gone: { working_dir: '/data/workspaces/3', default_model: '', timeout_seconds: 0, credentials: {}, secret_env: {} },
       },
     }
     const payload = serializeProjectConfig(form, baseline, {
       knownAgentIds: ['claude-main', 'codex'],
       secretKeysFor: (agentId) => (agentId === 'claude-main' ? ['ANTHROPIC_API_KEY'] : []),
+      credentialKeysFor: (agentId) => (agentId === 'claude-main' ? ['ANTHROPIC_BASE_URL'] : []),
     })
     expect(payload).toEqual({
       inherit_global_agents: false,
@@ -180,6 +230,7 @@ describe('serialization', () => {
           working_dir: '/data/workspaces/3/repo',
           default_model: 'opus',
           timeout_seconds: 600,
+          credentials: { ANTHROPIC_BASE_URL: 'https://proj.example.com' },
           secret_env: { ANTHROPIC_API_KEY: '' },
         },
       },

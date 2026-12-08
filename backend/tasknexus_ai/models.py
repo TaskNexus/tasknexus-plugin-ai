@@ -9,6 +9,8 @@ class ChatSession(models.Model):
         ("api", "API"),
         ("service", "Service"),
         ("pipeline", "Pipeline"),
+        ("autotest", "AutoTest"),
+        ("client_agent", "Client Agent"),
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="chat_sessions")
@@ -115,6 +117,9 @@ class AgentRun(models.Model):
         related_name="+",
     )
     heartbeat_at = models.DateTimeField(null=True, blank=True)
+    caller_meta = models.JSONField(default=dict, blank=True)
+    execution_target = models.CharField(max_length=32, default="runner")
+    runtime_secrets_encrypted = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)

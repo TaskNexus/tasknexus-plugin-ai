@@ -70,6 +70,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(runners_base.MAX_LINE_BYTES, runner_server.MAX_LINE_BYTES)
         self.assertEqual(runners_base.STDERR_TAIL_BYTES, runner_server.STDERR_TAIL_BYTES)
         self.assertEqual(runners_base.KILL_GRACE_SECONDS, runner_server.KILL_GRACE_SECONDS)
+        self.assertEqual(runners_base.RUNTIME_TEMP_DIR_NAME, runner_server.RUNTIME_TEMP_DIR_NAME)
 
     def test_get_transport(self):
         transport = get_transport({"runner_url": "http://ai-agent-runner:8790/", "runner_token": "t"})
@@ -80,6 +81,11 @@ class PackageTests(unittest.TestCase):
         transport = get_transport({"mode": "remote_runner", "runner_url": "http://x", "runner_token": "t"})
         self.assertIsInstance(transport, RemoteHttpTransport)
         self.assertIsInstance(get_transport({"mode": "local"}), LocalTransport)
+        custom_local = get_transport({"mode": "local", "max_concurrency": 5})
+        self.assertIsInstance(custom_local, LocalTransport)
+        self.assertEqual(custom_local.max_concurrency, 5)
+        with self.assertRaises(TransportError):
+            LocalTransport(max_concurrency=0)
         for config in ({}, None, {"runner_url": "http://x"}, {"runner_token": "t"}, {"mode": "ssh"}):
             with self.subTest(config=config):
                 with self.assertRaises(TransportError):

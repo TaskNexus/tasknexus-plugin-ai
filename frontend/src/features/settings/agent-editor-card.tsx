@@ -23,9 +23,10 @@ import {
   dangerousFields,
   isDangerousValue,
   optionValue,
+  providerCredentialFields,
   type GlobalAgentConfig,
 } from './config'
-import { EnvEditor, ListEditor, NumberInput, SecretEnvEditor } from './form-controls'
+import { CredentialFieldsEditor, EnvEditor, ListEditor, NumberInput } from './form-controls'
 
 function OptionField({
   field,
@@ -150,14 +151,25 @@ export function AgentEditorCard({
 
   const changeProvider = (next: string) => {
     const meta = providers.find((item) => item.provider === next)
-    const allowed = new Set(meta?.secret_env_keys ?? [])
+    const nextFields = providerCredentialFields(meta)
+    const allowedSecrets = new Set(
+      nextFields.filter((field) => field.type === 'secret').map((field) => field.key),
+    )
+    const allowedCredentials = new Set(
+      nextFields.filter((field) => field.type !== 'secret').map((field) => field.key),
+    )
     const secretEnv: Record<string, string> = {}
     for (const [key, value] of Object.entries(agent.secret_env)) {
-      if (allowed.has(key)) secretEnv[key] = value
+      if (allowedSecrets.has(key)) secretEnv[key] = value
+    }
+    const credentials: Record<string, string> = {}
+    for (const [key, value] of Object.entries(agent.credentials)) {
+      if (allowedCredentials.has(key)) credentials[key] = value
     }
     update({
       provider: next,
       options: {},
+      credentials,
       secret_env: secretEnv,
       name: agent.name || meta?.display_name || '',
     })
@@ -339,6 +351,25 @@ export function AgentEditorCard({
             </Field>
           </div>
 
+          <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
+            <div className="flex flex-col gap-0.5">
+              <span className="text-text-tertiary system-xs-medium-uppercase">
+                {t('agent.credentials')}
+              </span>
+              <span className="text-text-tertiary system-xs-regular">
+                {t('agent.credentialsHint')}
+              </span>
+            </div>
+            <CredentialFieldsEditor
+              fields={providerCredentialFields(provider)}
+              credentials={agent.credentials}
+              secretEnv={agent.secret_env}
+              savedSecretKeys={Object.keys(saved?.secret_env ?? {})}
+              disabled={!provider}
+              onChange={({ credentials, secret_env }) => update({ credentials, secret_env })}
+            />
+          </div>
+
           {provider && provider.option_fields.length > 0 && (
             <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
               <span className="text-text-tertiary system-xs-medium-uppercase">
@@ -376,16 +407,6 @@ export function AgentEditorCard({
 
           <Field label={t('agent.env')} hint={t('agent.envHint')}>
             <EnvEditor value={agent.env} onChange={(env) => update({ env })} />
-          </Field>
-
-          <Field label={t('agent.secretEnv')} hint={t('agent.secretEnvHint')}>
-            <SecretEnvEditor
-              value={agent.secret_env}
-              savedKeys={Object.keys(saved?.secret_env ?? {})}
-              allowedKeys={provider?.secret_env_keys ?? []}
-              disabled={!provider}
-              onChange={(secret_env) => update({ secret_env })}
-            />
           </Field>
         </>
       )}

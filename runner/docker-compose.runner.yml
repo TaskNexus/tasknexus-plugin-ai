@@ -23,6 +23,7 @@ services:
       - RUNNER_MAX_CONCURRENCY=${AI_RUNNER_MAX_CONCURRENCY:-4}
       - RUNNER_MAX_TIMEOUT_SECONDS=${AI_RUNNER_MAX_TIMEOUT_SECONDS:-7200}
       - RUNNER_ALLOWED_EXECUTABLES=${AI_RUNNER_ALLOWED_EXECUTABLES:-claude,codex,gemini,cursor-agent,kiro-cli,codebuddy,dsh}
+      - RUNNER_ENABLE_PATH_ISOLATION=${AI_RUNNER_ENABLE_PATH_ISOLATION:-true}
       - TZ=Asia/Shanghai
     volumes:
       - ai_runner_home:/data/home

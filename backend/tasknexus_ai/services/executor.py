@@ -6,17 +6,21 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from typing import Any
 
-from django.db import connection
+from django.db import close_old_connections, connection
 from django.utils import timezone
+
+from plugin_system.crypto import decrypt_secret
 
 from ..config_schema import AgentConfigError, get_execution_config, resolve_project_agent
 from ..events import RunEventWriter, publish_run_update
 from ..models import AgentRun, ChatMessage, ChatSession
 from ..runners import TransportBusy, TransportError, get_transport
+from ..runners.base import RUNTIME_TEMP_DIR_NAME
 
 logger = logging.getLogger("django")
 
@@ -51,18 +55,23 @@ class _Heartbeat(threading.Thread):
     def run(self) -> None:
         try:
             while not self._stop_event.wait(self.interval):
-                AgentRun.objects.filter(id=self.run_id, status=AgentRun.STATUS_RUNNING).update(heartbeat_at=timezone.now())
-                cancel_requested = (
-                    AgentRun.objects.filter(id=self.run_id).values_list("cancel_requested", flat=True).first()
-                )
+                try:
+                    AgentRun.objects.filter(id=self.run_id, status=AgentRun.STATUS_RUNNING).update(
+                        heartbeat_at=timezone.now()
+                    )
+                    cancel_requested = (
+                        AgentRun.objects.filter(id=self.run_id).values_list("cancel_requested", flat=True).first()
+                    )
+                except Exception:
+                    logger.exception("AI run %s heartbeat db error", self.run_id)
+                    close_old_connections()
+                    continue
                 if cancel_requested and not self.cancel_sent:
                     self.cancel_sent = True
                     try:
                         self.transport.cancel(str(self.run_id))
                     except Exception:
                         logger.warning("AI run %s cancel from heartbeat failed", self.run_id, exc_info=True)
-        except Exception:
-            logger.exception("AI run %s heartbeat crashed", self.run_id)
         finally:
             connection.close()
 
@@ -158,6 +167,12 @@ def execute_agent_run(run_id: int) -> None:
             raise AgentConfigError(agent.unavailable_reason or "厂商插件未启用。")
         provider = agent.provider
         prompt = run.user_message.content if run.user_message else ""
+        effective_cwd = session.working_dir or agent.working_dir
+        runtime_dir = f"{effective_cwd.rstrip('/')}/{RUNTIME_TEMP_DIR_NAME}/{run.id}"
+        mcp_servers: list[dict[str, Any]] = []
+        if run.runtime_secrets_encrypted:
+            runtime_payload = json.loads(decrypt_secret(run.runtime_secrets_encrypted))
+            mcp_servers = list(runtime_payload.get("mcp_servers") or [])
         request = {
             "prompt": prompt,
             "executable": agent.executable,
@@ -165,6 +180,8 @@ def execute_agent_run(run_id: int) -> None:
             "native_session_id": session.native_session_id or "",
             "extra_args": list(agent.extra_args),
             "options": dict(agent.options),
+            "mcp_servers": mcp_servers,
+            "runtime_dir": runtime_dir,
         }
         try:
             command = provider.build_command(request) or {}
@@ -174,20 +191,35 @@ def execute_agent_run(run_id: int) -> None:
         if not argv:
             raise AgentConfigError("厂商插件没有返回命令。")
         stdin = command.get("stdin")
+        run_env = dict(agent.env)
+        extra_command_env = command.get("env") or {}
+        if isinstance(extra_command_env, dict):
+            run_env.update({str(key): str(value) for key, value in extra_command_env.items()})
+        temp_files = list(command.get("temp_files") or [])
         state = provider.create_parse_state() or {}
 
-        transport = get_transport(get_execution_config(include_secrets=True))
+        execution = get_execution_config(include_secrets=True)
+        override_timeout = (run.caller_meta or {}).get("timeout_seconds")
+        effective_timeout = (
+            min(int(override_timeout), execution["max_timeout_seconds"])
+            if override_timeout
+            else agent.timeout_seconds
+        )
+        transport = get_transport(execution)
         heartbeat = _Heartbeat(run.id, transport)
         heartbeat.start()
-        for item in transport.run(
-            run_id=str(run.id),
-            argv=argv,
-            stdin=stdin if stdin is None else str(stdin),
-            cwd=session.working_dir or agent.working_dir,
-            home=session.home_dir or agent.home_dir,
-            env=agent.env,
-            timeout_seconds=agent.timeout_seconds,
-        ):
+        run_kwargs: dict[str, Any] = {
+            "run_id": str(run.id),
+            "argv": argv,
+            "stdin": stdin if stdin is None else str(stdin),
+            "cwd": effective_cwd,
+            "home": session.home_dir or agent.home_dir,
+            "env": run_env,
+            "timeout_seconds": effective_timeout,
+        }
+        if temp_files:
+            run_kwargs["temp_files"] = temp_files
+        for item in transport.run(**run_kwargs):
             item_type = item.get("type")
             if item_type == "stdout":
                 for event in _safe_provider_events(provider.parse_stdout_line, str(item.get("line") or ""), state):
@@ -243,6 +275,7 @@ def _complete(
 ) -> None:
     run.refresh_from_db(fields=["cancel_requested", "status"])
     return_code = exit_info.get("return_code")
+    already_emitted = False
     if exit_info.get("cancelled") or run.cancel_requested:
         status, error = AgentRun.STATUS_CANCELLED, "已取消。"
     elif exit_info.get("timed_out"):
@@ -251,13 +284,18 @@ def _complete(
         status, error = AgentRun.STATUS_FAILED, transport_error
     elif return_code not in (0, None) or collector.errors:
         status = AgentRun.STATUS_FAILED
-        error = "\n".join(item for item in collector.errors if item) or f"进程退出码 {return_code}。"
+        emitted_errors = [item for item in collector.errors if item]
+        if emitted_errors:
+            error = "\n".join(emitted_errors)
+            already_emitted = True
+        else:
+            error = f"进程退出码 {return_code}。"
     elif return_code is None:
         status, error = AgentRun.STATUS_FAILED, "Runner 没有返回退出信息。"
     else:
         status, error = AgentRun.STATUS_SUCCEEDED, ""
 
-    if error and status != AgentRun.STATUS_SUCCEEDED:
+    if error and status != AgentRun.STATUS_SUCCEEDED and not already_emitted:
         writer.add("error", {"message": error})
     writer.flush()
 
@@ -281,10 +319,14 @@ def _complete(
         exit_code=return_code if isinstance(return_code, int) else None,
         usage=collector.usage,
         assistant_message=message,
+        runtime_secrets_encrypted="",
         finished_at=timezone.now(),
         heartbeat_at=timezone.now(),
     )
     if not updated:
-        AgentRun.objects.filter(id=run.id).update(assistant_message=message)
+        AgentRun.objects.filter(id=run.id).update(assistant_message=message, runtime_secrets_encrypted="")
+    from .runtime import cleanup_run_resources
+
+    cleanup_run_resources(run.caller_meta)
     ChatSession.objects.filter(id=session.id).update(updated_at=timezone.now())
     publish_run_update(run.id, writer.seq)

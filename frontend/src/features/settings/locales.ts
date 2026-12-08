@@ -33,6 +33,10 @@ export const aiSettingsLocale = {
         invalid: '环境变量名只能包含大写字母、数字和 _，且不能以数字开头',
         forbidden: '包含被 Runner 禁止的环境变量（如 PATH、HOME、LD_*）',
       },
+      credentials: {
+        invalidUrl: 'API Base URL 必须是以 http:// 或 https:// 开头的合法地址',
+        urlRequiresSecret: '项目级配置自定义 Base URL 时必须同时配置项目级 API Key',
+      },
     },
     env: {
       add: '添加环境变量',
@@ -47,6 +51,16 @@ export const aiSettingsLocale = {
       stored: '已保存',
       notAllowed: '{key} 不在厂商声明的密钥变量中，保存时会被忽略',
       add: '添加密钥',
+    },
+    credentials: {
+      noFields: '该厂商没有声明可配置的 API 凭证字段',
+      clear: '清空',
+      show: '显示明文',
+      hide: '隐藏明文',
+      invalidUrl: '请输入以 http:// 或 https:// 开头的合法地址',
+      urlRequiresSecretTitle: '需要同时配置项目级 API Key',
+      urlRequiresSecret:
+        '项目级配置自定义 API Base URL 时，必须同时填写项目自己的 API Key（或 Auth Token），不能复用全局凭证；运行时也会自动隔离该项目的 HOME 目录。',
     },
     execution: {
       title: '执行配置',
@@ -125,6 +139,8 @@ export const aiSettingsLocale = {
       extraArgsHint: '每行一个参数，追加在厂商参数之后、prompt 之前',
       env: '环境变量',
       envHint: '明文保存，不要在这里填写密钥',
+      credentials: 'API 凭证与接入地址',
+      credentialsHint: 'API Key 加密存储，Base URL 明文保存；留空则使用 Runner HOME 中的 CLI 登录态或官方默认地址',
       secretEnv: '密钥环境变量',
       secretEnvHint: '加密保存，只能使用厂商声明的变量名',
       check: '检测可用性',
@@ -174,6 +190,9 @@ export const aiSettingsLocale = {
       timeout: '超时（秒）',
       timeoutHint: '0 表示继承全局，不能超过 {max} 秒',
       timeoutTooLong: '不能超过 {max} 秒',
+      credentials: '项目级 API 凭证与接入地址',
+      credentialsHint:
+        '填写任意项目级凭证后将整包替换该 Agent 的全局密钥与 Base URL；若设置自定义 Base URL，必须同时提供项目自己的 API Key',
       secretEnv: '项目密钥',
       secretEnvHint: '例如项目自己的 API Key，加密保存，只能使用厂商声明的变量名',
       resetOverride: '清除覆写',
@@ -225,6 +244,10 @@ export const aiSettingsLocale = {
         invalid: 'Environment variable names use upper-case letters, digits and _, and cannot start with a digit',
         forbidden: 'Contains an environment variable the Runner rejects (such as PATH, HOME, LD_*)',
       },
+      credentials: {
+        invalidUrl: 'API Base URL must be a valid http:// or https:// URL',
+        urlRequiresSecret: 'A project-level API Key is required when overriding the API Base URL',
+      },
     },
     env: {
       add: 'Add variable',
@@ -239,6 +262,16 @@ export const aiSettingsLocale = {
       stored: 'Saved',
       notAllowed: '{key} is not declared by the provider and will be ignored',
       add: 'Add secret',
+    },
+    credentials: {
+      noFields: 'This provider declares no configurable credential fields',
+      clear: 'Clear',
+      show: 'Show value',
+      hide: 'Hide value',
+      invalidUrl: 'Enter a valid http:// or https:// URL',
+      urlRequiresSecretTitle: 'Project API Key required',
+      urlRequiresSecret:
+        'When setting a custom API Base URL at the project level, you must also configure a project-level API Key (or Auth Token) instead of reusing global credentials; the runtime HOME directory is also isolated.',
     },
     execution: {
       title: 'Execution',
@@ -320,6 +353,8 @@ export const aiSettingsLocale = {
       extraArgsHint: 'One argument per line, appended after the provider arguments and before the prompt',
       env: 'Environment variables',
       envHint: 'Stored in plain text. Do not put secrets here',
+      credentials: 'API credentials & endpoint',
+      credentialsHint: 'API keys are stored encrypted and Base URLs in plain text; leave empty to use the CLI login state in Runner HOME or the official endpoint',
       secretEnv: 'Secret environment variables',
       secretEnvHint: 'Stored encrypted. Only variable names declared by the provider are allowed',
       check: 'Check availability',
@@ -370,6 +405,9 @@ export const aiSettingsLocale = {
       timeout: 'Timeout (s)',
       timeoutHint: '0 inherits the global value; at most {max} seconds',
       timeoutTooLong: 'At most {max} seconds',
+      credentials: 'Project API credentials & endpoint',
+      credentialsHint:
+        'Setting any project credential replaces the global credential bundle for this agent; overriding Base URL requires a project-level API key',
       secretEnv: 'Project secrets',
       secretEnvHint: "For example the project's own API key. Stored encrypted; provider-declared names only",
       resetOverride: 'Clear overrides',

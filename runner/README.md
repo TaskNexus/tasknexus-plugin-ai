@@ -6,6 +6,7 @@ Runner 是一个独立容器，负责在隔离环境里执行各厂商的编码 
 | 文件 | 说明 |
 | :-- | :-- |
 | `server.py` | Runner 服务，只依赖 Python 标准库（`ThreadingHTTPServer`），仅支持 Linux |
+| `landlock_exec.py` | Linux Landlock V1 按次路径隔离执行包装器（纯标准库 `ctypes`） |
 | `Dockerfile` | 基于 `node:24-bookworm-slim`（dsh 要求 Node ≥ 24.9），装 python3 / git / tini / curl 和选定的 CLI |
 | `docker-compose.runner.yml` | 主仓 `docker-compose.yml` 的叠加文件 |
 | `tests/` | 标准库 unittest：Runner 本身和底座的 Transport |
@@ -58,6 +59,7 @@ Runner 是一个独立容器，负责在隔离环境里执行各厂商的编码 
 | `AI_RUNNER_MAX_CONCURRENCY`（4） | 同时运行的 CLI 数量上限，超过返回 429 |
 | `AI_RUNNER_MAX_TIMEOUT_SECONDS`（7200） | 单次运行超时上限，请求超时取二者较小值 |
 | `AI_RUNNER_ALLOWED_EXECUTABLES`（7 个 CLI 名） | 可执行文件白名单，逗号分隔，写名字（在 `RUNNER_PATH` 中解析）或绝对路径 |
+| `AI_RUNNER_ENABLE_PATH_ISOLATION`（`true`） | 开启 Linux Landlock 按次路径隔离（内核 ≥ 5.13）；不支持时 fail-closed（退出码 `125`），设 `false` 可显式关闭 |
 | `AI_RUNNER_INSTALL_CLAUDE` / `_CODEX` / `_GEMINI`（1） | 构建时是否安装对应 CLI |
 | `AI_RUNNER_INSTALL_CURSOR` / `_KIRO` / `_CODEBUDDY` / `_DSH`（0） | 第二批 CLI，默认不装（Cursor 约 540 MB、Kiro 约 220 MB） |
 
@@ -90,9 +92,10 @@ Runner 自身读取的全部环境变量见契约第 3 节，另外支持 `RUNNE
   读不到 Runner 的环境变量（包括 Token），也不能给 Runner 发信号。容器设置了 `no-new-privileges`，
   并且只保留 `CHOWN`、`DAC_OVERRIDE`、`FOWNER`、`KILL`、`SETGID`、`SETUID` 这几项能力。
   Runner 不以 root 运行时不会切换用户，只打印警告（仅用于开发）。
+- **按次路径隔离（Linux Landlock）**：默认启用 `RUNNER_ENABLE_PATH_ISOLATION=true`。每次运行由 `landlock_exec.py` 施加 Linux Landlock V1 规则后 `execve` 到 CLI，只允许读写本次 `home`、`cwd`（`TMPDIR`/`TMP`/`TEMP` 指向 `cwd`）及 `/dev/{null,zero,urandom,random,tty}`，只读系统目录与 CLI 安装目录（不包含 `/opt/runner`），阻止跨 Agent `home` 与跨项目 `cwd` 互访。若内核不支持 Landlock，默认 fail-closed（退出码 `125`）。
 - **白名单**：
   - `argv[0]` 必须在 `RUNNER_ALLOWED_EXECUTABLES` 中。名字只在固定的 `RUNNER_PATH` 中查找，绝对路径必须原样出现在白名单里。
-  - `cwd` 必须位于 `/data/workspaces` 下，`home` 必须位于 `/data/home` 下。路径先做 `realpath` 再校验，
+  - `cwd` 必须位于 `/data/workspaces` 下（根目录属主 `root:root 755` 只读），`home` 必须位于 `/data/home` 下。路径先做 `realpath` 再校验，
     因此符号链接和 `..` 都无法跳出白名单。不存在的目录由 Runner 创建，属主设为 agent；`home` 每次运行都会强制改回 700。
   - 请求里的 `env` 不能设置 `PATH`、`HOME`、`NODE_OPTIONS`、`LD_*` 等键（完整清单见契约）。
     CLI 的环境从空白构造，不会继承 Runner 容器的任何环境变量。
@@ -184,9 +187,7 @@ Claude、Gemini 等 CLI 按工作目录保存原生会话，续聊（`--resume`�
 
 ## 已知限制
 
-- **同一个 Runner 内的 Agent 之间没有隔离**：所有 CLI 都以同一个 agent 用户运行，一个 Agent 能读写其他 Agent 的 HOME（凭证、会话）、
-  工作目录，也能通过 `/proc` 看到其他 Agent 进程的环境变量。需要隔离时只能部署多个 Runner，
-  但底座目前只支持配置一个 `runner_url`，所以现阶段做不到按 Agent 隔离。
+- **路径隔离范围**：默认开启 Linux Landlock 后，已阻断跨 Agent `home`、跨项目 `cwd` 及 `/opt/runner` 的文件系统访问；但在同一容器内核/PID 命名空间下共享进程视图与外网出口。若需强网络或内核级多租户隔离，建议按安全域部署独立 Runner 实例。
 - 所有用户共用 Runner 上登录的 CLI 账号，计费和额度也共用。底座的 `AgentRun` 会记录发起人，用于审计。
 - 如果把 `execute_agent_run` 路由到 `celery_execute` 以外的队列或 worker，需要把那个 worker 也加入 `ai_runner` 网络。
 - 第二批 CLI（Cursor、Kiro、CodeBuddy、DeepSeek `dsh`）的安装步骤已按实测写入 Dockerfile，但开启全部 CLI 的完整镜像还没有构建验证过。

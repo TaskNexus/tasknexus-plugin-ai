@@ -26,15 +26,17 @@ import { agentIconClass } from '@/lib/provider-icons'
 import { aiApi, aiKeys, providerMap, useProviders, type ProviderMeta } from '@/service/ai'
 import { chatKeys, type AgentInfo } from '@/service/chat'
 import {
+  credentialFieldsProblem,
   emptyOverride,
   normalizeProjectConfig,
   projectConfigHints,
+  providerCredentialFields,
   serializeProjectConfig,
   workingDirProblem,
   type AgentOverride,
   type AiProjectConfig,
 } from '@/features/settings/config'
-import { NumberInput, SecretEnvEditor } from '@/features/settings/form-controls'
+import { CredentialFieldsEditor, NumberInput } from '@/features/settings/form-controls'
 import { PatExamples } from './pat-examples'
 
 const PLUGIN_ID = 'ai'
@@ -45,6 +47,7 @@ function hasOverride(override: AgentOverride | undefined) {
       (override.working_dir.trim() ||
         override.default_model.trim() ||
         override.timeout_seconds > 0 ||
+        Object.values(override.credentials).some((value) => value.trim().length > 0) ||
         Object.keys(override.secret_env).length > 0),
   )
 }
@@ -76,9 +79,15 @@ function OverrideCard({
   const models = agent.available_models ?? []
   const modelInvalid =
     models.length > 0 && override.default_model !== '' && !models.includes(override.default_model)
+  const fields = providerCredentialFields(provider)
+  const credentialsInvalid = Boolean(
+    credentialFieldsProblem(fields, override.credentials, override.secret_env, savedSecretKeys, {
+      requireSecretForUrl: true,
+    }),
+  )
   const update = (patch: Partial<AgentOverride>) => onChange({ ...override, ...patch })
   const overridden = hasOverride(override)
-  const invalid = Boolean(dirProblem) || timeoutTooLong || modelInvalid
+  const invalid = Boolean(dirProblem) || timeoutTooLong || modelInvalid || credentialsInvalid
 
   return (
     <div
@@ -174,20 +183,30 @@ function OverrideCard({
               />
             </Field>
           </div>
-          <Field label={t('project.secretEnv')} hint={t('project.secretEnvHint')}>
+          <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
+            <div className="flex flex-col gap-0.5">
+              <span className="text-text-tertiary system-xs-medium-uppercase">
+                {t('project.credentials')}
+              </span>
+              <span className="text-text-tertiary system-xs-regular">
+                {t('project.credentialsHint')}
+              </span>
+            </div>
             {provider ? (
-              <SecretEnvEditor
-                value={override.secret_env}
-                savedKeys={savedSecretKeys}
-                allowedKeys={provider.secret_env_keys ?? []}
-                onChange={(secret_env) => update({ secret_env })}
+              <CredentialFieldsEditor
+                fields={fields}
+                credentials={override.credentials}
+                secretEnv={override.secret_env}
+                savedSecretKeys={savedSecretKeys}
+                requireSecretForUrl
+                onChange={({ credentials, secret_env }) => update({ credentials, secret_env })}
               />
             ) : (
               <span className="text-text-destructive system-xs-regular">
                 {t('agent.providerDisabledDescription', { provider: agent.provider })}
               </span>
             )}
-          </Field>
+          </div>
           {overridden && (
             <IconButton
               icon="icon-[ri--arrow-go-back-line]"
@@ -251,7 +270,19 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
     : allAgents.filter((agent) => form.bound_agent_ids.includes(agent.id))
   const secretKeysFor = (agentId: string) => {
     const agent = allAgents.find((item) => item.id === agentId)
-    return agent ? providersByKey.get(agent.provider)?.secret_env_keys : undefined
+    const provider = agent ? providersByKey.get(agent.provider) : undefined
+    if (!provider) return undefined
+    return providerCredentialFields(provider)
+      .filter((field) => field.type === 'secret')
+      .map((field) => field.key)
+  }
+  const credentialKeysFor = (agentId: string) => {
+    const agent = allAgents.find((item) => item.id === agentId)
+    const provider = agent ? providersByKey.get(agent.provider) : undefined
+    if (!provider) return undefined
+    return providerCredentialFields(provider)
+      .filter((field) => field.type !== 'secret')
+      .map((field) => field.key)
   }
 
   const saveMutation = useMutation({
@@ -262,6 +293,7 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
         serializeProjectConfig(form, baseline, {
           knownAgentIds: agentsQuery.isSuccess ? allAgents.map((agent) => agent.id) : undefined,
           secretKeysFor,
+          credentialKeysFor,
         }),
       ),
     onSuccess: (response) => {
@@ -291,12 +323,27 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
       const override = form.agent_overrides[agent.id]
       if (!override) continue
       const models = agent.available_models ?? []
+      const fields = providerCredentialFields(providersByKey.get(agent.provider))
+      const savedSecretKeys = Object.keys(baseline.agent_overrides[agent.id]?.secret_env ?? {})
+      const credentialProblem = credentialFieldsProblem(
+        fields,
+        override.credentials,
+        override.secret_env,
+        savedSecretKeys,
+        { requireSecretForUrl: true },
+      )
       if (
         workingDirProblem(override.working_dir, root, projectId) ||
         override.timeout_seconds > hints.max_timeout_seconds ||
-        (models.length > 0 && override.default_model && !models.includes(override.default_model))
+        (models.length > 0 && override.default_model && !models.includes(override.default_model)) ||
+        credentialProblem
       ) {
-        toast.error(t('validation.title'), t('project.fixOverride', { name: agent.name || agent.id }))
+        toast.error(
+          t('validation.title'),
+          credentialProblem
+            ? t(`validation.credentials.${credentialProblem}`)
+            : t('project.fixOverride', { name: agent.name || agent.id }),
+        )
         return
       }
     }

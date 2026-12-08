@@ -34,14 +34,18 @@ DEFAULT_WAIT_SECONDS = 60
 
 
 def _authenticate(django_request, authenticator_classes) -> Any:
-    request = Request(django_request, authenticators=[cls() for cls in authenticator_classes])
-    try:
-        user = request.user
-    except APIException:
-        return None
-    if user is None or not getattr(user, "is_authenticated", False):
-        return None
-    return user
+    request = Request(django_request)
+    for authenticator_class in authenticator_classes:
+        try:
+            result = authenticator_class().authenticate(request)
+        except APIException:
+            return None
+        if result is not None:
+            user, _ = result
+            if user is not None and getattr(user, "is_authenticated", False):
+                return user
+            return None
+    return None
 
 
 def _unauthorized() -> JsonResponse:

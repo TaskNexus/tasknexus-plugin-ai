@@ -18,6 +18,7 @@ RUNNER_DIR = os.path.dirname(TESTS_DIR)
 PLUGIN_DIR = os.path.dirname(RUNNER_DIR)
 BACKEND_DIR = os.path.join(PLUGIN_DIR, "backend")
 SERVER_PATH = os.path.join(RUNNER_DIR, "server.py")
+LANDLOCK_EXEC_PATH = os.path.join(RUNNER_DIR, "landlock_exec.py")
 
 if RUNNER_DIR not in sys.path:
     sys.path.insert(0, RUNNER_DIR)
@@ -85,6 +86,24 @@ def main():
             sys.stderr.write("e%05d-%s\n" % (index, "y" * 20))
         sys.stderr.write("LAST-LINE\n")
         return 3
+    if mode == "read_file":
+        target = sys.argv[2]
+        try:
+            with open(target, "r", encoding="utf-8") as handle:
+                print(json.dumps({"ok": True, "content": handle.read()}))
+        except OSError as exc:
+            print(json.dumps({"ok": False, "errno": exc.errno, "error": str(exc)}))
+        return 0
+    if mode == "write_file":
+        target = sys.argv[2]
+        content = sys.argv[3]
+        try:
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            print(json.dumps({"ok": True}))
+        except OSError as exc:
+            print(json.dumps({"ok": False, "errno": exc.errno, "error": str(exc)}))
+        return 0
     if mode == "exit":
         return int(sys.argv[2])
     return 99

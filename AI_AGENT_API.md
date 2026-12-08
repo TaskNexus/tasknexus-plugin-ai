@@ -104,7 +104,7 @@ agents = get_service("ai.agents").list_agents(user, project.id)
 ## 部署
 
 1. 升级前备份：`pg_dump -t projects_projectpluginconfig`。2.0.0 会删除 1.x 的模型组、MCP 配置和加密的旧 API Key，不可恢复。
-2. 部署 Runner：见 [runner/README.md](runner/README.md)。Runner 只在独立网络 `ai_runner` 上，只有 celery worker 能访问。
+2. 部署 Runner：见 [runner/README.md](runner/README.md)。Runner 只在独立网络 `ai_runner` 上，仅 `celery_execute`、`backend`、`websocket` 三个服务加入该网络访问 Runner。
 3. 安装厂商插件（`ai_claude`、`ai_codex`、`ai_gemini` 等），在平台设置的 AI Agent 页填写 Runner 地址与 Token、添加 Agent，并点「检测可用性」。
 4. MCP：在各 CLI 自己的配置里设置，位于该 Agent 的 `home_dir`（如 `~/.claude.json`、`~/.codex/config.toml`、`~/.gemini/settings.json`）。
 5. 长连接接口挂在 `/api/stream/` 下，需要宿主 nginx 把该前缀转发到 ASGI 服务（宿主 2.7.0 已内置）。

@@ -104,6 +104,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.path, "/usr/local/bin:/usr/bin:/bin")
         self.assertEqual(config.kill_grace_seconds, 5.0)
         self.assertEqual(config.max_line_bytes, 4 * 1024 * 1024)
+        self.assertTrue(config.enable_path_isolation)
+        self.assertEqual(config.landlock_ro_paths, ())
+        self.assertEqual(config.landlock_rw_paths, ())
 
     def test_env_overrides(self):
         config = runner_server.load_config(
@@ -112,11 +115,17 @@ class ConfigTests(unittest.TestCase):
                 "RUNNER_BIND": "127.0.0.1:9000",
                 "RUNNER_ALLOWED_EXECUTABLES": "claude, /opt/bin/x ,",
                 "RUNNER_MAX_CONCURRENCY": "2",
+                "RUNNER_ENABLE_PATH_ISOLATION": "false",
+                "RUNNER_LANDLOCK_RO_PATHS": "/opt/tools, /srv/ro",
+                "RUNNER_LANDLOCK_RW_PATHS": "/srv/rw",
             }
         )
         self.assertEqual((config.host, config.port), ("127.0.0.1", 9000))
         self.assertEqual(config.allowed_executables, ("claude", "/opt/bin/x"))
         self.assertEqual(config.max_concurrency, 2)
+        self.assertFalse(config.enable_path_isolation)
+        self.assertEqual(config.landlock_ro_paths, ("/opt/tools", "/srv/ro"))
+        self.assertEqual(config.landlock_rw_paths, ("/srv/rw",))
 
     def test_empty_token_refused(self):
         for environ in ({}, {"RUNNER_TOKEN": ""}, {"RUNNER_TOKEN": "   "}):
@@ -209,6 +218,9 @@ class ValidationTests(RunnerServerTestCase):
             "USER",
             "LOGNAME",
             "SHELL",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
             "NODE_OPTIONS",
             "NODE_PATH",
             "PYTHONPATH",
@@ -219,6 +231,7 @@ class ValidationTests(RunnerServerTestCase):
             "PROMPT_COMMAND",
             "IFS",
             "GIT_SSH_COMMAND",
+            "_TN_LANDLOCK_CONFIG",
             "LD_PRELOAD",
             "LD_LIBRARY_PATH",
             "DYLD_INSERT_LIBRARIES",
@@ -300,6 +313,7 @@ class RunTests(RunnerServerTestCase):
         info = helpers.first_stdout_json(events)
         child_env = info["env"]
         home = os.path.realpath(self.fx.sandbox.home())
+        cwd = os.path.realpath(self.fx.sandbox.workspace())
         self.assertEqual(child_env["PATH"], self.fx.config.path)
         self.assertEqual(child_env["HOME"], home)
         self.assertEqual(child_env["USER"], "agent")
@@ -307,15 +321,32 @@ class RunTests(RunnerServerTestCase):
         self.assertEqual(child_env["TERM"], "dumb")
         self.assertEqual(child_env["NO_COLOR"], "1")
         self.assertEqual(child_env["SHELL"], "/bin/bash")
+        self.assertEqual(child_env["TMPDIR"], cwd)
+        self.assertEqual(child_env["TMP"], cwd)
+        self.assertEqual(child_env["TEMP"], cwd)
         self.assertEqual(child_env["LANG"], "en_US.UTF-8")
         self.assertEqual(child_env["FOO_BAR"], "baz")
         self.assertEqual(child_env["ANTHROPIC_API_KEY"], "sk-test")
         self.assertNotIn("TN_PARENT_SECRET", child_env)
         self.assertNotIn("RUNNER_TOKEN", child_env)
-        allowed = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "NO_COLOR", "FOO_BAR", "ANTHROPIC_API_KEY"}
-        # 解释器可能自动补充 LC_CTYPE 之类的变量，其余都不应出现
+        self.assertNotIn("_TN_LANDLOCK_CONFIG", child_env)
+        allowed = {
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "LANG",
+            "TERM",
+            "NO_COLOR",
+            "FOO_BAR",
+            "ANTHROPIC_API_KEY",
+        }
         self.assertEqual(set(child_env) - allowed - {"LC_CTYPE"}, set())
-        self.assertEqual(info["cwd"], os.path.realpath(self.fx.sandbox.workspace()))
+        self.assertEqual(info["cwd"], cwd)
         # 新会话：pid == pgid == sid
         self.assertEqual(info["pid"], events[0]["pid"])
         self.assertEqual(info["pgid"], info["pid"])
@@ -623,9 +654,13 @@ class NoSwitchTests(unittest.TestCase):
             os.chmod(base, 0o755)
             sandbox_bin = helpers.make_dir(os.path.join(base, "bin"))
             stub = helpers.write_stub(sandbox_bin)
-            server_copy = os.path.join(base, "server.py")
+            runner_dir = helpers.make_dir(os.path.join(base, "runner"))
+            server_copy = os.path.join(runner_dir, "server.py")
+            landlock_copy = os.path.join(runner_dir, "landlock_exec.py")
             shutil.copy(helpers.SERVER_PATH, server_copy)
+            shutil.copy(helpers.LANDLOCK_EXEC_PATH, landlock_copy)
             os.chmod(server_copy, 0o644)
+            os.chmod(landlock_copy, 0o644)
             for name in ("home", "ws"):
                 path = helpers.make_dir(os.path.join(base, name))
                 os.chown(path, nobody, nobody)
@@ -677,6 +712,109 @@ class NoSwitchTests(unittest.TestCase):
             self.assertIn("未以 root 运行", stderr.decode("utf-8", "replace"))
         finally:
             shutil.rmtree(base, ignore_errors=True)
+
+
+class LandlockIsolationTests(unittest.TestCase):
+    def test_blocks_cross_agent_and_cross_project_access(self):
+        fx = helpers.RunnerFixture(enable_path_isolation=True)
+        try:
+            other_home = fx.sandbox.home("agent-b")
+            other_ws = fx.sandbox.workspace("p2")
+            own_home = fx.sandbox.home("agent-a")
+            own_ws = fx.sandbox.workspace("p1")
+            os.makedirs(other_home, mode=0o700, exist_ok=True)
+            os.makedirs(other_ws, mode=0o755, exist_ok=True)
+            other_secret = os.path.join(other_home, "secret.txt")
+            other_code = os.path.join(other_ws, "code.txt")
+            with open(other_secret, "w", encoding="utf-8") as handle:
+                handle.write("top-secret-agent-b")
+            with open(other_code, "w", encoding="utf-8") as handle:
+                handle.write("other-project-code")
+            if fx.server.run_as is not None:
+                uid, gid = fx.server.run_as
+                os.chown(other_home, uid, gid)
+                os.chown(other_secret, uid, gid)
+                os.chown(other_ws, uid, gid)
+                os.chown(other_code, uid, gid)
+
+            own_home_file = os.path.join(own_home, "mine.txt")
+            own_ws_file = os.path.join(own_ws, "work.txt")
+
+            status, _, events = run_events(
+                fx.port, fx.payload(["write_file", own_home_file, "ok-home"], home=own_home, cwd=own_ws)
+            )
+            self.assertEqual(status, 200, events)
+            self.assertTrue(helpers.first_stdout_json(events)["ok"])
+
+            status, _, events = run_events(
+                fx.port, fx.payload(["write_file", own_ws_file, "ok-ws"], home=own_home, cwd=own_ws)
+            )
+            self.assertEqual(status, 200, events)
+            self.assertTrue(helpers.first_stdout_json(events)["ok"])
+
+            for forbidden_target in (other_secret, other_code, helpers.SERVER_PATH):
+                with self.subTest(target=forbidden_target):
+                    status, _, events = run_events(
+                        fx.port, fx.payload(["read_file", forbidden_target], home=own_home, cwd=own_ws)
+                    )
+                    self.assertEqual(status, 200, events)
+                    result = helpers.first_stdout_json(events)
+                    self.assertFalse(result["ok"], f"Landlock 未拦截读取：{forbidden_target}")
+        finally:
+            fx.stop()
+
+    def test_disabled_path_isolation_allows_explicit_opt_out(self):
+        fx = helpers.RunnerFixture(enable_path_isolation=False)
+        try:
+            other_ws = fx.sandbox.workspace("p2")
+            os.makedirs(other_ws, mode=0o755, exist_ok=True)
+            other_code = os.path.join(other_ws, "code.txt")
+            with open(other_code, "w", encoding="utf-8") as handle:
+                handle.write("visible-when-disabled")
+            status, _, events = run_events(
+                fx.port, fx.payload(["read_file", other_code], home=fx.sandbox.home("agent-a"), cwd=fx.sandbox.workspace("p1"))
+            )
+            self.assertEqual(status, 200, events)
+            result = helpers.first_stdout_json(events)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["content"], "visible-when-disabled")
+        finally:
+            fx.stop()
+
+    def test_temp_files_created_readable_and_cleaned_up(self):
+        fx = helpers.RunnerFixture(enable_path_isolation=True)
+        try:
+            own_home = fx.sandbox.home("agent-a")
+            own_ws = fx.sandbox.workspace("p1")
+            run_id = helpers.next_run_id("mcp")
+            target = os.path.join(own_ws, ".tn_runtime", run_id, "mcp.json")
+            payload = fx.payload(
+                ["read_file", target],
+                run_id=run_id,
+                home=own_home,
+                cwd=own_ws,
+            )
+            payload["temp_files"] = [
+                {"rel_path": "mcp.json", "content": '{"mcpServers":{"gat":{"url":"http://backend:8000"}}}', "mode": "0600"}
+            ]
+            with self.assertLogs("tasknexus_runner", level="DEBUG") as captured:
+                status, _, events = run_events(fx.port, payload)
+                self.assertTrue(wait_until(lambda: fx.server.registry.active_count() == 0, timeout=5))
+            self.assertEqual(status, 200, events)
+            result = helpers.first_stdout_json(events)
+            self.assertTrue(result["ok"], result)
+            self.assertIn("http://backend:8000", result["content"])
+            self.assertFalse(os.path.exists(target))
+            self.assertFalse(os.path.exists(os.path.join(own_ws, ".tn_runtime")))
+            self.assertNotIn("http://backend:8000", "\n".join(captured.output))
+
+            for bad_rel in ("/etc/passwd", "../escape.json", "sub/../x.json", "", "a\\b.json"):
+                bad_payload = fx.payload(["echo"], home=own_home, cwd=own_ws)
+                bad_payload["temp_files"] = [{"rel_path": bad_rel, "content": "x"}]
+                status, _, _ = run_events(fx.port, bad_payload)
+                self.assertEqual(status, 400)
+        finally:
+            fx.stop()
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any, Iterator
@@ -11,7 +12,10 @@ from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
 
 from config.permissions import check_platform_permission, check_project_permission
+from plugin_system.crypto import encrypt_secret
+from plugin_system.sdk.services import get_service
 from projects.models import Project
+from users.models import PersonalAccessToken
 
 from ..config_schema import (
     AgentConfigError,
@@ -22,6 +26,7 @@ from ..config_schema import (
     list_project_agents,
     resolve_global_agent,
     resolve_project_agent,
+    validate_mcp_servers,
 )
 from ..events import fetch_events_after, publish_run_update
 from ..models import AgentRun, ChatMessage, ChatSession
@@ -31,7 +36,9 @@ from ..runners import TransportError, get_transport
 logger = logging.getLogger("django")
 
 MAX_PROMPT_CHARS = 200_000
-SOURCES = ("web", "api", "service", "pipeline")
+SOURCES = ("web", "api", "service", "pipeline", "autotest", "client_agent")
+AUTOMATION_SOURCES = frozenset({"pipeline", "autotest", "client_agent"})
+INTERNAL_MCP_SOURCES = frozenset({"service", "pipeline", "autotest", "client_agent"})
 
 
 class AgentRunError(Exception):
@@ -83,12 +90,42 @@ def _cancel_on_runner(run_id: int) -> None:
         logger.exception("AI run %s cancel on runner failed", run_id)
 
 
+def cleanup_run_resources(caller_meta: dict[str, Any] | None) -> None:
+    if not isinstance(caller_meta, dict) or not caller_meta:
+        return
+    lease_id = str(caller_meta.get("autotest_lease_id") or "").strip()
+    if lease_id:
+        try:
+            service = get_service("autotest.device_mcp")
+            if service is not None:
+                service.revoke_lease(lease_id)
+        except Exception:
+            logger.warning("AI run autotest lease cleanup failed: %s", lease_id, exc_info=True)
+    platform_token_id = caller_meta.get("platform_token_id")
+    if platform_token_id:
+        try:
+            PersonalAccessToken.objects.filter(
+                id=int(platform_token_id),
+                name__startswith="tn-platform-mcp:task:",
+            ).delete()
+        except Exception:
+            logger.warning("AI run platform token cleanup failed: %s", platform_token_id, exc_info=True)
+
+
 def finish_run(run_id: int, *, status: str, error: str = "", exit_code: int | None = None, only_active: bool = True) -> bool:
     queryset = AgentRun.objects.filter(id=run_id)
     if only_active:
         queryset = queryset.filter(status__in=AgentRun.ACTIVE_STATUSES)
-    updated = queryset.update(status=status, error=error, exit_code=exit_code, finished_at=timezone.now())
+    caller_meta = AgentRun.objects.filter(id=run_id).values_list("caller_meta", flat=True).first()
+    updated = queryset.update(
+        status=status,
+        error=error,
+        exit_code=exit_code,
+        runtime_secrets_encrypted="",
+        finished_at=timezone.now(),
+    )
     if updated:
+        cleanup_run_resources(caller_meta)
         run = AgentRun.objects.filter(id=run_id).values_list("last_seq", flat=True).first() or 0
         publish_run_update(run_id, run)
     return bool(updated)
@@ -163,6 +200,10 @@ class AgentRuntimeService:
         native_session_id: str = "",
         model: str = "",
         source: str = "web",
+        mcp_servers: list[dict[str, Any]] | None = None,
+        caller_meta: dict[str, Any] | None = None,
+        timeout_seconds: int | None = None,
+        bypass_user_limit: bool = False,
     ) -> tuple[AgentRun, ChatSession]:
         if source not in SOURCES:
             raise AgentRunError("无效的 source。")
@@ -174,10 +215,29 @@ class AgentRuntimeService:
         modes = [bool(session_id), bool(str(external_session_key or "").strip()), bool(str(native_session_id or "").strip())]
         if sum(modes) > 1:
             raise AgentRunError("session_id、external_session_key、native_session_id 只能三选一。")
+        try:
+            normalized_mcp_servers = validate_mcp_servers(mcp_servers)
+        except AgentConfigError as exc:
+            raise AgentRunError(str(exc))
+        if normalized_mcp_servers and source not in INTERNAL_MCP_SOURCES:
+            try:
+                check_platform_permission(user, "platform.plugin_manage")
+            except PermissionDenied:
+                raise AgentRunError("动态挂载 MCP 需要内部服务调用或平台插件管理权限。", code="forbidden", status=403)
         project = _get_project(project_id)
         _check_permission(user, project, "agent.run")
 
         execution = get_execution_config()
+        clean_caller_meta = dict(caller_meta) if isinstance(caller_meta, dict) else {}
+        if timeout_seconds not in (None, ""):
+            try:
+                parsed_timeout = int(timeout_seconds)
+            except (TypeError, ValueError):
+                raise AgentRunError("timeout_seconds 必须是正整数。")
+            if parsed_timeout <= 0:
+                raise AgentRunError("timeout_seconds 必须是正整数。")
+            clean_caller_meta["timeout_seconds"] = min(parsed_timeout, execution["max_timeout_seconds"])
+
         with transaction.atomic():
             session = self._resolve_session(
                 user=user,
@@ -194,6 +254,8 @@ class AgentRuntimeService:
                 raise AgentRunError(str(exc), code="provider_unavailable", status=503)
             if not agent.available:
                 raise AgentRunError(agent.unavailable_reason, code="provider_unavailable", status=503)
+            if normalized_mcp_servers and not agent.metadata.get("supports_dynamic_mcp"):
+                raise AgentRunError(f"Agent {agent.name}（{agent.provider_key}）不支持按次动态挂载 MCP 服务。")
             try:
                 resolved_model = agent.resolve_model(model or session.model or "")
             except AgentConfigError as exc:
@@ -204,7 +266,18 @@ class AgentRuntimeService:
             active = AgentRun.objects.filter(status__in=AgentRun.ACTIVE_STATUSES)
             if active.count() >= execution["max_concurrency"]:
                 raise AgentRunError("AI Agent 并发已满，请稍后再试。", code="concurrency_limit", status=429)
-            if active.filter(user=user).count() >= execution["max_runs_per_user"]:
+            use_automation_quota = source in AUTOMATION_SOURCES or (
+                bypass_user_limit and source in INTERNAL_MCP_SOURCES
+            )
+            if use_automation_quota:
+                project_auto_active = active.filter(project_id=project.id, source__in=AUTOMATION_SOURCES).count()
+                if project_auto_active >= execution["max_automation_concurrency"]:
+                    raise AgentRunError(
+                        f"该项目自动化 AI 并发已满（最多 {execution['max_automation_concurrency']} 个），请稍后再试。",
+                        code="concurrency_limit",
+                        status=429,
+                    )
+            elif active.filter(user=user).count() >= execution["max_runs_per_user"]:
                 raise AgentRunError(
                     f"每人最多同时运行 {execution['max_runs_per_user']} 个 Agent，请等待已有运行结束。",
                     code="concurrency_limit",
@@ -213,6 +286,11 @@ class AgentRuntimeService:
 
             self._lock_session_environment(session, agent, resolved_model)
             user_message = ChatMessage.objects.create(session=session, role="user", content=prompt)
+            runtime_secrets_encrypted = (
+                encrypt_secret(json.dumps({"mcp_servers": normalized_mcp_servers}, ensure_ascii=False))
+                if normalized_mcp_servers
+                else ""
+            )
             run = AgentRun.objects.create(
                 session=session,
                 user=user,
@@ -222,6 +300,8 @@ class AgentRuntimeService:
                 model=resolved_model,
                 source=source,
                 user_message=user_message,
+                caller_meta=clean_caller_meta,
+                runtime_secrets_encrypted=runtime_secrets_encrypted,
             )
             if session.title in ("", "New Chat"):
                 session.title = _title_from_prompt(prompt)
@@ -344,8 +424,16 @@ class AgentRuntimeService:
         if run.status not in AgentRun.ACTIVE_STATUSES:
             return run
         AgentRun.objects.filter(id=run.id).update(cancel_requested=True)
-        if run.status == AgentRun.STATUS_QUEUED:
-            finish_run(run.id, status=AgentRun.STATUS_CANCELLED, error="已取消。")
+        cancelled_queued = AgentRun.objects.filter(id=run.id, status=AgentRun.STATUS_QUEUED).update(
+            status=AgentRun.STATUS_CANCELLED,
+            error="已取消。",
+            runtime_secrets_encrypted="",
+            finished_at=timezone.now(),
+        )
+        if cancelled_queued:
+            cleanup_run_resources(run.caller_meta)
+            last_seq = AgentRun.objects.filter(id=run.id).values_list("last_seq", flat=True).first() or 0
+            publish_run_update(run.id, last_seq)
         else:
             _cancel_on_runner(run.id)
         run.refresh_from_db()

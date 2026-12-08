@@ -24,6 +24,7 @@ from .base import (
     DEFAULT_CHECK_TIMEOUT_SECONDS,
     KILL_GRACE_SECONDS,
     MAX_LINE_BYTES,
+    RUNTIME_TEMP_DIR_NAME,
     STDERR_TAIL_BYTES,
     Transport,
     TransportBusy,
@@ -31,6 +32,7 @@ from .base import (
     check_result,
     validate_argv,
     validate_env,
+    validate_temp_files,
 )
 
 LOCAL_MAX_CONCURRENCY = 2
@@ -244,19 +246,23 @@ class LocalTransport(Transport):
         allowed_executables=None,
         kill_grace_seconds: float = KILL_GRACE_SECONDS,
         max_line_bytes: int = MAX_LINE_BYTES,
+        max_concurrency: int = LOCAL_MAX_CONCURRENCY,
     ):
-        # 本地开发时 CLI 一般装在开发者自己的 PATH 里，默认沿用当前进程的 PATH（请求不能覆盖）
+        if max_concurrency < 1:
+            raise TransportError("max_concurrency 必须大于 0", status_code=400)
         self.path = path if path is not None else (os.environ.get("PATH") or os.defpath)
         self.allowed_executables = None if allowed_executables is None else tuple(allowed_executables)
         self.kill_grace_seconds = kill_grace_seconds
         self.max_line_bytes = max_line_bytes
+        self.max_concurrency = max_concurrency
 
     # ------------------------------------------------------------------ 公共接口
 
-    def run(self, *, run_id, argv, stdin, cwd, home, env, timeout_seconds) -> Iterator[dict]:
+    def run(self, *, run_id, argv, stdin, cwd, home, env, timeout_seconds, temp_files=None) -> Iterator[dict]:
         run_key = str(run_id)
         argv = validate_argv(argv)
         clean_env = validate_env(env)
+        clean_temp_files = validate_temp_files(temp_files)
         if stdin is not None and not isinstance(stdin, str):
             raise TransportError("stdin 必须是字符串或 None", status_code=400)
         cwd = _validate_dir(cwd, "cwd")
@@ -277,11 +283,13 @@ class LocalTransport(Transport):
         with _registry_lock:
             if run_key in _active_runs:
                 raise TransportError(f"run_id {run_key} 正在运行", status_code=409)
-            if len(_active_runs) >= LOCAL_MAX_CONCURRENCY:
-                raise TransportBusy(f"本地并发已满（最多 {LOCAL_MAX_CONCURRENCY} 个）", status_code=429)
+            if len(_active_runs) >= self.max_concurrency:
+                raise TransportBusy(f"本地并发已满（最多 {self.max_concurrency} 个）", status_code=429)
             _active_runs[run_key] = process
+        temp_dir = None
         try:
             self._prepare_dirs(cwd, home)
+            temp_dir = self._prepare_temp_files(cwd, run_key, clean_temp_files)
             try:
                 process.start()
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -298,9 +306,9 @@ class LocalTransport(Transport):
                 "stderr_tail": process.stderr_tail(),
             }
         finally:
-            # 调用方提前关闭生成器（相当于客户端断开）时终止整个进程组
             if process.is_running():
                 process.terminate("closed")
+            self._cleanup_temp_files(temp_dir)
             with _registry_lock:
                 if _active_runs.get(run_key) is process:
                     del _active_runs[run_key]
@@ -401,3 +409,37 @@ class LocalTransport(Transport):
             os.makedirs(cwd, exist_ok=True)
         except OSError as exc:
             raise TransportError(f"无法准备目录：{exc}", status_code=400) from exc
+
+    @staticmethod
+    def _prepare_temp_files(cwd: str, run_id: str, temp_files: list[dict[str, str]]) -> str | None:
+        if not temp_files:
+            return None
+        runtime_root = os.path.join(cwd, RUNTIME_TEMP_DIR_NAME)
+        run_dir = os.path.join(runtime_root, run_id)
+        try:
+            os.makedirs(run_dir, exist_ok=True)
+            if _POSIX:
+                os.chmod(run_dir, 0o700)
+            for entry in temp_files:
+                target_path = os.path.join(run_dir, *entry["rel_path"].split("/"))
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                with open(target_path, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(entry["content"])
+                if _POSIX:
+                    os.chmod(target_path, int(entry["mode"], 8))
+        except OSError as exc:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise TransportError(f"无法准备临时运行时文件：{exc}", status_code=400) from exc
+        return run_dir
+
+    @staticmethod
+    def _cleanup_temp_files(run_dir: str | None) -> None:
+        if not run_dir:
+            return
+        shutil.rmtree(run_dir, ignore_errors=True)
+        parent_dir = os.path.dirname(run_dir)
+        if os.path.basename(parent_dir) == RUNTIME_TEMP_DIR_NAME:
+            try:
+                os.rmdir(parent_dir)
+            except OSError:
+                pass

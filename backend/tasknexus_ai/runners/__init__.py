@@ -37,5 +37,8 @@ def get_transport(execution_config: dict | None) -> Transport:
             raise TransportError("未配置 Runner Token（execution.runner_token）")
         return RemoteHttpTransport(runner_url, runner_token)
     if mode == MODE_LOCAL:
+        raw_concurrency = config.get("max_concurrency")
+        if raw_concurrency not in (None, ""):
+            return LocalTransport(max_concurrency=int(raw_concurrency))
         return LocalTransport()
     raise TransportError(f"不支持的执行模式：{mode}")

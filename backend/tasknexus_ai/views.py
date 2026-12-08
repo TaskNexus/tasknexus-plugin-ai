@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from functools import wraps
 
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from projects.models import Project
 from rest_framework import status
@@ -61,10 +62,21 @@ def _own_session(user, pk) -> ChatSession:
     return get_object_or_404(ChatSession, pk=pk, user=user)
 
 
-def _delete_session(session: ChatSession) -> Response:
-    if AgentRun.objects.filter(session=session, status__in=AgentRun.ACTIVE_STATUSES).exists():
-        return Response({"error": "该会话有进行中的运行，请先停止。", "code": "session_busy"}, status=status.HTTP_409_CONFLICT)
-    session.delete()
+def _parse_optional_project_id(raw) -> int | None:
+    if raw in (None, ""):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise AgentRunError("无效的 project_id。")
+
+
+def _delete_session(user, pk) -> Response:
+    with transaction.atomic():
+        session = get_object_or_404(ChatSession.objects.select_for_update(), pk=pk, user=user)
+        if AgentRun.objects.filter(session=session, status__in=AgentRun.ACTIVE_STATUSES).exists():
+            return Response({"error": "该会话有进行中的运行，请先停止。", "code": "session_busy"}, status=status.HTTP_409_CONFLICT)
+        session.delete()
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -94,10 +106,11 @@ class ChatProjectsView(APIView):
 class ChatSessionsView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @handle_errors
     def get(self, request):
         sessions = ChatSession.objects.filter(user=request.user)
-        project_id = request.query_params.get("project_id")
-        if project_id:
+        project_id = _parse_optional_project_id(request.query_params.get("project_id"))
+        if project_id is not None:
             sessions = sessions.filter(project_id=project_id)
         return Response(serialize_sessions(sessions))
 
@@ -123,7 +136,7 @@ class ChatSessionManageView(APIView):
         return Response(serialize_session(session))
 
     def delete(self, request, pk):
-        return _delete_session(_own_session(request.user, pk))
+        return _delete_session(request.user, pk)
 
 
 class ChatRunsView(APIView):
@@ -193,7 +206,10 @@ class PublicView(APIView):
 class PublicAgentsView(PublicView):
     @handle_errors
     def get(self, request):
-        return Response(registry_service.list_agents(request.user, request.query_params.get("project_id")))
+        project_id = request.query_params.get("project_id")
+        if project_id in (None, ""):
+            raise AgentRunError("缺少必填参数 project_id。")
+        return Response(registry_service.list_agents(request.user, project_id))
 
 
 class PublicRunsView(PublicView):
@@ -219,10 +235,11 @@ class PublicRunCancelView(PublicView):
 
 
 class PublicSessionsView(PublicView):
+    @handle_errors
     def get(self, request):
         sessions = ChatSession.objects.filter(user=request.user)
-        project_id = request.query_params.get("project_id")
-        if project_id:
+        project_id = _parse_optional_project_id(request.query_params.get("project_id"))
+        if project_id is not None:
             sessions = sessions.filter(project_id=project_id)
         return Response(serialize_sessions(sessions))
 
@@ -235,4 +252,4 @@ class PublicSessionDetailView(PublicView):
         return Response(payload)
 
     def delete(self, request, pk):
-        return _delete_session(_own_session(request.user, pk))
+        return _delete_session(request.user, pk)

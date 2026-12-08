@@ -75,6 +75,7 @@ def serialize_run(run: AgentRun) -> dict[str, Any]:
         "usage": run.usage or {},
         "last_seq": run.last_seq,
         "assistant_message_id": run.assistant_message_id,
+        "caller_meta": run.caller_meta or {},
         "created_at": _dt(run.created_at),
         "started_at": _dt(run.started_at),
         "finished_at": _dt(run.finished_at),

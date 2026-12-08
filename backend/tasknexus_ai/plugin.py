@@ -6,6 +6,7 @@ from plugin_system.base import (
     PluginBackgroundWorker,
     PluginPermissionGroup,
     PluginUrlMount,
+    PluginWorkflowSpecDoc,
     TaskNexusPlugin,
 )
 
@@ -22,6 +23,9 @@ class AiPlugin(TaskNexusPlugin):
 
     def get_django_apps(self) -> list[str]:
         return ["tasknexus_ai.apps.TaskNexusAiConfig"]
+
+    def get_component_paths(self) -> list[str]:
+        return ["tasknexus_ai.components"]
 
     def get_celery_imports(self) -> list[str]:
         return ["tasknexus_ai.tasks"]
@@ -81,6 +85,35 @@ class AiPlugin(TaskNexusPlugin):
                 ),
             ),
         ]
+
+    def get_workflow_spec_docs(self) -> list[PluginWorkflowSpecDoc]:
+        return [
+            PluginWorkflowSpecDoc(
+                title="AI Agent Pipeline Components",
+                order=35,
+                markdown=(
+                    "Components provided by the `ai` plugin:\n"
+                    "- `ai_agent_run`: Execute a project AI Agent with optional per-run platform MCP (`enable_platform_mcp`) "
+                    "or Android real-device MCP (`autotest_device_id`), returning `content`, `usage`, `native_session_id`, and `status`."
+                ),
+            )
+        ]
+
+    def on_task_terminal(self, task, final_status: str) -> None:
+        if final_status != "REVOKED" or not getattr(task, "pipeline_id", ""):
+            return
+        from .models import AgentRun
+        from .services.runtime import runtime_service
+
+        active_runs = list(
+            AgentRun.objects.select_related("user").filter(
+                source="pipeline",
+                status__in=AgentRun.ACTIVE_STATUSES,
+                caller_meta__pipeline_id=str(task.pipeline_id),
+            )
+        )
+        for run in active_runs:
+            runtime_service.cancel_run(user=run.user, run_id=run.id)
 
     def get_services(self) -> dict[str, Any]:
         from .services import registry_service, runtime_service

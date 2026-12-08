@@ -1,4 +1,4 @@
-import type { ProviderMeta, ProviderOptionField } from '@/service/ai'
+import type { ProviderCredentialField, ProviderMeta, ProviderOptionField } from '@/service/ai'
 
 /** Serialized value of a stored secret. Submitting it back keeps the stored value. */
 export const SECRET_MASK = '***'
@@ -29,7 +29,7 @@ export type GlobalAgentConfig = {
   timeout_seconds: number
   extra_args: string[]
   env: Record<string, string>
-  /** Values are drafts: SECRET_MASK keeps the stored value, anything else replaces it. */
+  credentials: Record<string, string>
   secret_env: Record<string, string>
   options: Record<string, unknown>
 }
@@ -40,6 +40,7 @@ export type AgentOverride = {
   working_dir: string
   default_model: string
   timeout_seconds: number
+  credentials: Record<string, string>
   secret_env: Record<string, string>
 }
 
@@ -69,13 +70,15 @@ export const defaultExecution: ExecutionConfig = {
 
 export const DEFAULT_AGENT_WORKING_DIR = '/data/workspaces/{project_id}'
 
-/** Env keys the runner rejects (RUNTIME_CONTRACT section 3). */
 export const FORBIDDEN_ENV_KEYS = new Set([
   'PATH',
   'HOME',
   'USER',
   'LOGNAME',
   'SHELL',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
   'NODE_OPTIONS',
   'NODE_PATH',
   'PYTHONPATH',
@@ -86,11 +89,12 @@ export const FORBIDDEN_ENV_KEYS = new Set([
   'PROMPT_COMMAND',
   'IFS',
   'GIT_SSH_COMMAND',
+  '_TN_LANDLOCK_CONFIG',
 ])
 
 const ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]*$/
-// 与后端 config_schema.AGENT_ID_PATTERN 一致：小写字母、数字、- 和 _
 const AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
+const CREDENTIAL_URL_PATTERN = /^https?:\/\/[^\s'"`]+$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -131,6 +135,7 @@ export function normalizeAgent(raw: unknown): GlobalAgentConfig {
     timeout_seconds: toInt(item.timeout_seconds, 0),
     extra_args: stringList(item.extra_args),
     env: stringRecord(item.env),
+    credentials: stringRecord(item.credentials),
     secret_env: stringRecord(item.secret_env),
     options: isRecord(item.options) ? { ...item.options } : {},
   }
@@ -231,9 +236,59 @@ export function agentIdProblem(id: string, allIds: string[]): 'required' | 'inva
   return null
 }
 
+export function providerCredentialFields(provider: ProviderMeta | undefined): ProviderCredentialField[] {
+  if (!provider) return []
+  if (Array.isArray(provider.credential_fields) && provider.credential_fields.length > 0) {
+    return provider.credential_fields
+  }
+  return (provider.secret_env_keys ?? []).map((key) => ({
+    key,
+    label: key,
+    type: 'secret',
+  }))
+}
+
+export function credentialUrlProblem(value: string): 'invalidUrl' | null {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  return CREDENTIAL_URL_PATTERN.test(trimmed) ? null : 'invalidUrl'
+}
+
+export function credentialFieldsProblem(
+  fields: ProviderCredentialField[],
+  credentials: Record<string, string>,
+  secretEnv: Record<string, string>,
+  savedSecretKeys: string[],
+  options?: { requireSecretForUrl?: boolean },
+): 'invalidUrl' | 'urlRequiresSecret' | null {
+  let hasCustomUrl = false
+  for (const field of fields) {
+    if (field.type !== 'url') continue
+    const value = (credentials[field.key] ?? '').trim()
+    if (!value) continue
+    if (credentialUrlProblem(value)) return 'invalidUrl'
+    hasCustomUrl = true
+  }
+  if (options?.requireSecretForUrl && hasCustomUrl) {
+    const saved = new Set(savedSecretKeys)
+    const hasSecret = fields.some((field) => {
+      if (field.type !== 'secret') return false
+      const value = secretEnv[field.key]
+      if (!value) return false
+      if (value === SECRET_MASK) return saved.has(field.key)
+      return value.trim().length > 0
+    })
+    if (!hasSecret) return 'urlRequiresSecret'
+  }
+  return null
+}
+
 export type GlobalConfigProblem = { agentIndex: number | null; code: string }
 
-export function validateGlobalConfig(config: AiGlobalConfig): GlobalConfigProblem | null {
+export function validateGlobalConfig(
+  config: AiGlobalConfig,
+  providers?: Map<string, ProviderMeta>,
+): GlobalConfigProblem | null {
   const execution = config.execution
   if (execution.mode === 'remote_runner' && !execution.runner_url.trim()) {
     return { agentIndex: null, code: 'runnerUrlRequired' }
@@ -251,6 +306,9 @@ export function validateGlobalConfig(config: AiGlobalConfig): GlobalConfigProble
       const problem = envKeyProblem(key.trim())
       if (problem) return { agentIndex: index, code: `env.${problem}` }
     }
+    const fields = providerCredentialFields(providers?.get(agent.provider))
+    const credentialProblem = credentialFieldsProblem(fields, agent.credentials, agent.secret_env, [])
+    if (credentialProblem) return { agentIndex: index, code: `credentials.${credentialProblem}` }
   }
   return null
 }
@@ -306,6 +364,18 @@ export function secretEnvPayload(
   return payload
 }
 
+export function credentialsPayload(draft: Record<string, string>, allowedKeys?: string[]) {
+  const allowed = allowedKeys ? new Set(allowedKeys) : null
+  const payload: Record<string, string> = {}
+  for (const [rawKey, value] of Object.entries(draft)) {
+    const key = rawKey.trim()
+    const trimmed = value.trim()
+    if (!key || !trimmed || (allowed && !allowed.has(key))) continue
+    payload[key] = trimmed
+  }
+  return payload
+}
+
 function cleanList(values: string[]) {
   return Array.from(new Set(values.map((value) => value.trim()).filter(Boolean)))
 }
@@ -326,6 +396,13 @@ export function serializeAgent(
       if (field.key in agent.options) options[field.key] = coerceOption(field, agent.options[field.key])
     }
   }
+  const fields = providerCredentialFields(provider)
+  const credentialKeys = provider
+    ? fields.filter((field) => field.type !== 'secret').map((field) => field.key)
+    : undefined
+  const secretKeys = provider
+    ? fields.filter((field) => field.type === 'secret').map((field) => field.key)
+    : undefined
   const savedKeys = baseline ? Object.keys(baseline.secret_env) : []
   return {
     id: agent.id.trim(),
@@ -340,7 +417,8 @@ export function serializeAgent(
     timeout_seconds: Math.max(0, agent.timeout_seconds),
     extra_args: agent.extra_args.map((arg) => arg.trim()).filter(Boolean),
     env,
-    secret_env: secretEnvPayload(agent.secret_env, savedKeys, provider?.secret_env_keys),
+    credentials: credentialsPayload(agent.credentials, credentialKeys),
+    secret_env: secretEnvPayload(agent.secret_env, savedKeys, secretKeys),
     options,
   }
 }
@@ -371,12 +449,13 @@ function normalizeOverride(raw: unknown): AgentOverride {
     working_dir: text(item.working_dir),
     default_model: text(item.default_model),
     timeout_seconds: toInt(item.timeout_seconds, 0),
+    credentials: stringRecord(item.credentials),
     secret_env: stringRecord(item.secret_env),
   }
 }
 
 export function emptyOverride(): AgentOverride {
-  return { working_dir: '', default_model: '', timeout_seconds: 0, secret_env: {} }
+  return { working_dir: '', default_model: '', timeout_seconds: 0, credentials: {}, secret_env: {} }
 }
 
 export function normalizeProjectConfig(raw: unknown): AiProjectConfig {
@@ -407,9 +486,9 @@ export function serializeProjectConfig(
   config: AiProjectConfig,
   baseline: AiProjectConfig,
   options: {
-    /** Global agent ids; overrides of unknown agents are dropped. */
     knownAgentIds?: string[]
     secretKeysFor: (agentId: string) => string[] | undefined
+    credentialKeysFor?: (agentId: string) => string[] | undefined
   },
 ) {
   const known = options.knownAgentIds ? new Set(options.knownAgentIds) : null
@@ -418,10 +497,12 @@ export function serializeProjectConfig(
     if (known && !known.has(agentId)) continue
     const savedKeys = Object.keys(baseline.agent_overrides[agentId]?.secret_env ?? {})
     const secretEnv = secretEnvPayload(override.secret_env, savedKeys, options.secretKeysFor(agentId))
+    const credentials = credentialsPayload(override.credentials, options.credentialKeysFor?.(agentId))
     const entry: Partial<AgentOverride> = {}
     if (override.working_dir.trim()) entry.working_dir = override.working_dir.trim()
     if (override.default_model.trim()) entry.default_model = override.default_model.trim()
     if (override.timeout_seconds > 0) entry.timeout_seconds = override.timeout_seconds
+    if (Object.keys(credentials).length > 0) entry.credentials = credentials
     if (Object.keys(secretEnv).length > 0) entry.secret_env = secretEnv
     if (Object.keys(entry).length > 0) overrides[agentId] = entry
   }

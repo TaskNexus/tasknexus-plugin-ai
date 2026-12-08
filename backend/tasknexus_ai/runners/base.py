@@ -16,6 +16,9 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "USER",
         "LOGNAME",
         "SHELL",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
         "NODE_OPTIONS",
         "NODE_PATH",
         "PYTHONPATH",
@@ -26,6 +29,7 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "PROMPT_COMMAND",
         "IFS",
         "GIT_SSH_COMMAND",
+        "_TN_LANDLOCK_CONFIG",
     }
 )
 FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_")
@@ -35,6 +39,10 @@ MAX_LINE_BYTES = 4 * 1024 * 1024
 STDERR_TAIL_BYTES = 16 * 1024
 KILL_GRACE_SECONDS = 5.0
 DEFAULT_CHECK_TIMEOUT_SECONDS = 20
+MAX_TEMP_FILES = 32
+MAX_TEMP_FILES_BYTES = 2 * 1024 * 1024
+ALLOWED_TEMP_FILE_MODES = ("0600", "0644")
+RUNTIME_TEMP_DIR_NAME = ".tn_runtime"
 
 
 class TransportError(Exception):
@@ -67,6 +75,7 @@ class Transport:
         home: str,
         env: dict[str, str],
         timeout_seconds: int,
+        temp_files: list[dict] | None = None,
     ) -> Iterator[dict]:
         raise NotImplementedError
 
@@ -101,6 +110,42 @@ def validate_argv(argv) -> list[str]:
     if not argv[0]:
         raise TransportError("argv[0] 不能为空", status_code=400)
     return list(argv)
+
+
+def validate_temp_files(temp_files) -> list[dict[str, str]]:
+    if temp_files is None:
+        return []
+    if not isinstance(temp_files, list):
+        raise TransportError("temp_files 必须是列表", status_code=400)
+    if len(temp_files) > MAX_TEMP_FILES:
+        raise TransportError(f"temp_files 最多 {MAX_TEMP_FILES} 个文件", status_code=400)
+    total_bytes = 0
+    seen: set[str] = set()
+    result: list[dict[str, str]] = []
+    for item in temp_files:
+        if not isinstance(item, dict):
+            raise TransportError("temp_files 元素必须是字典", status_code=400)
+        rel_path = item.get("rel_path")
+        if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path or rel_path.startswith("/") or "\\" in rel_path:
+            raise TransportError("temp_files.rel_path 必须是合法的相对 POSIX 路径", status_code=400)
+        parts = rel_path.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise TransportError("temp_files.rel_path 不能包含空段、'.' 或 '..'", status_code=400)
+        normalized = "/".join(parts)
+        if normalized in seen:
+            raise TransportError(f"temp_files 路径重复：{normalized}", status_code=400)
+        seen.add(normalized)
+        content = item.get("content")
+        if not isinstance(content, str) or "\x00" in content:
+            raise TransportError(f"temp_files[{normalized}] 内容必须是字符串", status_code=400)
+        total_bytes += len(content.encode("utf-8"))
+        if total_bytes > MAX_TEMP_FILES_BYTES:
+            raise TransportError(f"temp_files 总大小不能超过 {MAX_TEMP_FILES_BYTES} 字节", status_code=400)
+        mode = str(item.get("mode") or "0600").strip()
+        if mode not in ALLOWED_TEMP_FILE_MODES:
+            raise TransportError(f"temp_files[{normalized}] 权限仅支持 0600 或 0644", status_code=400)
+        result.append({"rel_path": normalized, "content": content, "mode": mode})
+    return result
 
 
 def check_result(ok: bool, return_code, stdout: str = "", stderr: str = "", error: str = "") -> dict:

@@ -105,7 +105,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
   })
 
   const save = () => {
-    const problem = validateGlobalConfig(form)
+    const problem = validateGlobalConfig(form, providersByKey)
     if (problem) {
       const agent = problem.agentIndex === null ? undefined : form.agents[problem.agentIndex]
       if (problem.agentIndex !== null) {

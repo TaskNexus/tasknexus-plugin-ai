@@ -44,8 +44,29 @@ DEFAULT_RUN_AS_UID = 10001
 DEFAULT_RUN_AS_GID = 10001
 DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
 DEFAULT_SHELL = "/bin/bash"
+DEFAULT_ENABLE_PATH_ISOLATION = True
+LANDLOCK_CONFIG_ENV = "_TN_LANDLOCK_CONFIG"
+RUNNER_DIR = os.path.dirname(os.path.realpath(__file__))
+LANDLOCK_EXEC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "landlock_exec.py")
+DEFAULT_LANDLOCK_RO_PATHS = (
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc",
+    "/proc",
+    "/sys",
+    "/opt/cursor-agent",
+)
+DEFAULT_LANDLOCK_RW_FILES = (
+    "/dev/null",
+    "/dev/zero",
+    "/dev/urandom",
+    "/dev/random",
+    "/dev/tty",
+)
 
-# 请求 env 中禁止出现的键（契约第 3 节）。与 backend/tasknexus_ai/runners/base.py 保持一致。
 FORBIDDEN_ENV_KEYS = frozenset(
     {
         "PATH",
@@ -53,6 +74,9 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "USER",
         "LOGNAME",
         "SHELL",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
         "NODE_OPTIONS",
         "NODE_PATH",
         "PYTHONPATH",
@@ -63,6 +87,7 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "PROMPT_COMMAND",
         "IFS",
         "GIT_SSH_COMMAND",
+        LANDLOCK_CONFIG_ENV,
     }
 )
 FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_")
@@ -78,6 +103,10 @@ CHECK_MAX_TIMEOUT_SECONDS = 120
 CHECK_OUTPUT_LIMIT = 64 * 1024
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_ARGV_ITEMS = 1024
+MAX_TEMP_FILES = 32
+MAX_TEMP_FILES_BYTES = 2 * 1024 * 1024
+ALLOWED_TEMP_FILE_MODES = {"0600": 0o600, "0644": 0o644}
+RUNTIME_TEMP_DIR_NAME = ".tn_runtime"
 EXIT_DRAIN_SECONDS = 2.0
 SOCKET_TIMEOUT_SECONDS = 120
 
@@ -101,13 +130,21 @@ class RunnerConfig:
     shell: str = DEFAULT_SHELL
     kill_grace_seconds: float = KILL_GRACE_SECONDS
     max_line_bytes: int = MAX_LINE_BYTES
+    enable_path_isolation: bool = DEFAULT_ENABLE_PATH_ISOLATION
+    landlock_ro_paths: tuple = ()
+    landlock_rw_paths: tuple = ()
 
     def validate(self) -> None:
         if not isinstance(self.token, str) or not self.token.strip():
             raise ValueError("RUNNER_TOKEN 未设置或为空，拒绝启动")
         if self.run_as_uid == 0 or self.run_as_gid == 0:
             raise ValueError("RUNNER_RUN_AS_UID / RUNNER_RUN_AS_GID 不能为 0（CLI 不允许以 root 运行）")
-        for root in tuple(self.allowed_workdirs) + tuple(self.allowed_homes):
+        for root in (
+            tuple(self.allowed_workdirs)
+            + tuple(self.allowed_homes)
+            + tuple(self.landlock_ro_paths)
+            + tuple(self.landlock_rw_paths)
+        ):
             if not os.path.isabs(root):
                 raise ValueError(f"白名单目录必须是绝对路径：{root}")
         if self.max_concurrency < 1:
@@ -151,6 +188,18 @@ def _env_int(environ, name: str, default: int) -> int:
         raise ValueError(f"{name} 必须是整数：{raw}") from None
 
 
+def _env_bool(environ, name: str, default: bool) -> bool:
+    raw = environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} 必须是布尔值：{raw}")
+
+
 def load_config(environ=None) -> RunnerConfig:
     environ = os.environ if environ is None else environ
     host, port = parse_bind(environ.get("RUNNER_BIND") or DEFAULT_BIND)
@@ -167,6 +216,9 @@ def load_config(environ=None) -> RunnerConfig:
         run_as_gid=_env_int(environ, "RUNNER_RUN_AS_GID", DEFAULT_RUN_AS_GID),
         path=(environ.get("RUNNER_PATH") or DEFAULT_PATH).strip(),
         shell=(environ.get("RUNNER_SHELL") or DEFAULT_SHELL).strip(),
+        enable_path_isolation=_env_bool(environ, "RUNNER_ENABLE_PATH_ISOLATION", DEFAULT_ENABLE_PATH_ISOLATION),
+        landlock_ro_paths=_env_list(environ, "RUNNER_LANDLOCK_RO_PATHS", ()),
+        landlock_rw_paths=_env_list(environ, "RUNNER_LANDLOCK_RW_PATHS", ()),
     )
     config.validate()
     return config
@@ -260,6 +312,90 @@ def validate_timeout(value, default: float, maximum: float) -> float:
     return float(min(value, maximum))
 
 
+def validate_temp_files(value) -> list[dict]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise RequestError(400, "temp_files 必须是数组")
+    if len(value) > MAX_TEMP_FILES:
+        raise RequestError(400, f"temp_files 最多 {MAX_TEMP_FILES} 个文件")
+    total_bytes = 0
+    result: list[dict] = []
+    seen_paths: set[str] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise RequestError(400, "temp_files 元素必须是对象")
+        rel_path = item.get("rel_path")
+        if not _is_clean_text(rel_path) or not rel_path or rel_path.startswith("/") or "\\" in rel_path:
+            raise RequestError(400, "temp_files.rel_path 必须是合法的相对 POSIX 路径")
+        parts = rel_path.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise RequestError(400, "temp_files.rel_path 不能包含空段、'.' 或 '..'")
+        normalized_rel = "/".join(parts)
+        if normalized_rel in seen_paths:
+            raise RequestError(400, f"temp_files 路径重复：{normalized_rel}")
+        seen_paths.add(normalized_rel)
+        content = item.get("content")
+        if not _is_clean_text(content):
+            raise RequestError(400, f"temp_files[{normalized_rel}] 内容必须是字符串（不能含 NUL）")
+        encoded = content.encode("utf-8")
+        total_bytes += len(encoded)
+        if total_bytes > MAX_TEMP_FILES_BYTES:
+            raise RequestError(400, f"temp_files 总大小不能超过 {MAX_TEMP_FILES_BYTES} 字节")
+        raw_mode = str(item.get("mode") or "0600").strip()
+        if raw_mode not in ALLOWED_TEMP_FILE_MODES:
+            raise RequestError(400, f"temp_files[{normalized_rel}] 权限仅支持 0600 或 0644")
+        result.append({"rel_path": normalized_rel, "parts": tuple(parts), "content": encoded, "mode": ALLOWED_TEMP_FILE_MODES[raw_mode]})
+    return result
+
+
+def prepare_temp_files(cwd: str, run_id: str, temp_files: list[dict], owner) -> str | None:
+    if not temp_files:
+        return None
+    runtime_root = os.path.join(cwd, RUNTIME_TEMP_DIR_NAME)
+    run_dir = os.path.join(runtime_root, run_id)
+    try:
+        os.makedirs(runtime_root, mode=0o755, exist_ok=True)
+        if owner is not None:
+            os.chown(runtime_root, owner[0], owner[1])
+        os.makedirs(run_dir, mode=0o700, exist_ok=True)
+        if owner is not None:
+            os.chown(run_dir, owner[0], owner[1])
+        os.chmod(run_dir, 0o700)
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        for entry in temp_files:
+            target_path = os.path.join(run_dir, *entry["parts"])
+            parent_dir = os.path.dirname(target_path)
+            if parent_dir != run_dir:
+                os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+                if owner is not None:
+                    os.chown(parent_dir, owner[0], owner[1])
+            file_fd = os.open(target_path, open_flags, entry["mode"])
+            try:
+                os.write(file_fd, entry["content"])
+                if owner is not None:
+                    os.fchown(file_fd, owner[0], owner[1])
+                os.fchmod(file_fd, entry["mode"])
+            finally:
+                os.close(file_fd)
+    except OSError as exc:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise RequestError(400, f"无法准备临时运行时文件：{exc.strerror or exc}") from None
+    return run_dir
+
+
+def cleanup_temp_files(run_dir: str | None) -> None:
+    if not run_dir:
+        return
+    shutil.rmtree(run_dir, ignore_errors=True)
+    parent_dir = os.path.dirname(run_dir)
+    if os.path.basename(parent_dir) == RUNTIME_TEMP_DIR_NAME:
+        try:
+            os.rmdir(parent_dir)
+        except OSError:
+            pass
+
+
 def resolve_executable(argv0: str, config: RunnerConfig) -> str:
     """校验 argv[0] 并返回要执行的绝对路径。"""
     if "/" in argv0:
@@ -337,20 +473,45 @@ def prepare_directory(root_real: str, parts: tuple, owner, private: bool, label:
     return path
 
 
-def build_child_env(config: RunnerConfig, home: str, extra: dict) -> dict:
-    """CLI 环境从空白构造，再合并请求 env（已校验）。"""
+def build_child_env(config: RunnerConfig, home: str, cwd: str, extra: dict) -> dict:
     env = {
         "PATH": config.path,
         "HOME": home,
         "USER": "agent",
         "LOGNAME": "agent",
         "SHELL": config.shell,
+        "TMPDIR": cwd,
+        "TMP": cwd,
+        "TEMP": cwd,
         "LANG": "C.UTF-8",
         "TERM": "dumb",
         "NO_COLOR": "1",
     }
     env.update(extra)
     return env
+
+
+def _is_within_directory(candidate: str, root: str) -> bool:
+    candidate_real = os.path.realpath(candidate)
+    root_real = os.path.realpath(root)
+    return candidate_real == root_real or candidate_real.startswith(root_real.rstrip("/") + "/")
+
+
+def build_landlock_policy(config: RunnerConfig, home: str, cwd: str, executable: str):
+    if not config.enable_path_isolation:
+        return None
+    ro_dirs = list(DEFAULT_LANDLOCK_RO_PATHS)
+    ro_dirs.extend(config.landlock_ro_paths)
+    for binary_path in (executable, os.path.realpath(executable), sys.executable, os.path.realpath(sys.executable)):
+        parent_dir = os.path.dirname(os.path.abspath(binary_path))
+        if parent_dir and not _is_within_directory(parent_dir, RUNNER_DIR):
+            ro_dirs.append(parent_dir)
+    rw_dirs = [home, cwd, *config.landlock_rw_paths]
+    return {
+        "ro_dirs": ro_dirs,
+        "rw_dirs": rw_dirs,
+        "rw_files": list(DEFAULT_LANDLOCK_RW_FILES),
+    }
 
 
 # --------------------------------------------------------------------------- 子进程
@@ -381,7 +542,20 @@ def read_line(stream, limit: int):
 class ManagedProcess:
     """以独立会话（进程组）运行的子进程：读 stdout/stderr、写 stdin、终止整个进程组。"""
 
-    def __init__(self, *, argv, executable, cwd, env, stdin_text, run_as, kill_grace_seconds, max_line_bytes, label):
+    def __init__(
+        self,
+        *,
+        argv,
+        executable,
+        cwd,
+        env,
+        stdin_text,
+        run_as,
+        kill_grace_seconds,
+        max_line_bytes,
+        label,
+        landlock_policy=None,
+    ):
         self.argv = argv
         self.executable = executable
         self.cwd = cwd
@@ -391,6 +565,7 @@ class ManagedProcess:
         self.kill_grace_seconds = kill_grace_seconds
         self.max_line_bytes = max_line_bytes
         self.label = label
+        self.landlock_policy = landlock_policy
         self.events: queue.Queue = queue.Queue()
         self.proc = None
         self.stop_reason = None
@@ -399,10 +574,23 @@ class ManagedProcess:
         self._tail_lock = threading.Lock()
 
     def start(self) -> None:
+        if self.landlock_policy is not None:
+            child_env = dict(self.env)
+            child_env[LANDLOCK_CONFIG_ENV] = json.dumps(
+                self.landlock_policy,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            exec_executable = sys.executable
+            exec_argv = [sys.executable, LANDLOCK_EXEC_PATH, self.executable, *self.argv]
+        else:
+            child_env = self.env
+            exec_executable = self.executable
+            exec_argv = self.argv
         kwargs = {
-            "executable": self.executable,
+            "executable": exec_executable,
             "cwd": self.cwd,
-            "env": self.env,
+            "env": child_env,
             "stdin": subprocess.PIPE if self.stdin_text is not None else subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
@@ -411,7 +599,7 @@ class ManagedProcess:
         }
         if self.run_as is not None:
             kwargs.update(user=self.run_as[0], group=self.run_as[1], extra_groups=[])
-        self.proc = subprocess.Popen(self.argv, **kwargs)
+        self.proc = subprocess.Popen(exec_argv, **kwargs)
         for stream, kind in ((self.proc.stdout, "stdout"), (self.proc.stderr, "stderr")):
             threading.Thread(target=self._pump, args=(stream, kind), daemon=True, name=f"{kind}-{self.label}").start()
         if self.stdin_text is not None:
@@ -806,23 +994,27 @@ class RunnerRequestHandler(BaseHTTPRequestHandler):
         cwd_root, cwd_parts = resolve_allowed_dir(body.get("cwd"), config.allowed_workdirs, "cwd", allow_root=True)
         home_root, home_parts = resolve_allowed_dir(body.get("home"), config.allowed_homes, "home", allow_root=False)
         env = validate_env(body.get("env"))
+        temp_files = validate_temp_files(body.get("temp_files"))
         timeout = validate_timeout(body.get("timeout_seconds"), config.max_timeout_seconds, config.max_timeout_seconds)
 
         record = server.registry.reserve(run_id)
         label = f"run_id={run_id}"
+        temp_dir = None
         try:
             home = prepare_directory(home_root, home_parts, server.run_as, private=True, label="home")
             cwd = prepare_directory(cwd_root, cwd_parts, server.run_as, private=False, label="cwd")
+            temp_dir = prepare_temp_files(cwd, run_id, temp_files, server.run_as)
             process = ManagedProcess(
                 argv=argv,
                 executable=executable,
                 cwd=cwd,
-                env=build_child_env(config, home, env),
+                env=build_child_env(config, home, cwd, env),
                 stdin_text=stdin_text,
                 run_as=server.run_as,
                 kill_grace_seconds=config.kill_grace_seconds,
                 max_line_bytes=config.max_line_bytes,
                 label=label,
+                landlock_policy=build_landlock_policy(config, home, cwd, executable),
             )
             try:
                 process.start()
@@ -844,6 +1036,7 @@ class RunnerRequestHandler(BaseHTTPRequestHandler):
                 time.monotonic() - started_at,
             )
         finally:
+            cleanup_temp_files(temp_dir)
             server.registry.release(record)
 
     def _stream(self, process: ManagedProcess, deadline: float, label: str):
@@ -908,12 +1101,13 @@ class RunnerRequestHandler(BaseHTTPRequestHandler):
                 argv=argv,
                 executable=executable,
                 cwd=home,
-                env=build_child_env(config, home, env),
+                env=build_child_env(config, home, home, env),
                 stdin_text=None,
                 run_as=server.run_as,
                 kill_grace_seconds=config.kill_grace_seconds,
                 max_line_bytes=config.max_line_bytes,
                 label=f"check argv0={argv[0]}",
+                landlock_policy=build_landlock_policy(config, home, home, executable),
             )
             try:
                 process.start()
@@ -1027,7 +1221,7 @@ def main(argv=None) -> int:
     if len(config.token) < 16:
         LOGGER.warning("RUNNER_TOKEN 过短，建议至少 32 个随机字符")
     LOGGER.info(
-        "Runner %s 监听 %s:%s executables=%s workdirs=%s homes=%s max_concurrency=%s max_timeout=%ss",
+        "Runner %s 监听 %s:%s executables=%s workdirs=%s homes=%s max_concurrency=%s max_timeout=%ss path_isolation=%s",
         VERSION,
         config.host,
         server.server_address[1],
@@ -1036,6 +1230,7 @@ def main(argv=None) -> int:
         ",".join(config.allowed_homes),
         config.max_concurrency,
         config.max_timeout_seconds,
+        config.enable_path_isolation,
     )
 
     def _on_signal(signum, frame):

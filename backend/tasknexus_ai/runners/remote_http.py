@@ -8,7 +8,14 @@ from urllib.parse import quote
 
 import requests
 
-from .base import DEFAULT_CHECK_TIMEOUT_SECONDS, Transport, TransportBusy, TransportError, check_result
+from .base import (
+    DEFAULT_CHECK_TIMEOUT_SECONDS,
+    Transport,
+    TransportBusy,
+    TransportError,
+    check_result,
+    validate_temp_files,
+)
 
 STREAM_CHUNK_BYTES = 64 * 1024
 # 单个 NDJSON 事件的上限：4 MiB 的行经 JSON 转义后最多膨胀约 6 倍
@@ -66,7 +73,8 @@ class RemoteHttpTransport(Transport):
             str(data.get("error") or ""),
         )
 
-    def run(self, *, run_id, argv, stdin, cwd, home, env, timeout_seconds) -> Iterator[dict]:
+    def run(self, *, run_id, argv, stdin, cwd, home, env, timeout_seconds, temp_files=None) -> Iterator[dict]:
+        clean_temp_files = validate_temp_files(temp_files)
         payload = {
             "run_id": str(run_id),
             "argv": list(argv),
@@ -76,6 +84,8 @@ class RemoteHttpTransport(Transport):
             "env": dict(env or {}),
             "timeout_seconds": timeout_seconds,
         }
+        if clean_temp_files:
+            payload["temp_files"] = clean_temp_files
         read_timeout = float(timeout_seconds) + READ_TIMEOUT_MARGIN_SECONDS
         exchange = self._request("POST", "/run", payload, read_timeout=read_timeout, stream=True)
         try:

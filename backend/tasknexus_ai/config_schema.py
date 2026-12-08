@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 from plugin_system.base import PluginGlobalConfigHandler, ProjectPluginConfigHandler
 from plugin_system.crypto import decrypt_secret, encrypt_secret
@@ -34,12 +35,16 @@ DEFAULT_EXECUTION = {
     "max_timeout_seconds": 7200,
     "max_concurrency": 4,
     "max_runs_per_user": 2,
+    "max_automation_concurrency": 8,
     "workspace_root": DEFAULT_WORKSPACE_ROOT,
 }
 
 AGENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+MCP_SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+BLOCKED_MCP_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal", "metadata"})
 ENV_KEY_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 EXECUTABLE_PATTERN = re.compile(r"^[A-Za-z0-9_./+-]+$")
+URL_VALUE_PATTERN = re.compile(r"^https?://[^\s'\"`]+$")
 FORBIDDEN_ENV_KEYS = frozenset(
     {
         "PATH",
@@ -47,6 +52,9 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "USER",
         "LOGNAME",
         "SHELL",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
         "NODE_OPTIONS",
         "NODE_PATH",
         "PYTHONPATH",
@@ -57,13 +65,13 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "PROMPT_COMMAND",
         "IFS",
         "GIT_SSH_COMMAND",
+        "_TN_LANDLOCK_CONFIG",
     }
 )
 FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_")
 PROJECT_TOP_LEVEL_KEYS = frozenset({"inherit_global_agents", "bound_agent_ids", "default_agent_id", "agent_overrides"})
-# 项目配置响应里附带的只读字段（来自全局配置），保存时忽略
 PROJECT_READONLY_KEYS = frozenset({"workspace_root", "max_timeout_seconds"})
-PROJECT_OVERRIDE_KEYS = frozenset({"working_dir", "default_model", "timeout_seconds", "secret_env"})
+PROJECT_OVERRIDE_KEYS = frozenset({"working_dir", "default_model", "timeout_seconds", "credentials", "secret_env"})
 
 
 class AgentConfigError(ValueError):
@@ -164,6 +172,59 @@ def _collect_agent_secrets(secrets: dict[str, Any], agent_id: str) -> dict[str, 
     }
 
 
+def validate_model_name(value: Any, name: str = "model") -> str:
+    text = _as_str(value)
+    if not text:
+        return ""
+    if len(text) > 255 or text.startswith("-") or any(ch in text for ch in ("\r", "\n", "\x00")):
+        raise AgentConfigError(f"{name} 不合法（不能以 '-' 开头，不能包含控制字符，长度不超过 255）。")
+    return text
+
+
+def validate_mcp_servers(raw: Any) -> list[dict[str, Any]]:
+    if raw in (None, ""):
+        return []
+    if not isinstance(raw, list):
+        raise AgentConfigError("mcp_servers 必须是列表。")
+    if len(raw) > 8:
+        raise AgentConfigError("单次运行最多挂载 8 个动态 MCP 服务。")
+    seen: set[str] = set()
+    result: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise AgentConfigError(f"mcp_servers[{index}] 必须是对象。")
+        name = _as_str(item.get("name"))
+        if not MCP_SERVER_NAME_PATTERN.match(name):
+            raise AgentConfigError(f"mcp_servers[{index}].name 不合法（仅支持字母、数字、- 和 _，长度 1-64）。")
+        if name in seen:
+            raise AgentConfigError(f"mcp_servers 名称重复：{name}。")
+        seen.add(name)
+        transport = _as_str(item.get("transport")) or "http"
+        if transport != "http":
+            raise AgentConfigError(f"mcp_servers[{name}] 仅支持 http 传输模式。")
+        url = _as_str(item.get("url"))
+        if not URL_VALUE_PATTERN.match(url):
+            raise AgentConfigError(f"mcp_servers[{name}].url 必须是合法的 http(s) 地址。")
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in BLOCKED_MCP_HOSTS:
+            raise AgentConfigError(f"mcp_servers[{name}].url 目标主机不被允许。")
+        raw_headers = item.get("headers") or {}
+        if not isinstance(raw_headers, dict):
+            raise AgentConfigError(f"mcp_servers[{name}].headers 必须是对象。")
+        headers: dict[str, str] = {}
+        for header_key, header_value in raw_headers.items():
+            clean_key = _as_str(header_key)
+            clean_value = str(header_value or "")
+            if not clean_key or any(ch in clean_key for ch in ("\r", "\n", "\x00", ":")):
+                raise AgentConfigError(f"mcp_servers[{name}].headers 键名不合法。")
+            if any(ch in clean_value for ch in ("\r", "\n", "\x00")):
+                raise AgentConfigError(f"mcp_servers[{name}].headers[{clean_key}] 不能包含控制字符。")
+            headers[clean_key] = clean_value
+        result.append({"name": name, "transport": transport, "url": url, "headers": headers})
+    return result
+
+
 def _validate_secret_env(
     raw: Any,
     *,
@@ -171,8 +232,8 @@ def _validate_secret_env(
     existing_secrets: dict[str, Any],
     allowed_keys: list[str] | None,
     name: str,
+    preserve_existing_only: bool = False,
 ) -> dict[str, str]:
-    """返回 {secret_name: encrypted}。allowed_keys 为 None 表示厂商未启用、只做格式校验。"""
     if raw in (None, ""):
         raw = {}
     if not isinstance(raw, dict):
@@ -180,12 +241,72 @@ def _validate_secret_env(
     result: dict[str, str] = {}
     for raw_key, raw_value in raw.items():
         key = validate_env_key(raw_key, name)
+        secret_name = _agent_secret_name(agent_id, key)
+        if preserve_existing_only:
+            if raw_value in (SECRET_MASK, SECRET_KEEP_SENTINEL):
+                existing_value = existing_secrets.get(secret_name)
+                if isinstance(existing_value, str) and existing_value:
+                    result[secret_name] = existing_value
+                continue
+            if not _as_str(raw_value):
+                continue
+            raise AgentConfigError(f"{name} 对应的厂商插件未启用，无法新增或修改密钥 {key}。")
         if allowed_keys is not None and key not in allowed_keys:
             raise AgentConfigError(f"{name} 不允许设置 {key}（厂商只声明了 {', '.join(allowed_keys) or '无'}）。")
-        secret_name = _agent_secret_name(agent_id, key)
         encrypted = _keep_or_encrypt(raw_value, existing_secrets.get(secret_name))
         if encrypted:
             result[secret_name] = encrypted
+    return result
+
+
+def _validate_credentials(
+    raw: Any,
+    *,
+    provider_metadata: dict[str, Any] | None,
+    existing_credentials: dict[str, Any] | None,
+    name: str,
+    preserve_existing_only: bool = False,
+) -> dict[str, str]:
+    if raw in (None, ""):
+        raw = {}
+    if not isinstance(raw, dict):
+        raise AgentConfigError(f"{name} 必须是对象。")
+    stored = existing_credentials if isinstance(existing_credentials, dict) else {}
+    non_secret_fields = (
+        {
+            field["key"]: field
+            for field in (provider_metadata.get("credential_fields") or [])
+            if isinstance(field, dict) and field.get("key") and field.get("type") != "secret"
+        }
+        if provider_metadata is not None
+        else None
+    )
+    result: dict[str, str] = {}
+    for raw_key, raw_value in raw.items():
+        key = validate_env_key(raw_key, name)
+        text = _as_str(raw_value)
+        if not text:
+            continue
+        if any(ch in text for ch in ("\x00", "\r", "\n")):
+            raise AgentConfigError(f"{name}.{key} 不能包含控制字符。")
+        if preserve_existing_only:
+            if stored.get(key) == text:
+                result[key] = text
+                continue
+            raise AgentConfigError(f"{name} 对应的厂商插件未启用，无法新增或修改 {key}。")
+        if non_secret_fields is not None:
+            field_def = non_secret_fields.get(key)
+            if field_def is None:
+                allowed_list = ", ".join(non_secret_fields.keys()) or "无"
+                raise AgentConfigError(f"{name} 不允许设置 {key}（厂商只声明了 {allowed_list}）。")
+            field_type = field_def.get("type")
+            if field_type == "url" and not URL_VALUE_PATTERN.match(text):
+                raise AgentConfigError(f"{name}.{key} 必须是合法的 http(s) 地址。")
+            if field_type == "select":
+                choices = [choice.get("value") for choice in field_def.get("choices") or [] if isinstance(choice, dict)]
+                if text not in choices:
+                    raise AgentConfigError(f"{name}.{key} 必须是 {', '.join(map(str, choices))} 之一。")
+        result[key] = text
     return result
 
 
@@ -237,6 +358,13 @@ def normalize_execution(raw: Any) -> dict[str, Any]:
             minimum=1,
             maximum=256,
             default=DEFAULT_EXECUTION["max_runs_per_user"],
+        ),
+        "max_automation_concurrency": _as_int(
+            raw.get("max_automation_concurrency"),
+            "execution.max_automation_concurrency",
+            minimum=1,
+            maximum=256,
+            default=DEFAULT_EXECUTION["max_automation_concurrency"],
         ),
         "workspace_root": workspace_root,
     }
@@ -304,19 +432,32 @@ def normalize_agent(
         maximum=max_timeout,
         default=0,
     )
+    available_models = [
+        validate_model_name(item, f"{name_prefix}.available_models")
+        for item in _as_str_list(raw.get("available_models"), f"{name_prefix}.available_models")
+        if item.strip()
+    ]
+    default_model = validate_model_name(raw.get("default_model"), f"{name_prefix}.default_model")
+    credentials = _validate_credentials(
+        raw.get("credentials"),
+        provider_metadata=metadata,
+        existing_credentials=None,
+        name=f"{name_prefix}.credentials",
+    )
     agent = {
         "id": agent_id,
         "name": _as_str(raw.get("name")) or agent_id,
         "provider": provider_key,
         "enabled": bool(raw.get("enabled", True)),
         "executable": executable,
-        "default_model": _as_str(raw.get("default_model")),
-        "available_models": [item for item in _as_str_list(raw.get("available_models"), f"{name_prefix}.available_models") if item.strip()],
+        "default_model": default_model,
+        "available_models": available_models,
         "working_dir": normalize_posix_dir(raw.get("working_dir"), f"{name_prefix}.working_dir", allow_placeholder=True),
         "home_dir": normalize_posix_dir(raw.get("home_dir"), f"{name_prefix}.home_dir"),
         "timeout_seconds": timeout_seconds,
         "extra_args": _as_str_list(raw.get("extra_args"), f"{name_prefix}.extra_args"),
         "env": env,
+        "credentials": credentials,
         "options": _validate_options(raw.get("options"), metadata, f"{name_prefix}.options"),
     }
     if agent["available_models"] and agent["default_model"] and agent["default_model"] not in agent["available_models"]:
@@ -372,6 +513,7 @@ def serialize_global_config(config: dict[str, Any], secrets: dict[str, Any]) -> 
         if not isinstance(agent, dict):
             continue
         item = copy.deepcopy(agent)
+        item["credentials"] = dict(agent.get("credentials") or {})
         item["secret_env"] = {key: SECRET_MASK for key in _collect_agent_secrets(secrets, str(agent.get("id") or ""))}
         agents.append(item)
     return {"execution": execution, "agents": agents}
@@ -438,8 +580,14 @@ def normalize_project_config(
     project_id: int,
     raw: Any,
     existing_secrets: dict[str, Any] | None = None,
+    existing_config: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     existing_secrets = existing_secrets or {}
+    existing_overrides = (
+        existing_config.get("agent_overrides")
+        if isinstance(existing_config, dict) and isinstance(existing_config.get("agent_overrides"), dict)
+        else {}
+    )
     if raw in (None, ""):
         raw = {}
     if not isinstance(raw, dict):
@@ -483,7 +631,7 @@ def normalize_project_config(
             if not is_within(working_dir, project_root):
                 raise AgentConfigError(f"{name}.working_dir 必须位于 {project_root}/ 下。")
             override["working_dir"] = working_dir
-        default_model = _as_str(raw_override.get("default_model"))
+        default_model = validate_model_name(raw_override.get("default_model"), f"{name}.default_model")
         if default_model:
             available = agent.get("available_models") or []
             if available and default_model not in available:
@@ -499,16 +647,34 @@ def normalize_project_config(
         if timeout_seconds:
             override["timeout_seconds"] = timeout_seconds
         provider = get_provider(agent.get("provider", ""))
-        allowed_keys = get_provider_metadata(provider, agent["provider"])["secret_env_keys"] if provider is not None else []
-        secrets.update(
-            _validate_secret_env(
-                raw_override.get("secret_env"),
-                agent_id=agent_id,
-                existing_secrets=existing_secrets,
-                allowed_keys=allowed_keys,
-                name=f"{name}.secret_env",
-            )
+        metadata = get_provider_metadata(provider, agent["provider"]) if provider is not None else None
+        existing_override = existing_overrides.get(agent_id) if isinstance(existing_overrides.get(agent_id), dict) else {}
+        override_credentials = _validate_credentials(
+            raw_override.get("credentials"),
+            provider_metadata=metadata,
+            existing_credentials=existing_override.get("credentials"),
+            name=f"{name}.credentials",
+            preserve_existing_only=metadata is None,
         )
+        override_secrets = _validate_secret_env(
+            raw_override.get("secret_env"),
+            agent_id=agent_id,
+            existing_secrets=existing_secrets,
+            allowed_keys=metadata["secret_env_keys"] if metadata is not None else None,
+            name=f"{name}.secret_env",
+            preserve_existing_only=metadata is None,
+        )
+        if metadata is not None:
+            url_keys = {
+                field["key"]
+                for field in metadata.get("credential_fields") or []
+                if isinstance(field, dict) and field.get("type") == "url"
+            }
+            if any(key in url_keys for key in override_credentials) and not override_secrets:
+                raise AgentConfigError("项目级配置自定义 Base URL 时必须同时配置项目级 API Key，不能复用全局凭证。")
+        if override_credentials:
+            override["credentials"] = override_credentials
+        secrets.update(override_secrets)
         if override:
             overrides[agent_id] = override
     config = {
@@ -565,7 +731,12 @@ class AiProjectConfigHandler(ProjectPluginConfigHandler):
         existing_config: dict[str, Any],
         existing_secrets: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        return normalize_project_config(project.id, raw_config, existing_secrets if isinstance(existing_secrets, dict) else {})
+        return normalize_project_config(
+            project.id,
+            raw_config,
+            existing_secrets if isinstance(existing_secrets, dict) else {},
+            existing_config if isinstance(existing_config, dict) else {},
+        )
 
 
 def load_project_record(project_id: int) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -616,10 +787,11 @@ class ResolvedAgent:
             "available_models": list(self.available_models),
             "supports_native_session": bool(self.metadata.get("supports_native_session")),
             "supports_model_override": bool(self.metadata.get("supports_model_override")),
+            "supports_dynamic_mcp": bool(self.metadata.get("supports_dynamic_mcp")),
         }
 
     def resolve_model(self, requested: str) -> str:
-        requested = _as_str(requested)
+        requested = validate_model_name(requested, "model")
         if not requested:
             return self.default_model
         if not self.metadata.get("supports_model_override"):
@@ -663,15 +835,37 @@ def _resolve(
 
     working_dir = override.get("working_dir") or agent.get("working_dir") or f"{execution['workspace_root']}/{{project_id}}"
     working_dir = working_dir.replace("{project_id}", str(project_id))
-    home_dir = agent.get("home_dir") or f"{DEFAULT_HOME_ROOT}/{agent_id}"
+    base_home_dir = agent.get("home_dir") or f"{DEFAULT_HOME_ROOT}/{agent_id}"
+    global_credentials = dict(agent.get("credentials") or {})
+    project_credentials = dict(override.get("credentials") or {})
+    project_secret_map = _collect_agent_secrets(project_secrets, agent_id)
+    credential_fields = metadata.get("credential_fields") or []
+    credential_keys = {field["key"] for field in credential_fields if isinstance(field, dict) and field.get("key")}
+    url_keys = {
+        field["key"]
+        for field in credential_fields
+        if isinstance(field, dict) and field.get("type") == "url" and field.get("key")
+    }
+    has_project_bundle = bool(project_secret_map or project_credentials)
+    has_project_custom_url = any(key in url_keys and _as_str(value) for key, value in project_credentials.items())
+    home_dir = (
+        str(PurePosixPath(base_home_dir) / f"project_{project_id}")
+        if (project_id and has_project_custom_url)
+        else base_home_dir
+    )
     timeout = override.get("timeout_seconds") or agent.get("timeout_seconds") or execution["default_timeout_seconds"]
     timeout = min(int(timeout), execution["max_timeout_seconds"])
 
     env: dict[str, str] = {}
     if include_secrets:
-        env.update(agent.get("env") or {})
-        env.update(_decrypt_map(_collect_agent_secrets(global_secrets, agent_id)))
-        env.update(_decrypt_map(_collect_agent_secrets(project_secrets, agent_id)))
+        if has_project_bundle:
+            env.update({key: value for key, value in (agent.get("env") or {}).items() if key not in credential_keys})
+            env.update(project_credentials)
+            env.update(_decrypt_map(project_secret_map))
+        else:
+            env.update(agent.get("env") or {})
+            env.update(global_credentials)
+            env.update(_decrypt_map(_collect_agent_secrets(global_secrets, agent_id)))
 
     return ResolvedAgent(
         id=agent_id,

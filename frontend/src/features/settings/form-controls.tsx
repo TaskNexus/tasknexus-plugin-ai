@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Badge, Button, IconButton, Input, Select } from '@tasknexus/plugin-sdk'
-import { SECRET_MASK, envKeyProblem } from './config'
+import { Alert, Badge, Button, Field, IconButton, Input, Select } from '@tasknexus/plugin-sdk'
+import type { ProviderCredentialField } from '@/service/ai'
+import {
+  SECRET_MASK,
+  credentialFieldsProblem,
+  credentialUrlProblem,
+  envKeyProblem,
+} from './config'
 
 export function NumberInput({
   value,
@@ -324,6 +330,168 @@ export function SecretEnvEditor({
           {t('secretEnv.add')}
         </Button>
       )}
+    </div>
+  )
+}
+
+export function CredentialFieldsEditor({
+  fields,
+  credentials,
+  secretEnv,
+  savedSecretKeys,
+  onChange,
+  requireSecretForUrl = false,
+  disabled = false,
+}: {
+  fields: ProviderCredentialField[]
+  credentials: Record<string, string>
+  secretEnv: Record<string, string>
+  savedSecretKeys: string[]
+  onChange: (next: { credentials: Record<string, string>; secret_env: Record<string, string> }) => void
+  requireSecretForUrl?: boolean
+  disabled?: boolean
+}) {
+  const { t } = useTranslation('aiSettings')
+  const [revealed, setRevealed] = useState<Record<string, boolean>>({})
+  const savedSet = new Set(savedSecretKeys)
+
+  if (fields.length === 0) {
+    return <p className="text-text-tertiary system-xs-regular">{t('credentials.noFields')}</p>
+  }
+
+  const bundleProblem = credentialFieldsProblem(fields, credentials, secretEnv, savedSecretKeys, {
+    requireSecretForUrl,
+  })
+
+  const updateCredential = (key: string, nextValue: string) => {
+    const nextCredentials = { ...credentials }
+    if (nextValue) nextCredentials[key] = nextValue
+    else delete nextCredentials[key]
+    onChange({ credentials: nextCredentials, secret_env: secretEnv })
+  }
+
+  const updateSecret = (key: string, nextValue: string, stored: boolean) => {
+    const nextSecretEnv = { ...secretEnv }
+    if (nextValue) nextSecretEnv[key] = nextValue
+    else if (stored) nextSecretEnv[key] = SECRET_MASK
+    else delete nextSecretEnv[key]
+    onChange({ credentials, secret_env: nextSecretEnv })
+  }
+
+  const clearSecret = (key: string) => {
+    const nextSecretEnv = { ...secretEnv }
+    delete nextSecretEnv[key]
+    onChange({ credentials, secret_env: nextSecretEnv })
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      {bundleProblem === 'urlRequiresSecret' && (
+        <Alert tone="error" title={t('credentials.urlRequiresSecretTitle')}>
+          {t('credentials.urlRequiresSecret')}
+        </Alert>
+      )}
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        {fields.map((field) => {
+          const fieldLabel = (
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              <span>{field.label || field.key}</span>
+              <span className="rounded bg-badge-gray-bg px-1.5 py-0.5 text-text-tertiary code-xs-regular">
+                {field.key}
+              </span>
+            </span>
+          )
+          if (field.type === 'secret') {
+            const current = secretEnv[field.key] ?? ''
+            const stored = savedSet.has(field.key)
+            const keepingStored = stored && current === SECRET_MASK
+            const visible = Boolean(revealed[field.key])
+            return (
+              <Field key={field.key} label={fieldLabel} hint={field.description}>
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    size="small"
+                    type={visible ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    className="grow font-mono"
+                    disabled={disabled}
+                    value={keepingStored ? '' : current}
+                    placeholder={
+                      keepingStored
+                        ? t('secretEnv.keepPlaceholder')
+                        : field.placeholder || t('secretEnv.placeholder')
+                    }
+                    onChange={(event) => updateSecret(field.key, event.target.value, stored)}
+                  />
+                  <IconButton
+                    size="sm"
+                    icon={visible ? 'icon-[ri--eye-off-line]' : 'icon-[ri--eye-line]'}
+                    label={visible ? t('credentials.hide') : t('credentials.show')}
+                    disabled={disabled}
+                    onClick={() =>
+                      setRevealed((previous) => ({ ...previous, [field.key]: !previous[field.key] }))
+                    }
+                  />
+                  {keepingStored && (
+                    <Badge tone="green" icon="icon-[ri--lock-line]">
+                      {t('secretEnv.stored')}
+                    </Badge>
+                  )}
+                  {(keepingStored || current.trim().length > 0) && (
+                    <Button
+                      size="small"
+                      variant="ghost"
+                      disabled={disabled}
+                      onClick={() => clearSecret(field.key)}
+                    >
+                      {t('credentials.clear')}
+                    </Button>
+                  )}
+                </div>
+              </Field>
+            )
+          }
+          if (field.type === 'select') {
+            const current = credentials[field.key] ?? field.default ?? ''
+            return (
+              <Field key={field.key} label={fieldLabel} hint={field.description}>
+                <Select
+                  size="small"
+                  value={current}
+                  disabled={disabled}
+                  options={(field.choices ?? []).map((choice) => ({
+                    value: String(choice.value),
+                    label: choice.label || String(choice.value),
+                  }))}
+                  onChange={(nextValue) => updateCredential(field.key, nextValue)}
+                />
+              </Field>
+            )
+          }
+          const current = credentials[field.key] ?? ''
+          const urlInvalid = field.type === 'url' && Boolean(credentialUrlProblem(current))
+          return (
+            <Field
+              key={field.key}
+              label={fieldLabel}
+              hint={field.description}
+              error={urlInvalid ? t('credentials.invalidUrl') : undefined}
+              className={field.type === 'url' ? 'md:col-span-2' : undefined}
+            >
+              <Input
+                size="small"
+                type={field.type === 'url' ? 'url' : 'text'}
+                className="font-mono"
+                disabled={disabled}
+                invalid={urlInvalid}
+                value={current}
+                placeholder={field.placeholder}
+                onChange={(event) => updateCredential(field.key, event.target.value)}
+              />
+            </Field>
+          )
+        })}
+      </div>
     </div>
   )
 }

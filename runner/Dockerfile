@@ -74,12 +74,14 @@ RUN set -eux; \
         kiro-cli --version; \
     fi
 
-COPY server.py /opt/runner/server.py
-RUN chmod 644 /opt/runner/server.py
+COPY server.py landlock_exec.py /opt/runner/
+RUN chmod 600 /opt/runner/server.py \
+    && chmod 644 /opt/runner/landlock_exec.py
 
 ENV RUNNER_BIND=0.0.0.0:8790 \
     RUNNER_RUN_AS_UID=10001 \
-    RUNNER_RUN_AS_GID=10001
+    RUNNER_RUN_AS_GID=10001 \
+    RUNNER_ENABLE_PATH_ISOLATION=true
 
 VOLUME ["/data/home", "/data/workspaces"]
 EXPOSE 8790
