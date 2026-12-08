@@ -4,6 +4,7 @@ describe('tasknexus-plugin-ai frontend plugin', () => {
   it('exposes the chat route, one global and one project settings section', () => {
     expect(aiPlugin.id).toBe('ai')
     expect(aiPlugin.routes?.map((route) => route.path)).toEqual(['chat'])
+    expect(aiPlugin.routes?.[0].handle).toEqual({ name: 'chat' })
     expect(aiPlugin.settings?.general?.map((section) => section.key)).toEqual(['agents'])
     expect(aiPlugin.settings?.project?.map((section) => section.key)).toEqual(['ai'])
   })

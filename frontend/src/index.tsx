@@ -12,7 +12,7 @@ const aiPlugin = definePlugin({
   routes: [
     {
       path: 'chat',
-      handle: { name: 'chat', layout: 'immersive' },
+      handle: { name: 'chat' },
       element: <ChatPage />,
     },
   ],
