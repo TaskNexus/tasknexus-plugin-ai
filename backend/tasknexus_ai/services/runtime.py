@@ -529,6 +529,8 @@ class AgentRuntimeService:
                 session = base.get(id=int(session_id))
             except (TypeError, ValueError, ChatSession.DoesNotExist):
                 raise AgentRunError("会话不存在。", code="not_found", status=404)
+            if source == "web" and session.source != "web":
+                raise AgentRunError("会话不存在。", code="not_found", status=404)
             if session.is_legacy:
                 raise AgentRunError("这是旧版会话，只能查看，请新建会话。")
             if agent_id and agent_id != session.agent_id:
@@ -540,7 +542,10 @@ class AgentRuntimeService:
             raise AgentRunError("该项目没有可用的 Agent。", code="provider_unavailable", status=503)
 
         if native_session_id:
-            session = base.filter(agent_id=agent_id, native_session_id=native_session_id).order_by("-id").first()
+            native_queryset = base.filter(agent_id=agent_id, native_session_id=native_session_id)
+            if source == "web":
+                native_queryset = native_queryset.filter(source="web")
+            session = native_queryset.order_by("-id").first()
             if session is None:
                 raise AgentRunError("找不到属于你的该原生会话。", code="not_found", status=404)
             return session
@@ -548,6 +553,8 @@ class AgentRuntimeService:
         if external_session_key:
             session = base.filter(agent_id=agent_id, external_session_key=external_session_key).first()
             if session is not None:
+                if source == "web" and session.source != "web":
+                    raise AgentRunError("会话不存在。", code="not_found", status=404)
                 return session
             try:
                 with transaction.atomic():
@@ -559,7 +566,10 @@ class AgentRuntimeService:
                         source=source,
                     )
             except IntegrityError:
-                return base.get(agent_id=agent_id, external_session_key=external_session_key)
+                session = base.get(agent_id=agent_id, external_session_key=external_session_key)
+                if source == "web" and session.source != "web":
+                    raise AgentRunError("会话不存在。", code="not_found", status=404)
+                return session
 
         return ChatSession.objects.create(user=user, project_id=project.id, agent_id=agent_id, source=source)
 

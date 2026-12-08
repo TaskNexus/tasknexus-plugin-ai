@@ -106,8 +106,7 @@ export default function ChatPage() {
   )
   const canRun = usePermission('agent.run', resolved.projectId)
   const legacy = activeSession?.legacy === true
-  const pipeline = activeSession?.source === 'pipeline'
-  const readOnly = legacy || pipeline || !canRun
+  const readOnly = legacy || !canRun
   const busy = conversation.running || conversation.sending || conversation.loadingHistory
   const agent = resolved.agent
   const activeProject = projects.find((project) => project.id === resolved.projectId) ?? null
@@ -239,11 +238,7 @@ export default function ChatPage() {
     onDelete: deleteSession,
   }
 
-  const readOnlyPlaceholder = legacy
-    ? t('legacyPlaceholder')
-    : pipeline
-      ? t('readOnlyPlaceholder')
-      : t('noRunPermission')
+  const readOnlyPlaceholder = legacy ? t('legacyPlaceholder') : t('noRunPermission')
 
   const footerNote = (() => {
     if (projectsQuery.isSuccess && projects.length === 0) return t('noProjects')
@@ -299,16 +294,10 @@ export default function ChatPage() {
               {agent.name || agent.id}
             </Badge>
           )}
-          {legacy ? (
+          {legacy && (
             <Badge tone="orange" icon="icon-[ri--lock-line]">
               {t('legacyBadge')}
             </Badge>
-          ) : (
-            pipeline && (
-              <Badge tone="orange" icon="icon-[ri--lock-line]">
-                {t('readOnly')}
-              </Badge>
-            )
           )}
           <div className="ml-auto flex min-w-0 items-center gap-2">
             {conversation.connection === 'reconnecting' && (

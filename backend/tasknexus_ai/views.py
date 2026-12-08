@@ -64,8 +64,11 @@ def _start_kwargs(request, source: str) -> dict:
     return kwargs
 
 
-def _own_session(user, pk) -> ChatSession:
-    return get_object_or_404(ChatSession, pk=pk, user=user)
+def _own_session(user, pk, *, source: str | None = None) -> ChatSession:
+    queryset = ChatSession.objects.filter(user=user)
+    if source is not None:
+        queryset = queryset.filter(source=source)
+    return get_object_or_404(queryset, pk=pk)
 
 
 def _parse_optional_project_id(raw) -> int | None:
@@ -77,9 +80,12 @@ def _parse_optional_project_id(raw) -> int | None:
         raise AgentRunError("无效的 project_id。")
 
 
-def _delete_session(user, pk) -> Response:
+def _delete_session(user, pk, *, source: str | None = None) -> Response:
     with transaction.atomic():
-        session = get_object_or_404(ChatSession.objects.select_for_update(), pk=pk, user=user)
+        queryset = ChatSession.objects.select_for_update().filter(user=user)
+        if source is not None:
+            queryset = queryset.filter(source=source)
+        session = get_object_or_404(queryset, pk=pk)
         if AgentRun.objects.filter(session=session, status__in=AgentRun.ACTIVE_STATUSES).exists():
             return Response({"error": "该会话有进行中的运行，请先停止。", "code": "session_busy"}, status=status.HTTP_409_CONFLICT)
         session.delete()
@@ -124,7 +130,7 @@ class ChatSessionsView(APIView):
 
     @handle_errors
     def get(self, request):
-        sessions = ChatSession.objects.filter(user=request.user)
+        sessions = ChatSession.objects.filter(user=request.user, source="web")
         project_id = _parse_optional_project_id(request.query_params.get("project_id"))
         if project_id is not None:
             sessions = sessions.filter(project_id=project_id)
@@ -135,7 +141,7 @@ class ChatMessagesView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk):
-        session = _own_session(request.user, pk)
+        session = _own_session(request.user, pk, source="web")
         return Response([serialize_message(message) for message in session.messages.all()])
 
 
@@ -143,7 +149,7 @@ class ChatSessionManageView(APIView):
     permission_classes = [IsAuthenticated]
 
     def patch(self, request, pk):
-        session = _own_session(request.user, pk)
+        session = _own_session(request.user, pk, source="web")
         title = str(request.data.get("title") or "").strip()
         if not title:
             return Response({"error": "标题不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
@@ -152,7 +158,7 @@ class ChatSessionManageView(APIView):
         return Response(serialize_session(session))
 
     def delete(self, request, pk):
-        return _delete_session(request.user, pk)
+        return _delete_session(request.user, pk, source="web")
 
 
 class ChatRunsView(APIView):

@@ -224,9 +224,9 @@ Run：
 | 方法与路径 | 说明 |
 | :-- | :-- |
 | `GET /api/chat/projects/` | `[{"id","name","default_agent_id","agents":[Agent]}]`，只含有 `agent.chat` 权限的项目 |
-| `GET /api/chat/sessions/?project_id=` | `[Session]`（只含自己的） |
-| `GET /api/chat/<id>/messages/` | `[Message]` |
-| `PATCH /api/chat/<id>/session/` `{"title"}`、`DELETE` | 改名 / 删除 |
+| `GET /api/chat/sessions/?project_id=` | `[Session]`（仅含当前用户的 `source="web"` 对话会话） |
+| `GET /api/chat/<id>/messages/` | `[Message]`（仅限自己的 `source="web"` 会话） |
+| `PATCH /api/chat/<id>/session/` `{"title"}`、`DELETE` | 改名 / 删除（仅限自己的 `source="web"` 会话） |
 | `POST /api/chat/runs/` | `{"project_id","agent_id","prompt","session_id"?,"model"?}` → 201 `{"run": Run, "session": Session}` |
 | `GET /api/chat/runs/<id>/` | Run |
 | `POST /api/chat/runs/<id>/cancel/` | Run |

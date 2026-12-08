@@ -52,7 +52,6 @@ export function SessionSidebar({
         ) : (
           sessions.map((session) => {
             const active = session.id === activeId
-            const pipeline = session.source === 'pipeline'
             return (
               <div
                 key={session.id}
@@ -84,21 +83,17 @@ export function SessionSidebar({
                     {t('legacy')}
                   </Badge>
                 )}
-                {pipeline ? (
-                  <Badge tone="orange">{t('pipeline')}</Badge>
-                ) : (
-                  <IconButton
-                    icon="icon-[ri--delete-bin-line]"
-                    label={t('deleteSession')}
-                    size="md"
-                    variant="destructive"
-                    className="hidden group-focus-within:flex group-hover:flex"
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      onDelete(session)
-                    }}
-                  />
-                )}
+                <IconButton
+                  icon="icon-[ri--delete-bin-line]"
+                  label={t('deleteSession')}
+                  size="md"
+                  variant="destructive"
+                  className="hidden group-focus-within:flex group-hover:flex"
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    onDelete(session)
+                  }}
+                />
               </div>
             )
           })

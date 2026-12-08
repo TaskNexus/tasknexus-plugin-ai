@@ -520,6 +520,27 @@ class RunLifecycleTests(AiTestMixin, TestCase):
         with self.assertRaises(AgentRunError):
             runtime_service.start_run(user=self.owner, project_id=self.project.id, prompt="x", native_session_id="native-1")
 
+    def test_web_run_cannot_resume_non_web_session_by_native_id(self):
+        _, autotest_session = self.start(source="autotest", external_session_key="auto-key-1")
+        with self.assertRaises(AgentRunError) as native_ctx:
+            runtime_service.start_run(
+                user=self.dev,
+                project_id=self.project.id,
+                prompt="hijack",
+                native_session_id=autotest_session.native_session_id,
+                source="web",
+            )
+        self.assertEqual(native_ctx.exception.status, 404)
+        with self.assertRaises(AgentRunError) as external_ctx:
+            runtime_service.start_run(
+                user=self.dev,
+                project_id=self.project.id,
+                prompt="hijack",
+                external_session_key="auto-key-1",
+                source="web",
+            )
+        self.assertEqual(external_ctx.exception.status, 404)
+
 
 class EventAndReaperTests(AiTestMixin, TestCase):
     def _running_run(self, **kwargs):
@@ -618,6 +639,57 @@ class ApiTests(AiTestMixin, APITestCase):
         response = self.client.post("/api/chat/runs/", {"project_id": self.project.id, "prompt": "hi"}, format="json", **reporter)
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()["code"], "forbidden")
+
+    def test_chat_sessions_only_returns_web_sessions(self):
+        web_session = ChatSession.objects.create(
+            user=self.dev, project_id=self.project.id, agent_id="fake-main", source="web", title="用户会话"
+        )
+        legacy_web_session = ChatSession.objects.create(
+            user=self.dev, project_id=self.project.id, source="web", title="旧版用户会话"
+        )
+        tool_sessions = {
+            source: ChatSession.objects.create(
+                user=self.dev, project_id=self.project.id, agent_id="fake-main", source=source, title=f"工具-{source}"
+            )
+            for source in ("autotest", "pipeline", "service", "api", "client_agent")
+        }
+        ChatMessage.objects.create(session=web_session, role="user", content="你好")
+        for session in tool_sessions.values():
+            ChatMessage.objects.create(session=session, role="user", content="工具提示词")
+
+        auth = {"HTTP_AUTHORIZATION": self._jwt(self.dev)}
+        list_response = self.client.get("/api/chat/sessions/", **auth)
+        self.assertEqual(list_response.status_code, 200)
+        returned_ids = {item["id"] for item in list_response.json()}
+        self.assertEqual(returned_ids, {web_session.id, legacy_web_session.id})
+
+        self.assertEqual(self.client.get(f"/api/chat/{web_session.id}/messages/", **auth).status_code, 200)
+        for session in tool_sessions.values():
+            self.assertEqual(self.client.get(f"/api/chat/{session.id}/messages/", **auth).status_code, 404)
+            self.assertEqual(
+                self.client.patch(f"/api/chat/{session.id}/session/", {"title": "改名"}, format="json", **auth).status_code,
+                404,
+            )
+            self.assertEqual(self.client.delete(f"/api/chat/{session.id}/session/", **auth).status_code, 404)
+            run_response = self.client.post(
+                "/api/chat/runs/",
+                {"project_id": self.project.id, "prompt": "hi", "session_id": session.id},
+                format="json",
+                **auth,
+            )
+            self.assertEqual(run_response.status_code, 404)
+            self.assertEqual(run_response.json()["code"], "not_found")
+            session.refresh_from_db()
+            self.assertEqual(session.messages.count(), 1)
+
+        raw_token, _ = create_personal_access_token(self.dev, "ai-pat-sessions")
+        pat_auth = {"HTTP_AUTHORIZATION": f"Bearer {raw_token}"}
+        public_list = self.client.get("/api/public/ai/sessions/", **pat_auth)
+        self.assertEqual(public_list.status_code, 200)
+        public_ids = {item["id"] for item in public_list.json()}
+        self.assertIn(tool_sessions["autotest"].id, public_ids)
+        self.assertIn(tool_sessions["api"].id, public_ids)
+        self.assertEqual(self.client.get(f"/api/public/ai/sessions/{tool_sessions['autotest'].id}/", **pat_auth).status_code, 200)
 
     def test_chat_projects_lists_agents_without_secrets(self):
         response = self.client.get("/api/chat/projects/", HTTP_AUTHORIZATION=self._jwt(self.dev))
