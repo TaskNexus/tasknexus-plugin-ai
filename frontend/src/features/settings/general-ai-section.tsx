@@ -205,7 +205,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
               <Field label={t('execution.runnerUrl')} required hint={t('execution.runnerUrlHint')}>
                 <Input
                   value={execution.runner_url}
-                  className="font-mono"
                   placeholder="http://ai-agent-runner:8790"
                   onChange={(event) => updateExecution({ runner_url: event.target.value })}
                 />
@@ -251,7 +250,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
           <Field label={t('execution.workspaceRoot')} hint={t('execution.workspaceRootHint')}>
             <Input
               value={execution.workspace_root}
-              className="font-mono"
               placeholder="/data/workspaces"
               onChange={(event) => updateExecution({ workspace_root: event.target.value })}
             />

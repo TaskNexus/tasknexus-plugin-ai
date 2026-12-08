@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Alert, Badge, Button, Field, IconButton, Input, Select } from '@tasknexus/plugin-sdk'
 import type { ProviderCredentialField } from '@/service/ai'
@@ -38,81 +38,6 @@ export function NumberInput({
         onChange(Number.isFinite(parsed) ? parsed : 0)
       }}
     />
-  )
-}
-
-/** Tag-style editor for a list of short strings (model names). */
-export function ListEditor({
-  values,
-  onChange,
-  placeholder,
-  suggestions = [],
-}: {
-  values: string[]
-  onChange: (values: string[]) => void
-  placeholder?: string
-  suggestions?: string[]
-}) {
-  const { t } = useTranslation('aiSettings')
-  const [draft, setDraft] = useState('')
-  const add = (raw: string) => {
-    const value = raw.trim()
-    if (!value || values.includes(value)) return
-    onChange([...values, value])
-  }
-  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
-    event.preventDefault()
-    add(draft)
-    setDraft('')
-  }
-  const remaining = suggestions.filter((item) => !values.includes(item))
-  return (
-    <div className="flex flex-col gap-2">
-      {values.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {values.map((value) => (
-            <span
-              key={value}
-              className="inline-flex h-6 items-center gap-1 rounded-md bg-badge-gray-bg pl-2 pr-1 text-text-secondary code-xs-regular"
-            >
-              {value}
-              <button
-                type="button"
-                aria-label={t('common.remove')}
-                className="flex size-4 items-center justify-center rounded text-text-quaternary hover:bg-state-base-hover hover:text-text-secondary"
-                onClick={() => onChange(values.filter((item) => item !== value))}
-              >
-                <span className="icon-[ri--close-line] size-3" />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-      <Input
-        size="small"
-        value={draft}
-        placeholder={placeholder}
-        onChange={(event) => setDraft(event.target.value)}
-        onKeyDown={onKeyDown}
-        onBlur={() => {
-          add(draft)
-          setDraft('')
-        }}
-      />
-      {remaining.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1">
-          <span className="text-text-quaternary system-2xs-regular">{t('common.suggested')}</span>
-          {remaining.map((item) => (
-            <button key={item} type="button" onClick={() => add(item)}>
-              <Badge tone="gray" icon="icon-[ri--add-line]">
-                {item}
-              </Badge>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
   )
 }
 
@@ -168,7 +93,7 @@ export function EnvEditor({
             <div className="flex items-center gap-2">
               <Input
                 size="small"
-                className="w-56 font-mono"
+                className="w-56"
                 value={row.key}
                 invalid={Boolean(problem) || duplicate}
                 placeholder="KEY"
@@ -182,7 +107,7 @@ export function EnvEditor({
               />
               <Input
                 size="small"
-                className="grow font-mono"
+                className="grow"
                 value={row.value}
                 placeholder={t('common.value')}
                 onChange={(event) =>
@@ -396,7 +321,7 @@ export function CredentialFieldsEditor({
           const fieldLabel = (
             <span className="inline-flex flex-wrap items-center gap-1.5">
               <span>{field.label || field.key}</span>
-              <span className="rounded bg-badge-gray-bg px-1.5 py-0.5 text-text-tertiary code-xs-regular">
+              <span className="rounded bg-badge-gray-bg px-1.5 py-0.5 text-text-tertiary system-xs-medium">
                 {field.key}
               </span>
             </span>
@@ -413,7 +338,7 @@ export function CredentialFieldsEditor({
                     size="small"
                     type={visible ? 'text' : 'password'}
                     autoComplete="new-password"
-                    className="grow font-mono"
+                    className="grow"
                     disabled={disabled}
                     value={keepingStored ? '' : current}
                     placeholder={
@@ -481,7 +406,6 @@ export function CredentialFieldsEditor({
               <Input
                 size="small"
                 type={field.type === 'url' ? 'url' : 'text'}
-                className="font-mono"
                 disabled={disabled}
                 invalid={urlInvalid}
                 value={current}

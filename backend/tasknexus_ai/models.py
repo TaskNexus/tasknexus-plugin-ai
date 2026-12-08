@@ -22,6 +22,7 @@ class ChatSession(models.Model):
     working_dir = models.CharField(max_length=1024, blank=True, default="")
     home_dir = models.CharField(max_length=1024, blank=True, default="")
     external_session_key = models.CharField(max_length=255, blank=True, default="")
+    knowledge_dataset_ids = models.JSONField(default=list, blank=True)
     source = models.CharField(max_length=20, choices=SOURCE_CHOICES, default="web")
     title = models.CharField(max_length=255, default="New Chat")
     created_at = models.DateTimeField(auto_now_add=True)

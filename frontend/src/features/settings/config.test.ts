@@ -194,6 +194,34 @@ describe('serialization', () => {
     )
   })
 
+  it('clears models when the provider does not support model override', () => {
+    const fixedProvider: ProviderMeta = {
+      ...claude,
+      provider: 'deepseek',
+      supports_model_override: false,
+      suggested_models: [],
+    }
+    const raw = {
+      agents: [
+        {
+          id: 'dsh',
+          provider: 'deepseek',
+          default_model: 'stale-model',
+          available_models: ['stale-model'],
+        },
+      ],
+    }
+    const baseline = normalizeGlobalConfig(raw)
+    const payload = serializeGlobalConfig(
+      normalizeGlobalConfig(raw),
+      baseline,
+      new Map([['deepseek', fixedProvider]]),
+      '',
+    )
+    expect(payload.agents[0].default_model).toBe('')
+    expect(payload.agents[0].available_models).toEqual([])
+  })
+
   it('serializes only restricted project fields and drops empty overrides', () => {
     const baseline = normalizeProjectConfig({
       inherit_global_agents: false,

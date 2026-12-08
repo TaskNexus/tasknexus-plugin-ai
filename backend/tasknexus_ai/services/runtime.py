@@ -25,8 +25,10 @@ from ..config_schema import (
     list_global_agents_public,
     list_project_agents,
     resolve_global_agent,
+    resolve_global_probe_context,
     resolve_project_agent,
     validate_mcp_servers,
+    validate_model_name,
 )
 from ..events import fetch_events_after, publish_run_update
 from ..models import AgentRun, ChatMessage, ChatSession
@@ -101,6 +103,14 @@ def cleanup_run_resources(caller_meta: dict[str, Any] | None) -> None:
                 service.revoke_lease(lease_id)
         except Exception:
             logger.warning("AI run autotest lease cleanup failed: %s", lease_id, exc_info=True)
+    kb_lease_id = str(caller_meta.get("knowledge_mcp_lease_id") or "").strip()
+    if kb_lease_id:
+        try:
+            kb_mcp = get_service("knowledge.mcp")
+            if isinstance(kb_mcp, dict) and callable(kb_mcp.get("revoke_lease")):
+                kb_mcp["revoke_lease"](kb_lease_id)
+        except Exception:
+            logger.warning("AI run knowledge lease cleanup failed: %s", kb_lease_id, exc_info=True)
     platform_token_id = caller_meta.get("platform_token_id")
     if platform_token_id:
         try:
@@ -183,6 +193,122 @@ class AgentRegistryService:
             "error": str(result.get("error") or result.get("stderr") or "").strip()[-2000:] if not result.get("ok") else "",
         }
 
+    def list_agent_models(
+        self,
+        user,
+        *,
+        agent_id: str = "",
+        project_id: Any = None,
+        provider_key: str = "",
+        executable: str = "",
+        home_dir: str = "",
+        credentials: dict[str, Any] | None = None,
+        secret_env: dict[str, Any] | None = None,
+        env: dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            if project_id in (None, ""):
+                try:
+                    check_platform_permission(user, "platform.plugin_manage")
+                except PermissionDenied:
+                    raise AgentRunError("获取全局 Agent 模型列表需要插件管理权限。", code="forbidden", status=403)
+                agent = resolve_global_probe_context(
+                    agent_id=agent_id,
+                    provider_key=provider_key,
+                    executable=executable,
+                    home_dir=home_dir,
+                    credentials=credentials,
+                    secret_env=secret_env,
+                    env=env,
+                    options=options,
+                )
+            else:
+                project = _get_project(project_id)
+                if not can_chat(user, project):
+                    raise AgentRunError("没有 agent.chat 权限。", code="forbidden", status=403)
+                agent = resolve_project_agent(project.id, agent_id, include_secrets=True)
+        except AgentConfigError as exc:
+            raise AgentRunError(str(exc), code="invalid", status=400)
+
+        if agent.provider is None:
+            return {"models": [], "source": "none", "error": agent.unavailable_reason}
+        if not agent.metadata.get("supports_model_override"):
+            return {"models": [], "source": "unsupported", "error": ""}
+
+        def clean_models(raw_items: Any) -> list[str]:
+            if not isinstance(raw_items, (list, tuple)):
+                return []
+            result: list[str] = []
+            seen: set[str] = set()
+            for item in raw_items:
+                try:
+                    name = validate_model_name(str(item or ""), "model")
+                except AgentConfigError:
+                    continue
+                if name and name not in seen:
+                    seen.add(name)
+                    result.append(name)
+            return result
+
+        errors: list[str] = []
+
+        list_via_api = getattr(agent.provider, "list_models", None)
+        if callable(list_via_api):
+            try:
+                api_models = clean_models(
+                    list_via_api(
+                        {
+                            "executable": agent.executable,
+                            "env": dict(agent.env),
+                            "options": dict(agent.options),
+                            "timeout_seconds": 15,
+                        }
+                    )
+                )
+                if api_models:
+                    return {"models": api_models, "source": "api", "error": ""}
+            except Exception as exc:
+                errors.append(str(exc))
+
+        build_list_cmd = getattr(agent.provider, "build_list_models_command", None)
+        parse_output = getattr(agent.provider, "parse_models_output", None)
+        if callable(build_list_cmd) and callable(parse_output):
+            try:
+                argv = build_list_cmd(agent.executable)
+            except Exception as exc:
+                argv = None
+                errors.append(f"构造模型查询命令失败：{exc}")
+            if argv:
+                try:
+                    check_res = get_transport(get_execution_config(include_secrets=True)).check(
+                        argv=list(argv),
+                        home=agent.home_dir,
+                        env=agent.env,
+                        timeout_seconds=15,
+                    )
+                    if check_res.get("ok"):
+                        models = clean_models(
+                            parse_output(str(check_res.get("stdout") or ""), str(check_res.get("stderr") or ""))
+                        )
+                        if models:
+                            return {"models": models, "source": "cli", "error": ""}
+                        errors.append("CLI 未返回可用模型列表")
+                    else:
+                        detail = str(check_res.get("error") or check_res.get("stderr") or "").strip()
+                        errors.append(detail[-500:] if detail else "CLI 查询模型列表失败")
+                except TransportError as exc:
+                    errors.append(f"Runner 不可用：{exc}")
+                except Exception as exc:
+                    logger.exception("AI provider %s CLI list models failed", agent.provider_key)
+                    errors.append(f"CLI 查询模型异常：{exc}")
+
+        return {
+            "models": [],
+            "source": "none",
+            "error": "；".join(item for item in errors if item) or "未能从 AI 插件获取到模型列表，请检查凭证或 Runner 状态。",
+        }
+
 
 class AgentRuntimeService:
     """跨插件服务 ai.runtime：其它插件可以发起、等待、取消 Agent 运行。"""
@@ -204,6 +330,8 @@ class AgentRuntimeService:
         caller_meta: dict[str, Any] | None = None,
         timeout_seconds: int | None = None,
         bypass_user_limit: bool = False,
+        knowledge_dataset_ids: list[str] | None = None,
+        knowledge_retrieval_mode: str = "",
     ) -> tuple[AgentRun, ChatSession]:
         if source not in SOURCES:
             raise AgentRunError("无效的 source。")
@@ -285,6 +413,69 @@ class AgentRuntimeService:
                 )
 
             self._lock_session_environment(session, agent, resolved_model)
+            if knowledge_dataset_ids is not None:
+                cleaned_kb_ids = [str(item).strip() for item in knowledge_dataset_ids if str(item).strip()]
+                session.knowledge_dataset_ids = list(dict.fromkeys(cleaned_kb_ids))
+            elif not session.knowledge_dataset_ids and agent.knowledge_dataset_ids:
+                session.knowledge_dataset_ids = list(agent.knowledge_dataset_ids)
+            effective_kb_ids = list(session.knowledge_dataset_ids or [])
+            effective_kb_mode = str(knowledge_retrieval_mode or agent.knowledge_retrieval_mode or "auto").strip()
+            if effective_kb_ids:
+                use_mcp = effective_kb_mode == "mcp" or (
+                    effective_kb_mode == "auto" and bool(agent.metadata.get("supports_dynamic_mcp"))
+                )
+                if use_mcp:
+                    kb_mcp = get_service("knowledge.mcp")
+                    if isinstance(kb_mcp, dict) and callable(kb_mcp.get("create_lease")):
+                        try:
+                            lease = kb_mcp["create_lease"](
+                                user=user,
+                                project_id=project.id,
+                                dataset_ids=effective_kb_ids,
+                                ttl_seconds=int(clean_caller_meta.get("timeout_seconds") or agent.timeout_seconds) + 600,
+                            )
+                            normalized_mcp_servers.append(
+                                {
+                                    "name": "tasknexus-knowledge",
+                                    "transport": "http",
+                                    "url": lease["endpoint"],
+                                    "headers": {"Authorization": f"Bearer {lease['token']}"},
+                                }
+                            )
+                            clean_caller_meta["knowledge_mcp_lease_id"] = lease["lease_id"]
+                            clean_caller_meta["knowledge_dataset_ids"] = lease["dataset_ids"]
+                        except Exception as exc:
+                            logger.warning("AI run knowledge MCP lease failed: %s", exc)
+                else:
+                    kb_retrieval = get_service("knowledge.retrieval")
+                    if isinstance(kb_retrieval, dict) and callable(kb_retrieval.get("retrieve")):
+                        try:
+                            retrieval_res = kb_retrieval["retrieve"](
+                                user=user,
+                                dataset_ids=effective_kb_ids,
+                                query=prompt,
+                                top_k=5,
+                                source="ai_chat",
+                            )
+                            records = retrieval_res.get("records") or []
+                            if records:
+                                clean_caller_meta["knowledge_context"] = retrieval_res.get("context_text") or ""
+                                clean_caller_meta["knowledge_citations"] = [
+                                    {
+                                        "dataset_id": item.get("dataset_id", ""),
+                                        "dataset_name": item.get("dataset_name", ""),
+                                        "document_id": item.get("document_id", ""),
+                                        "document_name": item.get("document_name", ""),
+                                        "segment_id": item.get("segment_id", ""),
+                                        "position": item.get("position", 0),
+                                        "score": item.get("score", 0.0),
+                                        "content": str(item.get("content") or "")[:400],
+                                    }
+                                    for item in records
+                                ]
+                        except Exception as exc:
+                            logger.warning("AI run knowledge pre-retrieval failed: %s", exc)
+
             user_message = ChatMessage.objects.create(session=session, role="user", content=prompt)
             runtime_secrets_encrypted = (
                 encrypt_secret(json.dumps({"mcp_servers": normalized_mcp_servers}, ensure_ascii=False))
@@ -418,9 +609,37 @@ class AgentRuntimeService:
         run, session = self.start_run(user=user, **kwargs)
         return self.wait(user=user, run_id=run.id, timeout_seconds=wait_seconds), session
 
-    # ------------------------------------------------------------------ cancel
-    def cancel_run(self, *, user, run_id: Any) -> AgentRun:
-        run = self.get_run(user=user, run_id=run_id)
+    def get_run_snapshot(self, *, run_id: Any, after_seq: int = 0) -> dict[str, Any] | None:
+        run = (
+            AgentRun.objects.select_related("assistant_message")
+            .filter(id=int(run_id))
+            .first()
+        )
+        if run is None:
+            return None
+        events = fetch_events_after(run.id, int(after_seq or 0))
+        assistant_content = ""
+        assistant_metadata: dict[str, Any] = {}
+        if run.assistant_message is not None:
+            assistant_content = run.assistant_message.content or ""
+            assistant_metadata = dict(run.assistant_message.metadata or {})
+        return {
+            "id": run.id,
+            "session_id": run.session_id,
+            "agent_id": run.agent_id,
+            "provider": run.provider,
+            "model": run.model,
+            "status": run.status,
+            "error": run.error or "",
+            "exit_code": run.exit_code,
+            "usage": dict(run.usage or {}),
+            "last_seq": run.last_seq,
+            "assistant_content": assistant_content,
+            "assistant_metadata": assistant_metadata,
+            "events": events,
+        }
+
+    def _cancel_active_run(self, run: AgentRun) -> AgentRun:
         if run.status not in AgentRun.ACTIVE_STATUSES:
             return run
         AgentRun.objects.filter(id=run.id).update(cancel_requested=True)
@@ -438,6 +657,19 @@ class AgentRuntimeService:
             _cancel_on_runner(run.id)
         run.refresh_from_db()
         return run
+
+    def cancel_run(self, *, user, run_id: Any) -> AgentRun:
+        run = self.get_run(user=user, run_id=run_id)
+        return self._cancel_active_run(run)
+
+    def cancel_run_by_id(self, *, run_id: Any) -> bool:
+        run = AgentRun.objects.filter(id=int(run_id)).first()
+        if run is None:
+            return False
+        if run.status not in AgentRun.ACTIVE_STATUSES:
+            return False
+        self._cancel_active_run(run)
+        return True
 
 
 registry_service = AgentRegistryService()

@@ -14,6 +14,29 @@ export function isRunFinished(status: string | null | undefined) {
   return Boolean(status && finishedRunStatuses.has(status))
 }
 
+export type KnowledgeDatasetBrief = {
+  id: string
+  project_id: number
+  name: string
+  description: string
+  provider: string
+  indexing_technique: string
+  doc_form: string
+  is_shared: boolean
+  document_count: number
+}
+
+export type KnowledgeCitation = {
+  dataset_id: string
+  dataset_name: string
+  document_id: string
+  document_name: string
+  segment_id: string
+  position: number
+  score: number
+  content: string
+}
+
 export type AgentInfo = {
   id: string
   name: string
@@ -26,6 +49,9 @@ export type AgentInfo = {
   available_models: string[]
   supports_native_session: boolean
   supports_model_override: boolean
+  supports_dynamic_mcp?: boolean
+  knowledge_dataset_ids?: string[]
+  knowledge_retrieval_mode?: 'auto' | 'mcp' | 'inject'
 }
 
 export type ChatProject = {
@@ -33,6 +59,8 @@ export type ChatProject = {
   name: string
   default_agent_id: string
   agents: AgentInfo[]
+  knowledge_available?: boolean
+  knowledge_datasets?: KnowledgeDatasetBrief[]
 }
 
 export type ChatSession = {
@@ -48,6 +76,7 @@ export type ChatSession = {
   legacy: boolean
   active_run_id: number | null
   external_session_key: string
+  knowledge_dataset_ids?: string[]
   created_at: string
   updated_at: string
 }
@@ -110,6 +139,7 @@ export type CreateRunPayload = {
   prompt: string
   session_id?: number
   model?: string
+  knowledge_dataset_ids?: string[]
 }
 
 export type CreateRunResponse = { run: AgentRun; session: ChatSession }

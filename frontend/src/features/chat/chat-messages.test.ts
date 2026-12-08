@@ -62,4 +62,37 @@ describe('resolveSelection', () => {
     expect(resolved.agentId).toBe('deleted')
     expect(resolved.models).toEqual([])
   })
+
+  it('uses dynamic models when available_models is empty and ignores them when unsupported', () => {
+    const dynamicProjects: ChatProject[] = [
+      {
+        id: 3,
+        name: 'Three',
+        default_agent_id: 'open',
+        agents: [
+          agent('open', { available_models: [] }),
+          agent('fixed', { available_models: [], supports_model_override: false }),
+        ],
+      },
+    ]
+    const dynamicResolved = resolveSelection(
+      dynamicProjects,
+      { projectId: 3, agentId: 'open', model: 'dyn-2' },
+      null,
+      false,
+      ['dyn-1', 'dyn-2'],
+    )
+    expect(dynamicResolved.models).toEqual(['dyn-1', 'dyn-2'])
+    expect(dynamicResolved.model).toBe('dyn-2')
+
+    const fixedResolved = resolveSelection(
+      dynamicProjects,
+      { projectId: 3, agentId: 'fixed', model: 'dyn-2' },
+      null,
+      false,
+      ['dyn-1', 'dyn-2'],
+    )
+    expect(fixedResolved.models).toEqual([])
+    expect(fixedResolved.model).toBe('')
+  })
 })

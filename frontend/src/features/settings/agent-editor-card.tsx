@@ -1,5 +1,5 @@
 import { useMutation } from '@tanstack/react-query'
-import { useId, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Alert,
@@ -8,6 +8,7 @@ import {
   Field,
   IconButton,
   Input,
+  MultiSelect,
   Panel,
   Select,
   Switch,
@@ -26,7 +27,7 @@ import {
   providerCredentialFields,
   type GlobalAgentConfig,
 } from './config'
-import { CredentialFieldsEditor, EnvEditor, ListEditor, NumberInput } from './form-controls'
+import { CredentialFieldsEditor, EnvEditor, NumberInput } from './form-controls'
 
 function OptionField({
   field,
@@ -126,8 +127,8 @@ export function AgentEditorCard({
   onRemove,
 }: AgentEditorCardProps) {
   const { t } = useTranslation('aiSettings')
-  const modelListId = useId()
   const [checkResult, setCheckResult] = useState<AgentCheckResult | null>(null)
+  const autoFetchedRef = useRef<string | null>(null)
   const provider = providers.find((item) => item.provider === agent.provider)
   const providerMissing = Boolean(agent.provider) && !provider
   const idProblem = agentIdProblem(agent.id, allIds)
@@ -140,6 +141,29 @@ export function AgentEditorCard({
     onSuccess: setCheckResult,
     onError: (error) => setCheckResult({ ok: false, version: '', error: errorMessage(error) }),
   })
+
+  const modelsMutation = useMutation({
+    mutationFn: () =>
+      aiApi.listAgentModels({
+        agent_id: saved ? agent.id : '',
+        provider: agent.provider,
+        executable: agent.executable,
+        home_dir: agent.home_dir,
+        credentials: agent.credentials,
+        secret_env: agent.secret_env,
+        env: agent.env,
+        options: agent.options,
+      }),
+  })
+  const triggerFetchModels = modelsMutation.mutate
+  const autoFetchKey =
+    expanded && saved && provider?.supports_model_override ? `${saved.id}:${agent.provider}` : null
+
+  useEffect(() => {
+    if (!autoFetchKey || autoFetchedRef.current === autoFetchKey) return
+    autoFetchedRef.current = autoFetchKey
+    triggerFetchModels()
+  }, [autoFetchKey, triggerFetchModels])
 
   const check = () => {
     if (!saved || unsaved) {
@@ -166,14 +190,46 @@ export function AgentEditorCard({
     for (const [key, value] of Object.entries(agent.credentials)) {
       if (allowedCredentials.has(key)) credentials[key] = value
     }
+    modelsMutation.reset()
+    autoFetchedRef.current = null
     update({
       provider: next,
+      default_model: '',
+      available_models: [],
       options: {},
       credentials,
       secret_env: secretEnv,
       name: agent.name || meta?.display_name || '',
     })
   }
+
+  const updateAvailableModels = (available_models: string[]) => {
+    const nextDefault =
+      available_models.length > 0 && agent.default_model && !available_models.includes(agent.default_model)
+        ? ''
+        : agent.default_model
+    update({ available_models, default_model: nextDefault })
+  }
+
+  const modelsResult = modelsMutation.data
+  const discoveredModels = modelsResult?.models ?? []
+  const modelsError = modelsMutation.isError
+    ? errorMessage(modelsMutation.error)
+    : modelsResult?.error || ''
+  const availableModelOptions = Array.from(
+    new Set([...discoveredModels, ...agent.available_models]),
+  )
+  const defaultModelCandidates = Array.from(
+    new Set([
+      ...(agent.available_models.length > 0 ? agent.available_models : discoveredModels),
+      ...(agent.default_model ? [agent.default_model] : []),
+    ]),
+  )
+  const modelsSourceLabel =
+    discoveredModels.length > 0 &&
+    (modelsResult?.source === 'cli' || modelsResult?.source === 'api')
+      ? t(`agent.modelsSource.${modelsResult.source}`)
+      : null
 
   const providerOptions = [
     ...providers.map((item) => ({
@@ -258,7 +314,7 @@ export function AgentEditorCard({
           tone={checkResult.ok ? 'success' : 'error'}
           title={checkResult.ok ? t('agent.checkOk') : t('agent.checkFailed')}
         >
-          <span className="whitespace-pre-wrap break-words code-xs-regular">
+          <span className="whitespace-pre-wrap break-words system-xs-regular">
             {checkResult.ok ? checkResult.version || '-' : checkResult.error || '-'}
           </span>
         </Alert>
@@ -277,7 +333,6 @@ export function AgentEditorCard({
                 value={agent.id}
                 readOnly={Boolean(saved)}
                 invalid={Boolean(idProblem)}
-                className="font-mono"
                 onChange={(event) => update({ id: event.target.value.trim() })}
               />
             </Field>
@@ -292,45 +347,72 @@ export function AgentEditorCard({
             <Field label={t('agent.executable')} hint={t('agent.executableHint')}>
               <Input
                 value={agent.executable}
-                className="font-mono"
                 placeholder={provider?.default_executable || ''}
                 onChange={(event) => update({ executable: event.target.value })}
               />
             </Field>
-            <Field label={t('agent.defaultModel')} hint={t('agent.defaultModelHint')}>
-              <Input
-                value={agent.default_model}
-                list={modelListId}
-                placeholder={t('agent.defaultModelPlaceholder')}
-                onChange={(event) => update({ default_model: event.target.value })}
-              />
-              <datalist id={modelListId}>
-                {Array.from(
-                  new Set([...agent.available_models, ...(provider?.suggested_models ?? [])]),
-                ).map((model) => (
-                  <option key={model} value={model} />
-                ))}
-              </datalist>
-            </Field>
-            <Field
-              label={t('agent.availableModels')}
-              hint={t('agent.availableModelsHint')}
-              className="md:col-span-2"
-            >
-              <ListEditor
-                values={agent.available_models}
-                suggestions={provider?.suggested_models ?? []}
-                placeholder={t('agent.availableModelsPlaceholder')}
-                onChange={(available_models) => update({ available_models })}
-              />
-            </Field>
+            {provider?.supports_model_override ? (
+              <>
+                <Field label={t('agent.defaultModel')} hint={t('agent.defaultModelHint')}>
+                  <Select
+                    value={agent.default_model}
+                    options={[
+                      { value: '', label: t('agent.defaultModelPlaceholder') },
+                      ...defaultModelCandidates.map((model) => ({ value: model, label: model })),
+                    ]}
+                    onChange={(default_model) => update({ default_model })}
+                  />
+                </Field>
+                <Field
+                  label={
+                    <span className="inline-flex items-center gap-2">
+                      <span>{t('agent.availableModels')}</span>
+                      {modelsSourceLabel && <Badge tone="gray">{modelsSourceLabel}</Badge>}
+                    </span>
+                  }
+                  hint={t('agent.availableModelsHint')}
+                  error={modelsError || undefined}
+                  className="md:col-span-2"
+                >
+                  <div className="flex items-center gap-2">
+                    <MultiSelect
+                      className="min-w-0 grow"
+                      value={agent.available_models}
+                      placeholder={
+                        availableModelOptions.length > 0
+                          ? t('agent.availableModelsPlaceholder')
+                          : t('agent.modelsEmpty')
+                      }
+                      options={availableModelOptions.map((model) => ({ value: model, label: model }))}
+                      onChange={updateAvailableModels}
+                    />
+                    <Button
+                      size="small"
+                      loading={modelsMutation.isPending}
+                      onClick={() => modelsMutation.mutate()}
+                    >
+                      <span className="icon-[ri--refresh-line] size-3.5" />
+                      {t('agent.refreshModels')}
+                    </Button>
+                  </div>
+                </Field>
+              </>
+            ) : (
+              provider && (
+                <Field label={t('agent.defaultModel')} className="md:col-span-2">
+                  <div className="flex items-center gap-2 rounded-lg border-[0.5px] border-divider-regular bg-background-section px-3 py-2 text-text-tertiary system-xs-regular">
+                    <span className="icon-[ri--information-line] size-4 shrink-0" />
+                    <span>{t('agent.modelUnsupported')}</span>
+                  </div>
+                </Field>
+              )
+            )}
             <Field
               label={t('agent.workingDir')}
               hint={t('agent.workingDirHint', { placeholder: '{project_id}' })}
             >
               <Input
                 value={agent.working_dir}
-                className="font-mono"
                 placeholder="/data/workspaces/{project_id}"
                 onChange={(event) => update({ working_dir: event.target.value })}
               />
@@ -338,7 +420,6 @@ export function AgentEditorCard({
             <Field label={t('agent.homeDir')} hint={t('agent.homeDirHint')}>
               <Input
                 value={agent.home_dir}
-                className="font-mono"
                 placeholder={`/data/home/${agent.id || '<agent_id>'}`}
                 onChange={(event) => update({ home_dir: event.target.value })}
               />
@@ -397,7 +478,6 @@ export function AgentEditorCard({
 
           <Field label={t('agent.extraArgs')} hint={t('agent.extraArgsHint')}>
             <Textarea
-              mono
               rows={3}
               value={agent.extra_args.join('\n')}
               placeholder={'--max-turns\n20'}

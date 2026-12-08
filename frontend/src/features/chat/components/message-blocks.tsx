@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Alert, Badge, Spinner, cn } from '@tasknexus/plugin-sdk'
-import type { RunUsage } from '@/service/chat'
+import type { KnowledgeCitation, RunUsage } from '@/service/chat'
 import { toolShortName } from '../chat-messages'
 import { visibleParts, type AssistantTurn, type ToolCallView } from '../run-reducer'
 import { Markdown } from './markdown'
@@ -116,7 +116,7 @@ export function ToolCallCard({ call, done }: { call: ToolCallView; done: boolean
         <span className="shrink-0 text-text-secondary system-sm-medium">
           {toolShortName(call.name)}
         </span>
-        <span className="min-w-0 grow truncate text-text-tertiary code-xs-regular">{summary}</span>
+        <span className="min-w-0 grow truncate text-text-tertiary system-xs-regular">{summary}</span>
         {call.isError ? (
           <Badge tone="red" icon="icon-[ri--close-line]">
             {t('toolFailed')}
@@ -188,6 +188,43 @@ function UsageLine({ usage }: { usage: RunUsage }) {
   )
 }
 
+function CitationsBlock({ citations }: { citations: KnowledgeCitation[] }) {
+  const [open, setOpen] = useState(false)
+  if (!citations.length) return null
+  return (
+    <div className="overflow-hidden rounded-xl border-[0.5px] border-components-panel-border bg-components-panel-bg">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex h-8 w-full items-center gap-2 px-3 text-left text-text-secondary system-xs-medium hover:bg-state-base-hover"
+      >
+        <Chevron open={open} />
+        <span className="icon-[ri--book-open-line] size-3.5 text-text-accent" />
+        <span>知识库引用来源（{citations.length}）</span>
+      </button>
+      {open && (
+        <div className="flex flex-col gap-2 border-t-[0.5px] border-divider-regular px-3 py-2.5">
+          {citations.map((item, index) => (
+            <div
+              key={`${item.segment_id}-${index}`}
+              className="rounded-lg bg-background-section-burn p-2.5 text-xs"
+            >
+              <div className="mb-1 flex items-center justify-between gap-2 text-text-tertiary">
+                <span className="font-medium text-text-primary">
+                  [{index + 1}] {item.dataset_name} / {item.document_name}
+                </span>
+                <span>相关度 {Number(item.score || 0).toFixed(2)}</span>
+              </div>
+              <div className="whitespace-pre-wrap leading-5 text-text-secondary">{item.content}</div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 const statusTone = { cancelled: 'gray', timeout: 'orange', failed: 'red' } as const
 
 export function AssistantTurnMessage({
@@ -231,6 +268,7 @@ export function AssistantTurnMessage({
             <span className="whitespace-pre-wrap break-words">{error}</span>
           </Alert>
         ))}
+        {turn.citations && turn.citations.length > 0 && <CitationsBlock citations={turn.citations} />}
         {(tone || turn.usage) && (
           <div className="flex flex-wrap items-center gap-2">
             {tone && turn.status && (

@@ -71,7 +71,7 @@ FORBIDDEN_ENV_KEYS = frozenset(
 FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_")
 PROJECT_TOP_LEVEL_KEYS = frozenset({"inherit_global_agents", "bound_agent_ids", "default_agent_id", "agent_overrides"})
 PROJECT_READONLY_KEYS = frozenset({"workspace_root", "max_timeout_seconds"})
-PROJECT_OVERRIDE_KEYS = frozenset({"working_dir", "default_model", "timeout_seconds", "credentials", "secret_env"})
+PROJECT_OVERRIDE_KEYS = frozenset({"working_dir", "default_model", "timeout_seconds", "credentials", "secret_env", "knowledge_dataset_ids", "knowledge_retrieval_mode"})
 
 
 class AgentConfigError(ValueError):
@@ -438,6 +438,9 @@ def normalize_agent(
         if item.strip()
     ]
     default_model = validate_model_name(raw.get("default_model"), f"{name_prefix}.default_model")
+    if metadata is not None and not metadata.get("supports_model_override"):
+        available_models = []
+        default_model = ""
     credentials = _validate_credentials(
         raw.get("credentials"),
         provider_metadata=metadata,
@@ -674,6 +677,16 @@ def normalize_project_config(
                 raise AgentConfigError("项目级配置自定义 Base URL 时必须同时配置项目级 API Key，不能复用全局凭证。")
         if override_credentials:
             override["credentials"] = override_credentials
+        raw_kb_ids = raw_override.get("knowledge_dataset_ids")
+        if raw_kb_ids not in (None, ""):
+            kb_ids = [item.strip() for item in _as_str_list(raw_kb_ids, f"{name}.knowledge_dataset_ids") if item.strip()]
+            if kb_ids:
+                override["knowledge_dataset_ids"] = list(dict.fromkeys(kb_ids))
+        raw_kb_mode = _as_str(raw_override.get("knowledge_retrieval_mode"))
+        if raw_kb_mode:
+            if raw_kb_mode not in {"auto", "mcp", "inject"}:
+                raise AgentConfigError(f"{name}.knowledge_retrieval_mode 必须是 auto、mcp 或 inject。")
+            override["knowledge_retrieval_mode"] = raw_kb_mode
         secrets.update(override_secrets)
         if override:
             overrides[agent_id] = override
@@ -773,6 +786,8 @@ class ResolvedAgent:
     extra_args: list[str]
     options: dict[str, Any]
     env: dict[str, str] = field(default_factory=dict, repr=False)
+    knowledge_dataset_ids: list[str] = field(default_factory=list)
+    knowledge_retrieval_mode: str = "auto"
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -788,6 +803,8 @@ class ResolvedAgent:
             "supports_native_session": bool(self.metadata.get("supports_native_session")),
             "supports_model_override": bool(self.metadata.get("supports_model_override")),
             "supports_dynamic_mcp": bool(self.metadata.get("supports_dynamic_mcp")),
+            "knowledge_dataset_ids": list(self.knowledge_dataset_ids),
+            "knowledge_retrieval_mode": self.knowledge_retrieval_mode,
         }
 
     def resolve_model(self, requested: str) -> str:
@@ -867,6 +884,7 @@ def _resolve(
             env.update(global_credentials)
             env.update(_decrypt_map(_collect_agent_secrets(global_secrets, agent_id)))
 
+    supports_model_override = bool(metadata.get("supports_model_override"))
     return ResolvedAgent(
         id=agent_id,
         name=agent.get("name") or agent_id,
@@ -876,14 +894,16 @@ def _resolve(
         available=available,
         unavailable_reason=reason,
         executable=agent.get("executable") or metadata.get("default_executable") or provider_key,
-        default_model=override.get("default_model") or agent.get("default_model") or "",
-        available_models=list(agent.get("available_models") or []),
+        default_model=(override.get("default_model") or agent.get("default_model") or "") if supports_model_override else "",
+        available_models=list(agent.get("available_models") or []) if supports_model_override else [],
         working_dir=str(PurePosixPath(working_dir)),
         home_dir=str(PurePosixPath(home_dir)),
         timeout_seconds=timeout,
         extra_args=list(agent.get("extra_args") or []),
         options=dict(agent.get("options") or {}),
         env=env,
+        knowledge_dataset_ids=list(override.get("knowledge_dataset_ids") or []),
+        knowledge_retrieval_mode=str(override.get("knowledge_retrieval_mode") or "auto"),
     )
 
 
@@ -981,3 +1001,96 @@ def resolve_global_agent(agent_id: str) -> ResolvedAgent:
                 include_secrets=True,
             )
     raise AgentConfigError(f"Agent {agent_id} 不存在。")
+
+
+def resolve_global_probe_context(
+    *,
+    agent_id: str = "",
+    provider_key: str = "",
+    executable: str = "",
+    home_dir: str = "",
+    credentials: dict[str, Any] | None = None,
+    secret_env: dict[str, Any] | None = None,
+    env: dict[str, Any] | None = None,
+    options: dict[str, Any] | None = None,
+) -> ResolvedAgent:
+    global_config, global_secrets = load_global_record()
+    saved_agent = None
+    clean_agent_id = _as_str(agent_id)
+    if clean_agent_id:
+        for item in global_config.get("agents") or []:
+            if isinstance(item, dict) and item.get("id") == clean_agent_id:
+                saved_agent = item
+                break
+    resolved_provider_key = _as_str(provider_key) or (str(saved_agent.get("provider") or "") if saved_agent else "")
+    if not resolved_provider_key:
+        raise AgentConfigError("缺少厂商标识（provider）。")
+    provider = get_provider(resolved_provider_key)
+    metadata = (
+        get_provider_metadata(provider, resolved_provider_key)
+        if provider is not None
+        else {"display_name": resolved_provider_key}
+    )
+    resolved_id = clean_agent_id or resolved_provider_key
+    raw_executable = _as_str(executable) or (str(saved_agent.get("executable") or "") if saved_agent else "")
+    if raw_executable and not EXECUTABLE_PATTERN.match(raw_executable):
+        raise AgentConfigError("executable 只能是命令名或绝对路径。")
+    resolved_executable = raw_executable or metadata.get("default_executable") or resolved_provider_key
+    resolved_home = normalize_posix_dir(
+        home_dir if home_dir else (saved_agent.get("home_dir") if saved_agent else ""),
+        "home_dir",
+    ) or f"{DEFAULT_HOME_ROOT}/{resolved_id}"
+    base_env_raw = env if env is not None else (saved_agent.get("env") if saved_agent else {})
+    if not isinstance(base_env_raw, dict):
+        raise AgentConfigError("env 必须是对象。")
+    merged_env = {validate_env_key(key, "env"): str(value) for key, value in base_env_raw.items() if str(key).strip()}
+    raw_credentials = credentials if credentials is not None else (saved_agent.get("credentials") if saved_agent else {})
+    validated_credentials = _validate_credentials(
+        raw_credentials,
+        provider_metadata=metadata if provider is not None else None,
+        existing_credentials=None,
+        name="credentials",
+    )
+    merged_env.update(validated_credentials)
+    saved_secret_map = _decrypt_map(_collect_agent_secrets(global_secrets, clean_agent_id)) if clean_agent_id else {}
+    allowed_secret_keys = set(metadata.get("secret_env_keys") or []) if provider is not None else None
+    if secret_env is not None:
+        if not isinstance(secret_env, dict):
+            raise AgentConfigError("secret_env 必须是对象。")
+        for raw_key, raw_value in secret_env.items():
+            key = validate_env_key(raw_key, "secret_env")
+            if allowed_secret_keys is not None and key not in allowed_secret_keys:
+                continue
+            value = str(raw_value or "")
+            if value == SECRET_MASK:
+                if key in saved_secret_map:
+                    merged_env[key] = saved_secret_map[key]
+            elif value.strip():
+                merged_env[key] = value.strip()
+    else:
+        for key, value in saved_secret_map.items():
+            if allowed_secret_keys is None or key in allowed_secret_keys:
+                merged_env[key] = value
+    resolved_options = (
+        dict(options)
+        if isinstance(options, dict)
+        else dict(saved_agent.get("options") or {}) if saved_agent else {}
+    )
+    return ResolvedAgent(
+        id=resolved_id,
+        name=(saved_agent.get("name") if saved_agent else "") or resolved_id,
+        provider_key=resolved_provider_key,
+        provider=provider,
+        metadata=metadata,
+        available=provider is not None,
+        unavailable_reason="" if provider is not None else f"厂商插件 {resolved_provider_key} 未安装或未启用。",
+        executable=resolved_executable,
+        default_model="",
+        available_models=[],
+        working_dir=str(PurePosixPath(resolved_home)),
+        home_dir=str(PurePosixPath(resolved_home)),
+        timeout_seconds=15,
+        extra_args=[],
+        options=resolved_options,
+        env=merged_env,
+    )

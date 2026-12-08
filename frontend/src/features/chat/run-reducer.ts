@@ -1,6 +1,7 @@
 import type {
   AgentRun,
   ChatHistoryMessage,
+  KnowledgeCitation,
   RunEvent,
   RunStatus,
   RunUsage,
@@ -33,6 +34,7 @@ export type AssistantTurn = {
   nativeSessionId: string
   lastSeq: number
   finished: boolean
+  citations?: KnowledgeCitation[]
 }
 
 export type ChatItem =
@@ -241,6 +243,9 @@ export function turnFromMessage(message: ChatHistoryMessage): AssistantTurn {
       ? mergeUsage(null, metadata.usage as Record<string, unknown>)
       : null
   const runId = Number(metadata.run_id)
+  const citations = Array.isArray(metadata.citations)
+    ? (metadata.citations as KnowledgeCitation[])
+    : undefined
   return {
     runId: Number.isFinite(runId) && runId > 0 ? runId : null,
     parts,
@@ -251,6 +256,7 @@ export function turnFromMessage(message: ChatHistoryMessage): AssistantTurn {
     nativeSessionId: asString(metadata.native_session_id),
     lastSeq: 0,
     finished: true,
+    ...(citations && citations.length > 0 ? { citations } : {}),
   }
 }
 

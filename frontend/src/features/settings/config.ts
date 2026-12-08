@@ -42,6 +42,8 @@ export type AgentOverride = {
   timeout_seconds: number
   credentials: Record<string, string>
   secret_env: Record<string, string>
+  knowledge_dataset_ids?: string[]
+  knowledge_retrieval_mode?: 'auto' | 'mcp' | 'inject'
 }
 
 export type AiProjectConfig = {
@@ -410,8 +412,10 @@ export function serializeAgent(
     provider: agent.provider,
     enabled: agent.enabled,
     executable: agent.executable.trim(),
-    default_model: agent.default_model.trim(),
-    available_models: cleanList(agent.available_models),
+    default_model:
+      provider && !provider.supports_model_override ? '' : agent.default_model.trim(),
+    available_models:
+      provider && !provider.supports_model_override ? [] : cleanList(agent.available_models),
     working_dir: agent.working_dir.trim(),
     home_dir: agent.home_dir.trim(),
     timeout_seconds: Math.max(0, agent.timeout_seconds),
@@ -445,17 +449,29 @@ export function serializeGlobalConfig(
 
 function normalizeOverride(raw: unknown): AgentOverride {
   const item = isRecord(raw) ? raw : {}
+  const rawMode = text(item.knowledge_retrieval_mode)
+  const mode = rawMode === 'mcp' || rawMode === 'inject' ? rawMode : 'auto'
   return {
     working_dir: text(item.working_dir),
     default_model: text(item.default_model),
     timeout_seconds: toInt(item.timeout_seconds, 0),
     credentials: stringRecord(item.credentials),
     secret_env: stringRecord(item.secret_env),
+    knowledge_dataset_ids: cleanList(stringList(item.knowledge_dataset_ids)),
+    knowledge_retrieval_mode: mode,
   }
 }
 
 export function emptyOverride(): AgentOverride {
-  return { working_dir: '', default_model: '', timeout_seconds: 0, credentials: {}, secret_env: {} }
+  return {
+    working_dir: '',
+    default_model: '',
+    timeout_seconds: 0,
+    credentials: {},
+    secret_env: {},
+    knowledge_dataset_ids: [],
+    knowledge_retrieval_mode: 'auto',
+  }
 }
 
 export function normalizeProjectConfig(raw: unknown): AiProjectConfig {
@@ -504,6 +520,11 @@ export function serializeProjectConfig(
     if (override.timeout_seconds > 0) entry.timeout_seconds = override.timeout_seconds
     if (Object.keys(credentials).length > 0) entry.credentials = credentials
     if (Object.keys(secretEnv).length > 0) entry.secret_env = secretEnv
+    const kbIds = cleanList(override.knowledge_dataset_ids ?? [])
+    if (kbIds.length > 0) entry.knowledge_dataset_ids = kbIds
+    if (override.knowledge_retrieval_mode && override.knowledge_retrieval_mode !== 'auto') {
+      entry.knowledge_retrieval_mode = override.knowledge_retrieval_mode
+    }
     if (Object.keys(entry).length > 0) overrides[agentId] = entry
   }
   return {

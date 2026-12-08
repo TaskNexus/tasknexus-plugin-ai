@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import {
   Alert,
   Badge,
+  Button,
   EmptyState,
   Field,
   FieldGroup,
@@ -24,7 +25,7 @@ import {
 } from '@tasknexus/plugin-sdk'
 import { agentIconClass } from '@/lib/provider-icons'
 import { aiApi, aiKeys, providerMap, useProviders, type ProviderMeta } from '@/service/ai'
-import { chatKeys, type AgentInfo } from '@/service/chat'
+import { chatKeys, useChatProjects, type AgentInfo, type KnowledgeDatasetBrief } from '@/service/chat'
 import {
   credentialFieldsProblem,
   emptyOverride,
@@ -47,6 +48,8 @@ function hasOverride(override: AgentOverride | undefined) {
       (override.working_dir.trim() ||
         override.default_model.trim() ||
         override.timeout_seconds > 0 ||
+        (override.knowledge_dataset_ids && override.knowledge_dataset_ids.length > 0) ||
+        (override.knowledge_retrieval_mode && override.knowledge_retrieval_mode !== 'auto') ||
         Object.values(override.credentials).some((value) => value.trim().length > 0) ||
         Object.keys(override.secret_env).length > 0),
   )
@@ -60,6 +63,7 @@ function OverrideCard({
   projectId,
   workspaceRoot,
   maxTimeout,
+  knowledgeDatasets,
   onChange,
 }: {
   agent: AgentInfo
@@ -69,6 +73,7 @@ function OverrideCard({
   projectId: string
   workspaceRoot: string
   maxTimeout: number
+  knowledgeDatasets: KnowledgeDatasetBrief[]
   onChange: (next: AgentOverride) => void
 }) {
   const { t } = useTranslation('aiSettings')
@@ -76,9 +81,29 @@ function OverrideCard({
   const root = workspaceRoot.replace(/\/+$/, '')
   const dirProblem = workingDirProblem(override.working_dir, root, projectId)
   const timeoutTooLong = override.timeout_seconds > maxTimeout
-  const models = agent.available_models ?? []
+  const supportsModelOverride = agent.supports_model_override !== false
+  const configuredModels = agent.available_models ?? []
+  const dynamicModelsQuery = useQuery({
+    queryKey: aiKeys.models(agent.id, projectId),
+    queryFn: () => aiApi.listAgentModels({ agent_id: agent.id, project_id: projectId }),
+    enabled: open && supportsModelOverride && configuredModels.length === 0,
+    staleTime: 5 * 60_000,
+  })
+  const discoveredModels = dynamicModelsQuery.data?.models ?? []
+  const models = configuredModels.length > 0 ? configuredModels : discoveredModels
+  const selectableModels = Array.from(
+    new Set([...models, ...(override.default_model ? [override.default_model] : [])]),
+  )
   const modelInvalid =
-    models.length > 0 && override.default_model !== '' && !models.includes(override.default_model)
+    configuredModels.length > 0 &&
+    override.default_model !== '' &&
+    !configuredModels.includes(override.default_model)
+  const modelLoadError =
+    configuredModels.length === 0
+      ? dynamicModelsQuery.isError
+        ? errorMessage(dynamicModelsQuery.error)
+        : dynamicModelsQuery.data?.error || ''
+      : ''
   const fields = providerCredentialFields(provider)
   const credentialsInvalid = Boolean(
     credentialFieldsProblem(fields, override.credentials, override.secret_env, savedSecretKeys, {
@@ -112,7 +137,7 @@ function OverrideCard({
         <span className="min-w-0 truncate text-text-primary system-sm-semibold">
           {agent.name || agent.id}
         </span>
-        <span className="truncate text-text-tertiary code-xs-regular">{agent.id}</span>
+        <span className="truncate text-text-tertiary system-xs-regular">{agent.id}</span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
           {!agent.available && (
             <Badge tone="orange" icon="icon-[ri--error-warning-line]">
@@ -139,37 +164,43 @@ function OverrideCard({
               <Input
                 value={override.working_dir}
                 invalid={Boolean(dirProblem)}
-                className="font-mono"
                 placeholder={`${root}/${projectId}/repo`}
                 onChange={(event) => update({ working_dir: event.target.value })}
               />
             </Field>
-            <Field
-              label={t('project.defaultModel')}
-              hint={
-                agent.default_model
-                  ? t('project.defaultModelInherit', { model: agent.default_model })
-                  : t('project.defaultModelHint')
-              }
-              error={modelInvalid ? t('project.modelNotAllowed') : undefined}
-            >
-              {models.length > 0 ? (
-                <Select
-                  value={override.default_model}
-                  options={[
-                    { value: '', label: t('project.inherit') },
-                    ...models.map((model) => ({ value: model, label: model })),
-                  ]}
-                  onChange={(default_model) => update({ default_model })}
-                />
-              ) : (
-                <Input
-                  value={override.default_model}
-                  placeholder={t('project.inherit')}
-                  onChange={(event) => update({ default_model: event.target.value })}
-                />
-              )}
-            </Field>
+            {supportsModelOverride && (
+              <Field
+                label={t('project.defaultModel')}
+                hint={
+                  agent.default_model
+                    ? t('project.defaultModelInherit', { model: agent.default_model })
+                    : t('project.defaultModelHint')
+                }
+                error={modelInvalid ? t('project.modelNotAllowed') : modelLoadError || undefined}
+              >
+                <div className="flex items-center gap-2">
+                  <Select
+                    className="min-w-0 grow"
+                    value={override.default_model}
+                    options={[
+                      { value: '', label: t('project.inherit') },
+                      ...selectableModels.map((model) => ({ value: model, label: model })),
+                    ]}
+                    onChange={(default_model) => update({ default_model })}
+                  />
+                  {configuredModels.length === 0 && (
+                    <Button
+                      size="small"
+                      loading={dynamicModelsQuery.isFetching}
+                      onClick={() => void dynamicModelsQuery.refetch()}
+                    >
+                      <span className="icon-[ri--refresh-line] size-3.5" />
+                      {t('agent.refreshModels')}
+                    </Button>
+                  )}
+                </div>
+              </Field>
+            )}
             <Field
               label={t('project.timeout')}
               hint={t('project.timeoutHint', { max: maxTimeout })}
@@ -182,6 +213,34 @@ function OverrideCard({
                 onChange={(timeout_seconds) => update({ timeout_seconds })}
               />
             </Field>
+            {knowledgeDatasets.length > 0 && (
+              <>
+                <Field label="默认绑定知识库" hint="新发起对话或自动化调用时默认挂载的知识库列表。">
+                  <MultiSelect
+                    value={override.knowledge_dataset_ids ?? []}
+                    placeholder="选择默认知识库"
+                    options={knowledgeDatasets.map((dataset) => ({
+                      value: dataset.id,
+                      label: dataset.is_shared ? `${dataset.name}（跨项目共享）` : dataset.name,
+                    }))}
+                    onChange={(knowledge_dataset_ids) => update({ knowledge_dataset_ids })}
+                  />
+                </Field>
+                <Field label="知识检索接入方式" hint="自动模式会在 Agent 支持动态 MCP 时挂载受限知识库 MCP，否则使用上下文预召回注入。">
+                  <Select
+                    value={override.knowledge_retrieval_mode ?? 'auto'}
+                    options={[
+                      { value: 'auto', label: '自动选择（推荐）' },
+                      { value: 'mcp', label: '受限知识库 MCP 自主检索' },
+                      { value: 'inject', label: 'RAG 上下文预召回注入（含引用卡片）' },
+                    ]}
+                    onChange={(value) =>
+                      update({ knowledge_retrieval_mode: value as 'auto' | 'mcp' | 'inject' })
+                    }
+                  />
+                </Field>
+              </>
+            )}
           </div>
           <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
             <div className="flex flex-col gap-0.5">
@@ -242,6 +301,11 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
     enabled: Boolean(projectId),
   })
   const providersQuery = useProviders()
+  const chatProjectsQuery = useChatProjects()
+  const projectKnowledgeDatasets = useMemo(() => {
+    const matched = (chatProjectsQuery.data ?? []).find((item) => String(item.id) === String(projectId))
+    return matched?.knowledge_datasets ?? []
+  }, [chatProjectsQuery.data, projectId])
   const providersByKey = useMemo(() => providerMap(providersQuery.data), [providersQuery.data])
 
   const [form, setForm] = useState<AiProjectConfig>(() => normalizeProjectConfig({}))
@@ -452,6 +516,7 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
                   projectId={projectId}
                   workspaceRoot={root}
                   maxTimeout={hints.max_timeout_seconds}
+                  knowledgeDatasets={projectKnowledgeDatasets}
                   onChange={(next) => updateOverride(agent.id, next)}
                 />
               ))}

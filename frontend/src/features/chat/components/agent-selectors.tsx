@@ -8,8 +8,8 @@ type AgentSelectorsProps = {
   projects: ChatProject[]
   selection: ResolvedSelection
   disabled: boolean
-  /** An open session is bound to its project and agent. */
   locked: boolean
+  loadingModels?: boolean
   onProjectChange: (projectId: number) => void
   onAgentChange: (agentId: string) => void
   onModelChange: (model: string) => void
@@ -20,6 +20,7 @@ export function AgentSelectors({
   selection,
   disabled,
   locked,
+  loadingModels = false,
   onProjectChange,
   onAgentChange,
   onModelChange,
@@ -73,18 +74,22 @@ export function AgentSelectors({
           disabled: !item.available,
         }))}
       />
-      {selection.models.length > 0 && (
+      {(selection.models.length > 0 || loadingModels) && (
         <Select
           size="small"
           className="max-w-52"
           value={selection.model}
           onChange={onModelChange}
-          disabled={disabled}
-          placeholder={t('selectModel')}
+          disabled={disabled || (loadingModels && selection.models.length === 0)}
+          placeholder={loadingModels && selection.models.length === 0 ? t('loadingModels') : t('selectModel')}
           renderValue={(option) => (
             <span className="flex items-center gap-1">
               <span className="icon-[ri--cpu-line] size-3.5 shrink-0 text-text-tertiary" />
-              <span className="truncate">{option?.label ?? defaultModelLabel}</span>
+              <span className="truncate">
+                {loadingModels && selection.models.length === 0
+                  ? t('loadingModels')
+                  : (option?.label ?? defaultModelLabel)}
+              </span>
             </span>
           )}
           options={[

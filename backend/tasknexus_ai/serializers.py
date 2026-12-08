@@ -44,6 +44,7 @@ def serialize_session(session: ChatSession, *, active_run_id: int | None | bool 
         "legacy": session.is_legacy,
         "active_run_id": active_run_id,
         "external_session_key": session.external_session_key,
+        "knowledge_dataset_ids": list(session.knowledge_dataset_ids or []),
         "created_at": _dt(session.created_at),
         "updated_at": _dt(session.updated_at),
     }

@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router'
@@ -7,6 +7,7 @@ import {
   Badge,
   Drawer,
   IconButton,
+  MultiSelect,
   Spinner,
   Tooltip,
   confirm,
@@ -15,6 +16,7 @@ import {
   usePermission,
 } from '@tasknexus/plugin-sdk'
 import { agentIconClass } from '@/lib/provider-icons'
+import { aiApi, aiKeys } from '@/service/ai'
 import {
   chatApi,
   chatKeys,
@@ -51,7 +53,7 @@ function NativeSessionChip({ id }: { id: string }) {
       >
         <span className="icon-[ri--links-line] size-3.5 shrink-0" />
         <span className="shrink-0 system-2xs-medium">{t('nativeSession')}</span>
-        <span className="truncate code-xs-regular">{id}</span>
+        <span className="truncate system-xs-regular">{id}</span>
       </button>
     </Tooltip>
   )
@@ -66,6 +68,7 @@ export default function ChatPage() {
   const projectsQuery = useChatProjects()
   const conversation = useChatConversation()
   const [selection, setSelection] = useState<ChatSelection>(emptySelection)
+  const [selectedKnowledgeIds, setSelectedKnowledgeIds] = useState<string[]>([])
   const [input, setInput] = useState('')
   const [drawerOpen, setDrawerOpen] = useState(false)
   const restoredRef = useRef(false)
@@ -77,13 +80,39 @@ export default function ChatPage() {
   const locked = conversation.sessionId !== null
   const fallbackProjectId =
     projects.find((project) => project.id === currentProjectId)?.id ?? projects[0]?.id ?? null
-  const resolved = resolveSelection(projects, selection, fallbackProjectId, locked)
+  const baseResolved = resolveSelection(projects, selection, fallbackProjectId, locked)
+  const shouldFetchModels =
+    baseResolved.projectId !== null &&
+    Boolean(baseResolved.agent) &&
+    baseResolved.agent!.available &&
+    baseResolved.agent!.supports_model_override !== false &&
+    (baseResolved.agent!.available_models ?? []).length === 0
+  const dynamicModelsQuery = useQuery({
+    queryKey: aiKeys.models(baseResolved.agent?.id ?? '', baseResolved.projectId),
+    queryFn: () =>
+      aiApi.listAgentModels({
+        agent_id: baseResolved.agent!.id,
+        project_id: baseResolved.projectId!,
+      }),
+    enabled: shouldFetchModels,
+    staleTime: 5 * 60_000,
+  })
+  const resolved = resolveSelection(
+    projects,
+    selection,
+    fallbackProjectId,
+    locked,
+    dynamicModelsQuery.data?.models ?? [],
+  )
   const canRun = usePermission('agent.run', resolved.projectId)
   const legacy = activeSession?.legacy === true
   const pipeline = activeSession?.source === 'pipeline'
   const readOnly = legacy || pipeline || !canRun
   const busy = conversation.running || conversation.sending || conversation.loadingHistory
   const agent = resolved.agent
+  const activeProject = projects.find((project) => project.id === resolved.projectId) ?? null
+  const availableKnowledgeDatasets = activeProject?.knowledge_datasets ?? []
+  const knowledgeEnabled = Boolean(activeProject?.knowledge_available && availableKnowledgeDatasets.length > 0)
   const nativeSessionId = conversation.liveNativeSessionId || activeSession?.native_session_id || ''
 
   // Restore the session from ?session= once, so a page refresh re-attaches to its active run.
@@ -128,8 +157,14 @@ export default function ChatPage() {
       agentId: activeSession.agent_id || null,
       model: activeSession.model || null,
     })
+    setSelectedKnowledgeIds(activeSession.knowledge_dataset_ids ?? [])
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSession?.id])
+
+  useEffect(() => {
+    if (activeSession) return
+    setSelectedKnowledgeIds(agent?.knowledge_dataset_ids ?? [])
+  }, [activeSession, agent?.id])
 
   const removeSession = useMutation({
     mutationFn: (session: ChatSession) => chatApi.removeSession(session.id),
@@ -186,6 +221,7 @@ export default function ChatPage() {
       projectId: resolved.projectId,
       agentId: agent.id,
       model: resolved.model,
+      ...(knowledgeEnabled ? { knowledgeDatasetIds: selectedKnowledgeIds } : {}),
     })
     if (!ok) setInput((current) => current || content)
   }
@@ -324,25 +360,42 @@ export default function ChatPage() {
             ) : undefined
           }
           toolbar={
-            <AgentSelectors
-              projects={projects}
-              selection={resolved}
-              disabled={busy}
-              locked={locked}
-              onProjectChange={(projectId) =>
-                setSelection({ projectId, agentId: null, model: null })
-              }
-              onAgentChange={(agentId) =>
-                setSelection({ projectId: resolved.projectId, agentId, model: null })
-              }
-              onModelChange={(model) =>
-                setSelection({
-                  projectId: resolved.projectId,
-                  agentId: resolved.agentId || null,
-                  model: model || null,
-                })
-              }
-            />
+            <>
+              <AgentSelectors
+                projects={projects}
+                selection={resolved}
+                disabled={busy}
+                locked={locked}
+                loadingModels={shouldFetchModels && dynamicModelsQuery.isPending}
+                onProjectChange={(projectId) =>
+                  setSelection({ projectId, agentId: null, model: null })
+                }
+                onAgentChange={(agentId) =>
+                  setSelection({ projectId: resolved.projectId, agentId, model: null })
+                }
+                onModelChange={(model) =>
+                  setSelection({
+                    projectId: resolved.projectId,
+                    agentId: resolved.agentId || null,
+                    model: model || null,
+                  })
+                }
+              />
+              {knowledgeEnabled && (
+                <div className="min-w-[160px] max-w-[260px]">
+                  <MultiSelect
+                    value={selectedKnowledgeIds}
+                    disabled={busy || readOnly}
+                    placeholder="挂载知识库（可选）"
+                    options={availableKnowledgeDatasets.map((dataset) => ({
+                      value: dataset.id,
+                      label: dataset.is_shared ? `${dataset.name}（共享）` : dataset.name,
+                    }))}
+                    onChange={(nextIds) => setSelectedKnowledgeIds(nextIds)}
+                  />
+                </div>
+              )}
+            </>
           }
         />
       </div>

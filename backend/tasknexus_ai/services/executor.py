@@ -167,6 +167,9 @@ def execute_agent_run(run_id: int) -> None:
             raise AgentConfigError(agent.unavailable_reason or "厂商插件未启用。")
         provider = agent.provider
         prompt = run.user_message.content if run.user_message else ""
+        knowledge_context = str((run.caller_meta or {}).get("knowledge_context") or "").strip()
+        if knowledge_context:
+            prompt = f"{knowledge_context}\n\n---\n用户问题：\n{prompt}"
         effective_cwd = session.working_dir or agent.working_dir
         runtime_dir = f"{effective_cwd.rstrip('/')}/{RUNTIME_TEMP_DIR_NAME}/{run.id}"
         mcp_servers: list[dict[str, Any]] = []
@@ -308,6 +311,9 @@ def _complete(
         "native_session_id": session.native_session_id or collector.native_session_id,
         "status": status,
     }
+    citations = (run.caller_meta or {}).get("knowledge_citations")
+    if isinstance(citations, list) and citations:
+        metadata["citations"] = citations
     if text.strip():
         message = ChatMessage.objects.create(session=session, role="assistant", content=text, metadata=metadata)
     else:

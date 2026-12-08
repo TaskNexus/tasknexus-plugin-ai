@@ -36,6 +36,7 @@ export type ProviderMeta = {
   default_executable: string
   supports_native_session: boolean
   supports_model_override: boolean
+  supports_dynamic_models?: boolean
   suggested_models: string[]
   credential_fields?: ProviderCredentialField[]
   secret_env_keys: string[]
@@ -45,20 +46,43 @@ export type ProviderMeta = {
 
 export type AgentCheckResult = { ok: boolean; version: string; error: string }
 
+export type AgentModelsSource = 'cli' | 'api' | 'unsupported' | 'none'
+
+export type AgentModelsResult = {
+  models: string[]
+  source: AgentModelsSource
+  error: string
+}
+
+export type AgentModelsRequest = {
+  agent_id?: string
+  project_id?: number | string
+  provider?: string
+  executable?: string
+  home_dir?: string
+  credentials?: Record<string, string>
+  secret_env?: Record<string, string>
+  env?: Record<string, string>
+  options?: Record<string, unknown>
+}
+
 export const aiKeys = {
   all: ['ai-plugin-ai'] as const,
   providers: () => [...aiKeys.all, 'providers'] as const,
   agents: (projectId: string | number | null) =>
     [...aiKeys.all, 'agents', projectId === null ? 'global' : String(projectId)] as const,
+  models: (agentId: string, projectId?: string | number | null) =>
+    [
+      ...aiKeys.all,
+      'models',
+      agentId,
+      projectId === undefined || projectId === null ? 'global' : String(projectId),
+    ] as const,
 }
 
 export const aiApi = {
   providers: () =>
     http.get<ProviderMeta[]>('/api/ai/providers/').then((response) => response.data),
-  /**
-   * Without a project: every global agent (used to bind agents to a project).
-   * The global list is requested with `silent403` so a caller can fall back to the project list.
-   */
   agents: (projectId?: string | number | null) => {
     const global = projectId === undefined || projectId === null
     const config = (
@@ -68,6 +92,8 @@ export const aiApi = {
   },
   checkAgent: (payload: { agent_id: string; project_id?: number }) =>
     http.post<AgentCheckResult>('/api/ai/agents/check/', payload).then((response) => response.data),
+  listAgentModels: (payload: AgentModelsRequest) =>
+    http.post<AgentModelsResult>('/api/ai/agents/models/', payload).then((response) => response.data),
 }
 
 export function useProviders() {

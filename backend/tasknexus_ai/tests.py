@@ -811,3 +811,167 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
         run.refresh_from_db()
         self.assertTrue(run.cancel_requested)
         self.assertEqual(self.transport.cancelled, [str(run.id)])
+
+
+class AgentModelsDiscoveryTests(AiTestMixin, APITestCase):
+    def _auth_headers(self, user):
+        token = str(RefreshToken.for_user(user).access_token)
+        return {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+
+    def test_non_overridable_provider_clears_models_and_returns_unsupported(self):
+        class FixedModelProvider(FakeProvider):
+            def get_metadata(self):
+                metadata = super().get_metadata()
+                metadata["provider"] = "fixed"
+                metadata["supports_model_override"] = False
+                metadata["suggested_models"] = ["ignored-static-model"]
+                return metadata
+
+        register_service("ai.provider.fixed", FixedModelProvider())
+        self.addCleanup(unregister_service, "ai.provider.fixed")
+
+        config, _ = self.save_global({
+            "execution": {"mode": "remote_runner", "runner_url": "http://runner:8790", "runner_token": "tok"},
+            "agents": [
+                {
+                    "id": "fixed-agent",
+                    "name": "Fixed",
+                    "provider": "fixed",
+                    "default_model": "should-be-cleared",
+                    "available_models": ["should-also-clear"],
+                }
+            ],
+        })
+        self.assertEqual(config["agents"][0]["default_model"], "")
+        self.assertEqual(config["agents"][0]["available_models"], [])
+
+        response = self.client.post(
+            "/api/ai/agents/models/",
+            {"agent_id": "fixed-agent"},
+            format="json",
+            **self._auth_headers(self.owner),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"models": [], "source": "unsupported", "error": ""})
+
+    def test_models_from_provider_api_with_saved_and_draft_credentials(self):
+        captured = {}
+
+        def list_models(context):
+            captured.update(context)
+            return ["dyn-a", "dyn-b", "dyn-a"]
+
+        self.provider.list_models = list_models
+        response = self.client.post(
+            "/api/ai/agents/models/",
+            {
+                "agent_id": "fake-main",
+                "credentials": {"FAKE_BASE_URL": "https://draft.example.com"},
+                "secret_env": {"FAKE_API_KEY": SECRET_MASK},
+            },
+            format="json",
+            **self._auth_headers(self.owner),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"models": ["dyn-a", "dyn-b"], "source": "api", "error": ""})
+        self.assertEqual(captured["env"]["FAKE_API_KEY"], "global-key")
+        self.assertEqual(captured["env"]["FAKE_BASE_URL"], "https://draft.example.com")
+
+    def test_models_from_provider_cli_via_runner_check(self):
+        self.provider.build_list_models_command = lambda executable: [executable, "--list-models"]
+        self.provider.parse_models_output = lambda stdout, stderr="": [
+            line.strip() for line in stdout.splitlines() if line.strip()
+        ]
+        self.transport.check = lambda **kwargs: {
+            "ok": True,
+            "return_code": 0,
+            "stdout": "cli-model-1\ncli-model-2\n",
+            "stderr": "",
+            "error": "",
+        }
+        response = self.client.post(
+            "/api/ai/agents/models/",
+            {"agent_id": "fake-main", "project_id": self.project.id},
+            format="json",
+            **self._auth_headers(self.reporter),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"models": ["cli-model-1", "cli-model-2"], "source": "cli", "error": ""})
+
+    def test_models_failure_never_falls_back_to_suggested_models(self):
+        def failing_list_models(context):
+            raise RuntimeError("连接超时")
+
+        self.provider.list_models = failing_list_models
+        response = self.client.post(
+            "/api/ai/agents/models/",
+            {"agent_id": "fake-main"},
+            format="json",
+            **self._auth_headers(self.owner),
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["models"], [])
+        self.assertEqual(payload["source"], "none")
+        self.assertIn("连接超时", payload["error"])
+
+    def test_global_models_probe_requires_plugin_manage_permission(self):
+        response = self.client.post(
+            "/api/ai/agents/models/",
+            {"agent_id": "fake-main"},
+            format="json",
+            **self._auth_headers(self.reporter),
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_runtime_snapshot_and_cancel_by_id(self):
+        from .events import RunEventWriter
+        from .models import AgentRun, ChatMessage, ChatSession
+        from .services.runtime import runtime_service
+
+        session = ChatSession.objects.create(
+            user=self.owner,
+            project_id=self.project.id,
+            agent_id="fake-main",
+            provider="fake",
+            model="fake-1",
+            source="autotest",
+        )
+        assistant_msg = ChatMessage.objects.create(
+            session=session,
+            role="assistant",
+            content="测试完成",
+            metadata={"tool_calls": [{"name": "device_screenshot", "input": {}, "output": "ok", "is_error": False}]},
+        )
+        run = AgentRun.objects.create(
+            session=session,
+            user=self.owner,
+            project_id=self.project.id,
+            agent_id="fake-main",
+            provider="fake",
+            model="fake-1",
+            source="autotest",
+            status=AgentRun.STATUS_QUEUED,
+            assistant_message=assistant_msg,
+            usage={"input_tokens": 100, "output_tokens": 50},
+        )
+        writer = RunEventWriter(run)
+        writer.add("thought", {"text": "检查登录界面"})
+        writer.add("tool_call", {"id": "c1", "name": "device_screenshot", "input": {}})
+        writer.flush()
+
+        snapshot_all = runtime_service.get_run_snapshot(run_id=run.id, after_seq=0)
+        self.assertIsNotNone(snapshot_all)
+        self.assertEqual(len(snapshot_all["events"]), 2)
+        self.assertEqual(snapshot_all["assistant_content"], "测试完成")
+        self.assertEqual(len(snapshot_all["assistant_metadata"]["tool_calls"]), 1)
+
+        snapshot_delta = runtime_service.get_run_snapshot(run_id=run.id, after_seq=1)
+        self.assertEqual(len(snapshot_delta["events"]), 1)
+        self.assertEqual(snapshot_delta["events"][0]["type"], "tool_call")
+
+        self.assertTrue(runtime_service.cancel_run_by_id(run_id=run.id))
+        run.refresh_from_db()
+        self.assertEqual(run.status, AgentRun.STATUS_CANCELLED)
+        self.assertFalse(runtime_service.cancel_run_by_id(run_id=run.id))
+        self.assertIsNone(runtime_service.get_run_snapshot(run_id=999999))

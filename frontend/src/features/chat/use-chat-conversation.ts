@@ -18,7 +18,12 @@ import {
   type ChatItem,
 } from './run-reducer'
 
-export type SendTarget = { projectId: number; agentId: string; model: string }
+export type SendTarget = {
+  projectId: number
+  agentId: string
+  model: string
+  knowledgeDatasetIds?: string[]
+}
 
 export function useChatConversation() {
   const { t } = useTranslation('chat')
@@ -172,6 +177,9 @@ export function useChatConversation() {
         prompt,
         ...(currentSessionId !== null ? { session_id: currentSessionId } : {}),
         ...(target.model ? { model: target.model } : {}),
+        ...(target.knowledgeDatasetIds !== undefined
+          ? { knowledge_dataset_ids: target.knowledgeDatasetIds }
+          : {}),
       })
       queryClient.setQueryData<ChatSession[]>(chatKeys.sessions(), (old) => [
         session,

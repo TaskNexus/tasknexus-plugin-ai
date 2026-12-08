@@ -7,6 +7,7 @@ from functools import wraps
 
 from django.db import transaction
 from django.shortcuts import get_object_or_404
+from plugin_system.sdk.services import get_service
 from projects.models import Project
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
@@ -45,7 +46,7 @@ def _visible_projects(user):
 
 def _start_kwargs(request, source: str) -> dict:
     data = request.data if isinstance(request.data, dict) else {}
-    return {
+    kwargs = {
         "user": request.user,
         "project_id": data.get("project_id"),
         "prompt": data.get("prompt") or "",
@@ -56,6 +57,11 @@ def _start_kwargs(request, source: str) -> dict:
         "model": str(data.get("model") or ""),
         "source": source,
     }
+    if "knowledge_dataset_ids" in data and isinstance(data.get("knowledge_dataset_ids"), list):
+        kwargs["knowledge_dataset_ids"] = data["knowledge_dataset_ids"]
+    if "knowledge_retrieval_mode" in data:
+        kwargs["knowledge_retrieval_mode"] = str(data.get("knowledge_retrieval_mode") or "")
+    return kwargs
 
 
 def _own_session(user, pk) -> ChatSession:
@@ -89,15 +95,25 @@ class ChatProjectsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        kb_service = get_service("knowledge.retrieval")
+        list_kb = kb_service.get("list_accessible_datasets") if isinstance(kb_service, dict) else None
         items = []
         for project in _visible_projects(request.user):
             agents = list_project_agents(project.id)
+            datasets = []
+            if callable(list_kb):
+                try:
+                    datasets = list_kb(request.user, project_id=project.id, include_shared=True)
+                except Exception:
+                    datasets = []
             items.append(
                 {
                     "id": project.id,
                     "name": project.name,
                     "default_agent_id": get_project_default_agent_id(project.id),
                     "agents": [agent.to_public_dict() for agent in agents],
+                    "knowledge_available": callable(list_kb),
+                    "knowledge_datasets": datasets,
                 }
             )
         return Response(items)
@@ -191,6 +207,28 @@ class AgentCheckView(APIView):
         if not agent_id:
             return Response({"error": "agent_id 不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
         return Response(registry_service.check_agent(request.user, agent_id, request.data.get("project_id")))
+
+
+class AgentModelsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request):
+        data = request.data if isinstance(request.data, dict) else {}
+        return Response(
+            registry_service.list_agent_models(
+                request.user,
+                agent_id=str(data.get("agent_id") or "").strip(),
+                project_id=data.get("project_id"),
+                provider_key=str(data.get("provider") or "").strip(),
+                executable=str(data.get("executable") or "").strip(),
+                home_dir=str(data.get("home_dir") or "").strip(),
+                credentials=data.get("credentials") if "credentials" in data else None,
+                secret_env=data.get("secret_env") if "secret_env" in data else None,
+                env=data.get("env") if "env" in data else None,
+                options=data.get("options") if "options" in data else None,
+            )
+        )
 
 
 # ---------------------------------------------------------------------------

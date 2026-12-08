@@ -26,6 +26,7 @@ export function resolveSelection(
   selection: ChatSelection,
   fallbackProjectId: number | null,
   locked = false,
+  dynamicModels: string[] = [],
 ): ResolvedSelection {
   const projectId = selection.projectId ?? fallbackProjectId
   const project = projects.find((item) => item.id === projectId)
@@ -39,10 +40,13 @@ export function resolveSelection(
       agents.find((item) => item.id === project?.default_agent_id && item.available) ??
       agents.find((item) => item.available) ??
       agents[0])
+  const configuredModels = (agent?.available_models ?? []).filter(Boolean)
   const models =
     agent?.supports_model_override === false
       ? []
-      : Array.from(new Set((agent?.available_models ?? []).filter(Boolean)))
+      : Array.from(
+          new Set(configuredModels.length > 0 ? configuredModels : dynamicModels.filter(Boolean)),
+        )
   const model = selection.model && models.includes(selection.model) ? selection.model : ''
   return {
     projectId,

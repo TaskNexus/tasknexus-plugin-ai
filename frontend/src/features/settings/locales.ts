@@ -14,7 +14,6 @@ export const aiSettingsLocale = {
     loadFailed: '加载配置失败',
     common: {
       remove: '移除',
-      suggested: '推荐：',
       value: '值',
       copy: '复制',
     },
@@ -121,7 +120,14 @@ export const aiSettingsLocale = {
       defaultModelPlaceholder: 'CLI 默认',
       availableModels: '可选模型',
       availableModelsHint: '对话时可切换的模型；项目级默认模型必须在此列表内，为空时不限制',
-      availableModelsPlaceholder: '输入模型名称后按 Enter 添加',
+      availableModelsPlaceholder: '全部模型（不限制）',
+      modelUnsupported: '该厂商 CLI 不支持在运行参数中指定模型，将始终使用其默认模型。',
+      refreshModels: '刷新模型',
+      modelsEmpty: '暂无可用模型，请点击刷新模型',
+      modelsSource: {
+        cli: '来自 CLI',
+        api: '来自 API',
+      },
       workingDir: '工作目录',
       workingDirHint: '支持 {placeholder} 占位符；首轮对话后会话会锁定该目录',
       homeDir: 'HOME 目录',
@@ -225,7 +231,6 @@ export const aiSettingsLocale = {
     loadFailed: 'Failed to load settings',
     common: {
       remove: 'Remove',
-      suggested: 'Suggested:',
       value: 'Value',
       copy: 'Copy',
     },
@@ -335,7 +340,15 @@ export const aiSettingsLocale = {
       availableModels: 'Selectable models',
       availableModelsHint:
         'Models users can switch to in chat. Project default models must be in this list; empty means no restriction',
-      availableModelsPlaceholder: 'Type a model name and press Enter',
+      availableModelsPlaceholder: 'All models (unrestricted)',
+      modelUnsupported:
+        'This provider CLI does not support overriding the model via CLI arguments and always uses its default model.',
+      refreshModels: 'Refresh models',
+      modelsEmpty: 'No models available yet. Click Refresh models',
+      modelsSource: {
+        cli: 'From CLI',
+        api: 'From API',
+      },
       workingDir: 'Working directory',
       workingDirHint: 'Supports the {placeholder} placeholder. A session keeps its directory after the first turn',
       homeDir: 'HOME directory',
