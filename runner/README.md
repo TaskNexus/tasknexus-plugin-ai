@@ -6,7 +6,7 @@ Runner 是一个独立容器，负责在隔离环境里执行各厂商的编码 
 | 文件 | 说明 |
 | :-- | :-- |
 | `server.py` | Runner 服务，只依赖 Python 标准库（`ThreadingHTTPServer`），仅支持 Linux |
-| `Dockerfile` | 基于 `node:22-bookworm-slim`，装 python3 / git / tini 和选定的 CLI |
+| `Dockerfile` | 基于 `node:24-bookworm-slim`（dsh 要求 Node ≥ 24.9），装 python3 / git / tini / curl 和选定的 CLI |
 | `docker-compose.runner.yml` | 主仓 `docker-compose.yml` 的叠加文件 |
 | `tests/` | 标准库 unittest：Runner 本身和底座的 Transport |
 
@@ -59,9 +59,19 @@ Runner 是一个独立容器，负责在隔离环境里执行各厂商的编码 
 | `AI_RUNNER_MAX_TIMEOUT_SECONDS`（7200） | 单次运行超时上限，请求超时取二者较小值 |
 | `AI_RUNNER_ALLOWED_EXECUTABLES`（7 个 CLI 名） | 可执行文件白名单，逗号分隔，写名字（在 `RUNNER_PATH` 中解析）或绝对路径 |
 | `AI_RUNNER_INSTALL_CLAUDE` / `_CODEX` / `_GEMINI`（1） | 构建时是否安装对应 CLI |
+| `AI_RUNNER_INSTALL_CURSOR` / `_KIRO` / `_CODEBUDDY` / `_DSH`（0） | 第二批 CLI，默认不装（Cursor 约 540 MB、Kiro 约 220 MB） |
 
 Runner 自身读取的全部环境变量见契约第 3 节，另外支持 `RUNNER_SHELL`（`/bin/bash`）和 `RUNNER_LOG_LEVEL`（`INFO`）。
-构建时可以用 `--build-arg CLAUDE_CODE_VERSION=x.y.z`（以及 `CODEX_VERSION`、`GEMINI_CLI_VERSION`）锁定 CLI 版本。
+构建时可以用 `--build-arg CLAUDE_CODE_VERSION=x.y.z`（以及 `CODEX_VERSION`、`GEMINI_CLI_VERSION`、`CURSOR_AGENT_VERSION`、`KIRO_CLI_VERSION`、`CODEBUDDY_VERSION`、`DSH_VERSION`）锁定 CLI 版本。
+
+第二批 CLI 的登录方式（都在 `docker exec -it -u agent -e HOME=/data/home/<agent_id> <runner> ...` 里执行）：
+
+| CLI | 登录 | 也可用的密钥 |
+| :-- | :-- | :-- |
+| Cursor | `cursor-agent login`（加 `-e NO_OPEN_BROWSER=1`），`cursor-agent status` 确认 | `CURSOR_API_KEY` |
+| Kiro | `kiro-cli login --use-device-flow`，`kiro-cli whoami` 确认 | `KIRO_API_KEY` |
+| CodeBuddy | 运行 `codebuddy` 后输入 `/login`（容器内能否完成未验证） | `CODEBUDDY_API_KEY`（中国版另设 `CODEBUDDY_INTERNET_ENVIRONMENT=internal`） |
+| DeepSeek dsh | 无登录步骤 | `DEEPSEEK_API_KEY`；建议在 Agent `env` 设 `DSH_TELEMETRY_MODE=DISABLED` 关闭遥测 |
 构建机需要代理时，Docker 会自动传入 `HTTP_PROXY` / `HTTPS_PROXY` 构建参数。
 
 ## 安全模型
@@ -179,7 +189,7 @@ Claude、Gemini 等 CLI 按工作目录保存原生会话，续聊（`--resume`�
   但底座目前只支持配置一个 `runner_url`，所以现阶段做不到按 Agent 隔离。
 - 所有用户共用 Runner 上登录的 CLI 账号，计费和额度也共用。底座的 `AgentRun` 会记录发起人，用于审计。
 - 如果把 `execute_agent_run` 路由到 `celery_execute` 以外的队列或 worker，需要把那个 worker 也加入 `ai_runner` 网络。
-- 第二批 CLI（Cursor、Kiro、CodeBuddy、DeepSeek `dsh`）的安装步骤还是占位，把对应 `INSTALL_*` 设为 1 会直接构建失败。
+- 第二批 CLI（Cursor、Kiro、CodeBuddy、DeepSeek `dsh`）的安装步骤已按实测写入 Dockerfile，但开启全部 CLI 的完整镜像还没有构建验证过。
 
 ## 测试
 

@@ -11,6 +11,10 @@ services:
         INSTALL_CLAUDE: ${AI_RUNNER_INSTALL_CLAUDE:-1}
         INSTALL_CODEX: ${AI_RUNNER_INSTALL_CODEX:-1}
         INSTALL_GEMINI: ${AI_RUNNER_INSTALL_GEMINI:-1}
+        INSTALL_CURSOR: ${AI_RUNNER_INSTALL_CURSOR:-0}
+        INSTALL_KIRO: ${AI_RUNNER_INSTALL_KIRO:-0}
+        INSTALL_CODEBUDDY: ${AI_RUNNER_INSTALL_CODEBUDDY:-0}
+        INSTALL_DSH: ${AI_RUNNER_INSTALL_DSH:-0}
     image: tasknexus-ai-agent-runner:2.0.0
     restart: unless-stopped
     environment:

@@ -4,7 +4,8 @@
 #   docker build -t tasknexus-ai-agent-runner:2.0.0 tasknexus-plugin-ai/runner
 # 只构建 Runner 本身：
 #   docker build --build-arg INSTALL_CLAUDE=0 --build-arg INSTALL_CODEX=0 --build-arg INSTALL_GEMINI=0 ...
-FROM node:22-bookworm-slim
+# Node 24：DeepSeek dsh 要求 Node >= 24.9；其它 CLI 在 Node 24 上同样可用
+FROM node:24-bookworm-slim
 
 # 第一批 CLI（默认安装）
 ARG INSTALL_CLAUDE=1
@@ -13,18 +14,23 @@ ARG INSTALL_GEMINI=1
 ARG CLAUDE_CODE_VERSION=latest
 ARG CODEX_VERSION=latest
 ARG GEMINI_CLI_VERSION=latest
-# 第二批 CLI（默认不安装，安装步骤在第二批实测后补全）
+# 第二批 CLI（默认不安装以控制镜像体积：Cursor 约 540 MB、Kiro 约 220 MB；需要时设为 1）
 ARG INSTALL_CURSOR=0
 ARG INSTALL_KIRO=0
 ARG INSTALL_CODEBUDDY=0
 ARG INSTALL_DSH=0
+# 若默认版本已下架，构建时用 --build-arg 覆盖（Cursor 新版本号见 https://cursor.com/install 脚本）
+ARG CURSOR_AGENT_VERSION=2026.12.04-3564be9
+ARG KIRO_CLI_VERSION=3.0.0
+ARG CODEBUDDY_VERSION=2.190.0
+ARG DSH_VERSION=0.2.2-rc.5
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 git ca-certificates tini \
+    && apt-get install -y --no-install-recommends python3 git ca-certificates tini curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # CLI 以 agent 用户（uid/gid 10001）运行；HOME 由 Runner 按 Agent 指定，这里故意不给默认家目录
@@ -39,25 +45,34 @@ RUN set -eux; \
     if [ "$INSTALL_CLAUDE" = "1" ]; then packages="$packages @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"; fi; \
     if [ "$INSTALL_CODEX" = "1" ]; then packages="$packages @openai/codex@${CODEX_VERSION}"; fi; \
     if [ "$INSTALL_GEMINI" = "1" ]; then packages="$packages @google/gemini-cli@${GEMINI_CLI_VERSION}"; fi; \
+    if [ "$INSTALL_CODEBUDDY" = "1" ]; then packages="$packages @tencent-ai/codebuddy-code@${CODEBUDDY_VERSION}"; fi; \
+    if [ "$INSTALL_DSH" = "1" ]; then packages="$packages @deepseek-ai/dsh@${DSH_VERSION}"; fi; \
     if [ -n "$packages" ]; then \
         npm install -g --no-fund --no-audit $packages; \
         npm cache clean --force; \
+    fi; \
+    if [ "$INSTALL_CODEBUDDY" = "1" ]; then codebuddy --version; fi; \
+    if [ "$INSTALL_DSH" = "1" ]; then dsh --version; fi
+
+# Cursor CLI：官方脚本会装进安装者自己的 ~/.local，agent 用户访问不到，因此直接解压官方 tarball 到 /opt
+RUN set -eux; \
+    if [ "$INSTALL_CURSOR" = "1" ]; then \
+        case "$(dpkg --print-architecture)" in amd64) arch=x64;; arm64) arch=arm64;; *) echo "unsupported arch" >&2; exit 1;; esac; \
+        mkdir -p /opt/cursor-agent; \
+        curl -fsSL "https://downloads.cursor.com/lab/${CURSOR_AGENT_VERSION}/linux/${arch}/agent-cli-package.tar.gz" \
+            | tar --strip-components=1 -xzf - -C /opt/cursor-agent; \
+        ln -sf /opt/cursor-agent/cursor-agent /usr/local/bin/cursor-agent; \
+        cursor-agent --version; \
     fi
 
-# 第二批 CLI 安装占位：第二批实测后补全（确认官方安装方式、可执行文件名、版本号后再启用）。
-# 现在把开关设为 1 会直接构建失败，避免误以为已经装好。
-#   Cursor CLI      -> 可执行文件 cursor-agent
-#   Kiro CLI        -> 可执行文件 kiro-cli
-#   CodeBuddy CLI   -> 可执行文件 codebuddy（npm 包 @tencent-ai/codebuddy-code，待实测）
-#   DeepSeek dsh    -> 可执行文件 dsh
-RUN set -eu; \
-    for item in "CURSOR:$INSTALL_CURSOR" "KIRO:$INSTALL_KIRO" "CODEBUDDY:$INSTALL_CODEBUDDY" "DSH:$INSTALL_DSH"; do \
-        name="${item%%:*}"; value="${item#*:}"; \
-        if [ "$value" = "1" ]; then \
-            echo "INSTALL_${name}=1：该 CLI 的安装步骤尚未实现（第二批实测后补全）" >&2; \
-            exit 1; \
-        fi; \
-    done
+# Kiro CLI：官方安装脚本，全局安装到 /usr/local/bin/kiro-cli（安装时临时目录需约 2 GiB 空间）
+RUN set -eux; \
+    if [ "$INSTALL_KIRO" = "1" ]; then \
+        curl -fsSL https://cli.kiro.dev/install -o /tmp/kiro-install.sh; \
+        Q_INSTALL_GLOBAL=1 bash /tmp/kiro-install.sh --no-modify-path --version "${KIRO_CLI_VERSION}"; \
+        rm -f /tmp/kiro-install.sh; \
+        kiro-cli --version; \
+    fi
 
 COPY server.py /opt/runner/server.py
 RUN chmod 644 /opt/runner/server.py

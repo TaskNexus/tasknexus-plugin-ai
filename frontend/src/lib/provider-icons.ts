@@ -1,6 +1,6 @@
 // Vendor plugins send the agent icon as an iconify class name (e.g. `icon-[ri--claude-line]`).
 // Tailwind only generates classes that appear literally in this bundle's source, so every icon a
-// vendor may send is listed here. Vendors without a Remix icon (Kiro, CodeBuddy) use the fallback.
+// vendor may send is listed here (Kiro uses ghost-line). Vendors without a Remix icon (CodeBuddy) use the fallback.
 export const FALLBACK_AGENT_ICON = 'icon-[ri--robot-2-line]'
 
 export const PROVIDER_ICON_CLASSES = [
@@ -9,6 +9,7 @@ export const PROVIDER_ICON_CLASSES = [
   'icon-[ri--gemini-line]',
   'icon-[ri--cursor-ai-line]',
   'icon-[ri--deepseek-line]',
+  'icon-[ri--ghost-line]',
   FALLBACK_AGENT_ICON,
 ] as const
 
