@@ -10,6 +10,7 @@ export const PROVIDER_ICON_CLASSES = [
   'icon-[ri--cursor-ai-line]',
   'icon-[ri--deepseek-line]',
   'icon-[ri--ghost-line]',
+  'icon-[ri--planet-line]',
   FALLBACK_AGENT_ICON,
 ] as const
 

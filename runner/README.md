@@ -58,10 +58,10 @@ Runner 是一个独立容器，负责在隔离环境里执行各厂商的编码 
 | `AI_RUNNER_TOKEN`（必填） | Runner 的 Bearer Token，为空时 compose 拒绝启动，Runner 本身也拒绝启动 |
 | `AI_RUNNER_MAX_CONCURRENCY`（4） | 同时运行的 CLI 数量上限，超过返回 429 |
 | `AI_RUNNER_MAX_TIMEOUT_SECONDS`（7200） | 单次运行超时上限，请求超时取二者较小值 |
-| `AI_RUNNER_ALLOWED_EXECUTABLES`（7 个 CLI 名） | 可执行文件白名单，逗号分隔，写名字（在 `RUNNER_PATH` 中解析）或绝对路径 |
+| `AI_RUNNER_ALLOWED_EXECUTABLES`（8 个 CLI 名） | 可执行文件白名单，逗号分隔，写名字（在 `RUNNER_PATH` 中解析）或绝对路径 |
 | `AI_RUNNER_ENABLE_PATH_ISOLATION`（`true`） | 开启 Linux Landlock 按次路径隔离（内核 ≥ 5.13）；不支持时 fail-closed（退出码 `125`），设 `false` 可显式关闭 |
 | `AI_RUNNER_INSTALL_CLAUDE` / `_CODEX` / `_GEMINI`（1） | 构建时是否安装对应 CLI |
-| `AI_RUNNER_INSTALL_CURSOR` / `_KIRO` / `_CODEBUDDY` / `_DSH`（0） | 第二批 CLI，默认不装（Cursor 约 540 MB、Kiro 约 220 MB） |
+| `AI_RUNNER_INSTALL_CURSOR` / `_KIRO` / `_CODEBUDDY` / `_DSH` / `_AGY`（0） | 扩展 CLI，默认不装（Cursor 约 540 MB、Kiro 约 220 MB） |
 
 Runner 自身读取的全部环境变量见契约第 3 节，另外支持 `RUNNER_SHELL`（`/bin/bash`）和 `RUNNER_LOG_LEVEL`（`INFO`）。
 构建时可以用 `--build-arg CLAUDE_CODE_VERSION=x.y.z`（以及 `CODEX_VERSION`、`GEMINI_CLI_VERSION`、`CURSOR_AGENT_VERSION`、`KIRO_CLI_VERSION`、`CODEBUDDY_VERSION`、`DSH_VERSION`）锁定 CLI 版本。
@@ -74,6 +74,7 @@ Runner 自身读取的全部环境变量见契约第 3 节，另外支持 `RUNNE
 | Kiro | `kiro-cli login --use-device-flow`，`kiro-cli whoami` 确认 | `KIRO_API_KEY` |
 | CodeBuddy | 运行 `codebuddy` 后输入 `/login`（容器内能否完成未验证） | `CODEBUDDY_API_KEY`（中国版另设 `CODEBUDDY_INTERNET_ENVIRONMENT=internal`） |
 | DeepSeek dsh | 无登录步骤 | `DEEPSEEK_API_KEY`；建议在 Agent `env` 设 `DSH_TELEMETRY_MODE=DISABLED` 关闭遥测 |
+| Antigravity (`agy`) | 运行 `agy` 按远程 OAuth 链接与回填码完成登录，或设 `AGY_ADC_AUTH=true` 使用 GCP ADC | `GEMINI_API_KEY`（需在 Agent 全局选项将 `model_provider` 设为 `gemini`，可选 `GOOGLE_GEMINI_BASE_URL`） |
 构建机需要代理时，Docker 会自动传入 `HTTP_PROXY` / `HTTPS_PROXY` 构建参数。
 
 ## 安全模型

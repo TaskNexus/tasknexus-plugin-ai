@@ -166,7 +166,7 @@ def get_transport(execution_config: dict) -> Transport  # mode: remote_runner（
 | :-- | :-- | :-- |
 | `RUNNER_TOKEN` | 无（必填，空则拒绝启动） | Bearer Token |
 | `RUNNER_BIND` | `0.0.0.0:8790` | 监听地址（compose 不映射端口） |
-| `RUNNER_ALLOWED_EXECUTABLES` | `claude,codex,gemini,cursor-agent,kiro-cli,codebuddy,dsh` | `argv[0]` 必须是其中的名字（在固定 PATH 中解析）或其中的绝对路径 |
+| `RUNNER_ALLOWED_EXECUTABLES` | `claude,codex,gemini,cursor-agent,kiro-cli,codebuddy,dsh,agy` | `argv[0]` 必须是其中的名字（在固定 PATH 中解析）或其中的绝对路径 |
 | `RUNNER_ALLOWED_WORKDIRS` | `/data/workspaces` | cwd 必须在其下（`os.path.realpath` 后校验），不存在则创建 |
 | `RUNNER_ALLOWED_HOMES` | `/data/home` | home 必须在其下，不存在则创建，权限 700 |
 | `RUNNER_MAX_CONCURRENCY` | `4` | 超过返回 429 |

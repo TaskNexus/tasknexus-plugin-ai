@@ -19,6 +19,7 @@ ARG INSTALL_CURSOR=0
 ARG INSTALL_KIRO=0
 ARG INSTALL_CODEBUDDY=0
 ARG INSTALL_DSH=0
+ARG INSTALL_AGY=0
 # 若默认版本已下架，构建时用 --build-arg 覆盖（Cursor 新版本号见 https://cursor.com/install 脚本）
 ARG CURSOR_AGENT_VERSION=2026.12.04-3564be9
 ARG KIRO_CLI_VERSION=3.0.0
@@ -72,6 +73,16 @@ RUN set -eux; \
         Q_INSTALL_GLOBAL=1 bash /tmp/kiro-install.sh --no-modify-path --version "${KIRO_CLI_VERSION}"; \
         rm -f /tmp/kiro-install.sh; \
         kiro-cli --version; \
+    fi
+
+# Antigravity CLI：官方安装脚本，支持通过 --dir 直接安装到 /usr/local/bin/agy
+RUN set -eux; \
+    if [ "$INSTALL_AGY" = "1" ]; then \
+        curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh; \
+        bash /tmp/agy-install.sh --dir /usr/local/bin; \
+        rm -f /tmp/agy-install.sh; \
+        rm -rf /root/.cache/antigravity; \
+        agy --version; \
     fi
 
 COPY server.py landlock_exec.py /opt/runner/

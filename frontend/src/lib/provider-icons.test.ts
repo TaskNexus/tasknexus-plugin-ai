@@ -9,6 +9,7 @@ describe('agentIconClass', () => {
     expect(agentIconClass('icon-[ri--claude-line]')).toBe('icon-[ri--claude-line]')
     expect(agentIconClass('icon-[ri--openai-line]')).toBe('icon-[ri--openai-line]')
     expect(agentIconClass('icon-[ri--gemini-line]')).toBe('icon-[ri--gemini-line]')
+    expect(agentIconClass('icon-[ri--planet-line]')).toBe('icon-[ri--planet-line]')
   })
 
   it('falls back to the robot icon for unknown or missing icons', () => {

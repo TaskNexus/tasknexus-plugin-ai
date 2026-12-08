@@ -35,7 +35,7 @@ VERSION = "2.0.0"
 LOGGER = logging.getLogger("tasknexus_runner")
 
 DEFAULT_BIND = "0.0.0.0:8790"
-DEFAULT_ALLOWED_EXECUTABLES = ("claude", "codex", "gemini", "cursor-agent", "kiro-cli", "codebuddy", "dsh")
+DEFAULT_ALLOWED_EXECUTABLES = ("claude", "codex", "gemini", "cursor-agent", "kiro-cli", "codebuddy", "dsh", "agy")
 DEFAULT_ALLOWED_WORKDIRS = ("/data/workspaces",)
 DEFAULT_ALLOWED_HOMES = ("/data/home",)
 DEFAULT_MAX_CONCURRENCY = 4

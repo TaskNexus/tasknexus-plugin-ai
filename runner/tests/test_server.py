@@ -94,7 +94,8 @@ class ConfigTests(unittest.TestCase):
         config = runner_server.load_config({"RUNNER_TOKEN": "abc"})
         self.assertEqual((config.host, config.port), ("0.0.0.0", 8790))
         self.assertEqual(
-            config.allowed_executables, ("claude", "codex", "gemini", "cursor-agent", "kiro-cli", "codebuddy", "dsh")
+            config.allowed_executables,
+            ("claude", "codex", "gemini", "cursor-agent", "kiro-cli", "codebuddy", "dsh", "agy"),
         )
         self.assertEqual(config.allowed_workdirs, ("/data/workspaces",))
         self.assertEqual(config.allowed_homes, ("/data/home",))
