@@ -61,6 +61,9 @@ class TransportBusy(TransportError):
 class Transport:
     """执行 CLI 的通道。run() 逐个产出 Runner 事件（started / stdout / stderr / exit / error）。"""
 
+    def health(self) -> dict:
+        raise NotImplementedError
+
     def check(self, *, argv: list[str], home: str, env: dict[str, str], timeout_seconds: int = 20) -> dict:
         """-> {"ok": bool, "return_code": int | None, "stdout": str, "stderr": str, "error": str}"""
         raise NotImplementedError
@@ -80,6 +83,27 @@ class Transport:
         raise NotImplementedError
 
     def cancel(self, run_id: str) -> bool:
+        raise NotImplementedError
+
+    def start_auth_session(
+        self,
+        *,
+        session_id: str,
+        argv: list[str],
+        home: str,
+        env: dict[str, str],
+        timeout_seconds: int = 300,
+        use_pty: bool = True,
+    ) -> dict:
+        raise NotImplementedError
+
+    def poll_auth_session(self, session_id: str, *, offset: int = 0) -> dict:
+        raise NotImplementedError
+
+    def send_auth_input(self, session_id: str, *, data: str) -> dict:
+        raise NotImplementedError
+
+    def cancel_auth_session(self, session_id: str) -> bool:
         raise NotImplementedError
 
 

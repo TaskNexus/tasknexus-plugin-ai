@@ -818,5 +818,115 @@ class LandlockIsolationTests(unittest.TestCase):
             fx.stop()
 
 
+class AuthSessionTests(RunnerServerTestCase):
+    def test_auth_endpoints_require_token(self):
+        for method, path, body in (
+            ("POST", "/auth/sessions", {"session_id": "s1", "argv": ["stubcli", "version"], "home": self.fx.sandbox.home()}),
+            ("GET", "/auth/sessions/s1", None),
+            ("POST", "/auth/sessions/s1/input", {"data": "abc\n"}),
+            ("POST", "/auth/sessions/s1/cancel", {}),
+        ):
+            status, _, _ = http_request(self.port, method, path, body, token="bad-token")
+            self.assertEqual(status, 401)
+
+    def test_auth_session_rejects_browser_env(self):
+        status, _, data = http_request(
+            self.port,
+            "POST",
+            "/auth/sessions",
+            {
+                "session_id": helpers.next_run_id("auth-bad"),
+                "argv": ["stubcli", "version"],
+                "home": self.fx.sandbox.home("auth-bad"),
+                "env": {"BROWSER": "/bin/sh"},
+            },
+        )
+        self.assert_error(status, json.loads(data), 400, "BROWSER")
+
+    def test_auth_session_lifecycle_pty_and_input(self):
+        session_id = helpers.next_run_id("auth-pty")
+        home = self.fx.sandbox.home("auth-pty")
+        status, _, data = http_request(
+            self.port,
+            "POST",
+            "/auth/sessions",
+            {
+                "session_id": session_id,
+                "argv": ["stubcli", "echo"],
+                "home": home,
+                "env": {},
+                "timeout_seconds": 30,
+                "use_pty": True,
+            },
+        )
+        self.assertEqual(status, 200, data)
+        body = json.loads(data)
+        self.assertEqual(body["status"], "running")
+
+        conflict_status, _, _ = http_request(
+            self.port,
+            "POST",
+            "/auth/sessions",
+            {
+                "session_id": helpers.next_run_id("auth-dup"),
+                "argv": ["stubcli", "sleep"],
+                "home": home,
+                "env": {},
+            },
+        )
+        self.assertEqual(conflict_status, 409)
+
+        input_status, _, _ = http_request(
+            self.port,
+            "POST",
+            f"/auth/sessions/{session_id}/input",
+            {"data": "code-123\n\x04"},
+        )
+        self.assertEqual(input_status, 200)
+
+        collected = ""
+        offset = 0
+        final = None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            poll_status, _, poll_data = http_request(self.port, "GET", f"/auth/sessions/{session_id}?offset={offset}")
+            self.assertEqual(poll_status, 200, poll_data)
+            snap = json.loads(poll_data)
+            collected += snap["output_chunk"]
+            offset = snap["next_offset"]
+            if snap["status"] != "running":
+                final = snap
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(final)
+        self.assertEqual(final["status"], "succeeded", collected)
+        self.assertIn("code-123", collected)
+
+    def test_auth_session_cancel(self):
+        session_id = helpers.next_run_id("auth-cancel")
+        status, _, data = http_request(
+            self.port,
+            "POST",
+            "/auth/sessions",
+            {
+                "session_id": session_id,
+                "argv": ["stubcli", "sleep"],
+                "home": self.fx.sandbox.home("auth-cancel"),
+                "env": {},
+                "use_pty": True,
+            },
+        )
+        self.assertEqual(status, 200, data)
+        cancel_status, _, cancel_data = http_request(self.port, "POST", f"/auth/sessions/{session_id}/cancel", {})
+        self.assertEqual(cancel_status, 200)
+        self.assertTrue(json.loads(cancel_data)["cancelled"])
+        self.assertTrue(
+            wait_until(
+                lambda: json.loads(http_request(self.port, "GET", f"/auth/sessions/{session_id}")[2])["status"] == "cancelled",
+                timeout=8,
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

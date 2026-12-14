@@ -1,13 +1,71 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Alert, Badge, Button, Field, IconButton, Input, Select } from '@tasknexus/plugin-sdk'
-import type { ProviderCredentialField } from '@/service/ai'
+import { Alert, Badge, Button, Field, IconButton, Input, Select, Switch } from '@tasknexus/plugin-sdk'
+import type { ProviderCredentialField, ProviderOptionField } from '@/service/ai'
 import {
   SECRET_MASK,
   credentialFieldsProblem,
   credentialUrlProblem,
   envKeyProblem,
+  isDangerousValue,
 } from './config'
+
+export function OptionField({
+  field,
+  value,
+  onChange,
+}: {
+  field: ProviderOptionField
+  value: unknown
+  onChange: (value: unknown) => void
+}) {
+  const { t } = useTranslation('aiSettings')
+  const elevated = isDangerousValue(field, value)
+  const label = (
+    <span className="inline-flex items-center gap-1.5">
+      <span>{field.label || field.key}</span>
+      {elevated && (
+        <Badge tone="orange" icon="icon-[ri--shield-flash-line]">
+          {t('agent.dangerValue')}
+        </Badge>
+      )}
+    </span>
+  )
+  const hint = elevated ? t('agent.dangerousValue') : field.description
+  if (field.type === 'bool') {
+    return (
+      <div className="flex items-start justify-between gap-4 rounded-lg border-[0.5px] border-divider-regular px-3 py-2.5">
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <span className="system-sm-medium text-text-primary">{label}</span>
+          {hint && <span className="text-text-tertiary system-xs-regular">{hint}</span>}
+        </div>
+        <Switch checked={value === true || value === 'true'} onChange={onChange} />
+      </div>
+    )
+  }
+  if (field.type === 'select') {
+    return (
+      <Field label={label} hint={hint}>
+        <Select
+          value={String(value ?? '')}
+          options={(field.choices ?? []).map((choice) => ({
+            value: String(choice.value),
+            label: choice.label || String(choice.value),
+          }))}
+          onChange={onChange}
+        />
+      </Field>
+    )
+  }
+  return (
+    <Field label={label} hint={hint}>
+      <Input
+        value={String(value ?? '')}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </Field>
+  )
+}
 
 export function NumberInput({
   value,

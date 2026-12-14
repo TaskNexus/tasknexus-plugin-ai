@@ -66,24 +66,162 @@ const passthrough = (name: string) => {
   return Component
 }
 
-export const Alert = passthrough('Alert')
+export const Alert = ({ title, children }: { title?: React.ReactNode; children?: React.ReactNode }) =>
+  React.createElement('div', { role: 'alert' }, title, children)
 export const Badge = passthrough('Badge')
-export const Button = passthrough('Button')
-export const Drawer = passthrough('Drawer')
-export const EmptyState = passthrough('EmptyState')
-export const Field = passthrough('Field')
-export const FieldGroup = passthrough('FieldGroup')
-export const IconButton = passthrough('IconButton')
-export const Input = passthrough('Input')
+export const Button = ({
+  children,
+  onClick,
+  disabled,
+}: {
+  children?: React.ReactNode
+  onClick?: () => void
+  disabled?: boolean
+}) => React.createElement('button', { type: 'button', onClick, disabled }, children)
+export const Dialog = ({
+  open,
+  title,
+  description,
+  children,
+  footer,
+}: {
+  open?: boolean
+  title?: React.ReactNode
+  description?: React.ReactNode
+  children?: React.ReactNode
+  footer?: React.ReactNode
+}) =>
+  open
+    ? React.createElement('div', { role: 'dialog' }, title, description, children, footer)
+    : null
+export const Drawer = ({
+  open,
+  title,
+  description,
+  actions,
+  children,
+  footer,
+}: {
+  open?: boolean
+  title?: React.ReactNode
+  description?: React.ReactNode
+  actions?: React.ReactNode
+  children?: React.ReactNode
+  footer?: React.ReactNode
+}) =>
+  open
+    ? React.createElement('div', { 'data-testid': 'drawer' }, title, description, actions, children, footer)
+    : null
+export const EmptyState = ({
+  title,
+  description,
+  action,
+}: {
+  title?: React.ReactNode
+  description?: React.ReactNode
+  action?: React.ReactNode
+}) => React.createElement('div', null, title, description, action)
+export const Field = ({ label, children, error }: { label?: React.ReactNode; children?: React.ReactNode; error?: React.ReactNode }) =>
+  React.createElement('div', null, label, children, error)
+export const FieldGroup = ({ title, children }: { title?: React.ReactNode; children?: React.ReactNode }) =>
+  React.createElement('div', null, title, children)
+export const IconButton = ({ label, onClick, disabled }: { label?: string; onClick?: () => void; disabled?: boolean }) =>
+  React.createElement('button', { type: 'button', 'aria-label': label, onClick, disabled })
+export const Input = ({ invalid: _invalid, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean }) =>
+  React.createElement('input', props)
+export const SearchInput = ({
+  value,
+  placeholder,
+  onChange,
+}: {
+  value?: string
+  placeholder?: string
+  onChange?: (value: string) => void
+}) =>
+  React.createElement('input', {
+    value: value ?? '',
+    placeholder,
+    onChange: (event: React.ChangeEvent<HTMLInputElement>) => onChange?.(event.target.value),
+  })
 export const Loading = passthrough('Loading')
 export const MultiSelect = passthrough('MultiSelect')
 export const Panel = passthrough('Panel')
-export const SaveBar = passthrough('SaveBar')
+export const SaveBar = ({ dirty, label, onSave }: { dirty?: boolean; label?: string; onSave?: () => void }) =>
+  dirty ? React.createElement('button', { type: 'button', onClick: onSave }, label) : null
 export const SecretField = passthrough('SecretField')
-export const Select = passthrough('Select')
+export const Select = ({
+  value,
+  options = [],
+  onChange,
+}: {
+  value?: string | null
+  options?: Array<{ value: string; label: string }>
+  onChange?: (value: string) => void
+}) =>
+  React.createElement(
+    'select',
+    {
+      value: value ?? '',
+      onChange: (event: React.ChangeEvent<HTMLSelectElement>) => onChange?.(event.target.value),
+    },
+    options.map((option) =>
+      React.createElement('option', { key: option.value, value: option.value }, option.label),
+    ),
+  )
+export const SegmentedControl = ({
+  options = [],
+  onChange,
+}: {
+  options?: Array<{ value: string; label: React.ReactNode }>
+  onChange?: (value: string) => void
+}) =>
+  React.createElement(
+    'div',
+    { role: 'radiogroup' },
+    options.map((option) =>
+      React.createElement(
+        'button',
+        { key: option.value, type: 'button', role: 'radio', onClick: () => onChange?.(option.value) },
+        option.label,
+      ),
+    ),
+  )
+export const Tabs = ({
+  items = [],
+  onChange,
+}: {
+  items?: Array<{ value: string; label: React.ReactNode; badge?: React.ReactNode }>
+  onChange?: (value: string) => void
+}) =>
+  React.createElement(
+    'div',
+    { role: 'tablist' },
+    items.map((item) =>
+      React.createElement(
+        'button',
+        { key: item.value, type: 'button', role: 'tab', onClick: () => onChange?.(item.value) },
+        item.label,
+        item.badge,
+      ),
+    ),
+  )
 export const Skeleton = passthrough('Skeleton')
 export const Spinner = passthrough('Spinner')
 export const StatusDot = passthrough('StatusDot')
-export const Switch = passthrough('Switch')
-export const Textarea = passthrough('Textarea')
+export const Switch = ({
+  checked,
+  label,
+  onChange,
+}: {
+  checked?: boolean
+  label?: React.ReactNode
+  onChange?: (next: boolean) => void
+}) =>
+  React.createElement(
+    'button',
+    { type: 'button', role: 'switch', 'aria-checked': checked, onClick: () => onChange?.(!checked) },
+    label,
+  )
+export const Textarea = (props: React.TextareaHTMLAttributes<HTMLTextAreaElement>) =>
+  React.createElement('textarea', props)
 export const Tooltip = passthrough('Tooltip')

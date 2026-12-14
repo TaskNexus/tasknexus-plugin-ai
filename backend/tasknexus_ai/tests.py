@@ -191,7 +191,11 @@ class AiTestMixin:
             }
         )
         self.transport = FakeTransport()
-        for target in ("tasknexus_ai.services.executor.get_transport", "tasknexus_ai.services.runtime.get_transport"):
+        for target in (
+            "tasknexus_ai.services.executor.get_transport",
+            "tasknexus_ai.services.runtime.get_transport",
+            "tasknexus_ai.services.auth_service.get_transport",
+        ):
             patcher = patch(target, return_value=self.transport)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1433,3 +1437,173 @@ class RelayCallerControlAndDecouplingTests(AiTestMixin, APITestCase):
         self.assertNotIn("_cleanup_handlers", serialized_run["caller_meta"])
         self.assertNotIn("_prompt_prefix", serialized_run["caller_meta"])
         self.assertNotIn("_citations", serialized_run["caller_meta"])
+
+    def test_runner_health_and_browser_auth_lifecycle(self):
+        class OAuthFakeProvider(FakeProvider):
+            def get_metadata(self):
+                meta = super().get_metadata()
+                meta["provider"] = "oauth_fake"
+                meta["auth"] = {
+                    "modes": ["browser_oauth", "api_key"],
+                    "default_mode": "browser_oauth",
+                    "browser_login": {
+                        "supported": True,
+                        "flow": "browser_code",
+                        "label": "OAuth 浏览器登录",
+                        "supports_status": True,
+                        "supports_logout": True,
+                    },
+                }
+                return meta
+
+            def build_auth_login_command(self, executable, login_options=None):
+                return {"argv": [executable, "login", "--no-browser"], "use_pty": True, "flow": "browser_code"}
+
+            def parse_auth_output(self, output):
+                return {
+                    "auth_url": "https://accounts.example.com/oauth?id=1",
+                    "needs_input": "Enter code:" in output,
+                    "input_prompt": "请输入授权码",
+                }
+
+            def build_auth_status_command(self, executable):
+                return [executable, "login", "--status"]
+
+            def parse_auth_status(self, return_code, stdout, stderr):
+                return {
+                    "logged_in": return_code == 0,
+                    "auth_method": "browser_oauth" if return_code == 0 else "none",
+                    "account": "alice@example.com" if return_code == 0 else "",
+                    "detail": stdout.strip(),
+                }
+
+            def build_auth_logout_command(self, executable):
+                return [executable, "logout"]
+
+        oauth_provider = OAuthFakeProvider()
+        register_service("ai.provider.oauth_fake", oauth_provider)
+        self.addCleanup(unregister_service, "ai.provider.oauth_fake")
+
+        self.save_global(
+            {
+                "execution": {
+                    "mode": "remote_runner",
+                    "runner_url": "http://runner:8790",
+                    "runner_token": "tok",
+                    "runners": {
+                        "vpn": {"label": "VPN 出口", "url": "http://runner-vpn:8790", "vpn": True},
+                    },
+                },
+                "agents": [
+                    {
+                        "id": "oauth-agent",
+                        "name": "OAuth Agent",
+                        "provider": "oauth_fake",
+                        "runner": "vpn",
+                    }
+                ],
+            }
+        )
+
+        providers_resp = self.client.get("/api/ai/providers/", **self._jwt_headers(self.owner))
+        self.assertEqual(providers_resp.status_code, 200)
+        oauth_meta = next(item for item in providers_resp.json() if item["provider"] == "oauth_fake")
+        self.assertTrue(oauth_meta["auth"]["browser_login"]["supported"])
+        self.assertEqual(oauth_meta["auth"]["browser_login"]["flow"], "browser_code")
+
+        forbidden_resp = self.client.post("/api/ai/runners/health/", {"runner": ""}, format="json", **self._jwt_headers(self.dev))
+        self.assertEqual(forbidden_resp.status_code, 403)
+
+        class AuthFakeTransport(FakeTransport):
+            def __init__(self):
+                super().__init__()
+                self.session_output = "Open https://accounts.example.com/oauth?id=1\nEnter code: "
+                self.session_status = "running"
+                self.received_inputs = []
+                self.cancelled_sessions = []
+
+            def health(self):
+                return {"status": "ok", "version": "2.0.0", "active_runs": 1, "max_concurrency": 4}
+
+            def start_auth_session(self, **kwargs):
+                return {"session_id": kwargs["session_id"], "status": "running", "pid": 42}
+
+            def poll_auth_session(self, session_id, *, offset=0):
+                chunk = self.session_output[offset:]
+                return {
+                    "session_id": session_id,
+                    "status": self.session_status,
+                    "output_chunk": chunk,
+                    "next_offset": len(self.session_output),
+                    "return_code": 0 if self.session_status == "succeeded" else None,
+                    "error": "",
+                }
+
+            def send_auth_input(self, session_id, *, data):
+                self.received_inputs.append(data)
+                self.session_output += "\nSigned in!\n"
+                self.session_status = "succeeded"
+                return {"ok": True}
+
+            def cancel_auth_session(self, session_id):
+                self.cancelled_sessions.append(session_id)
+                return True
+
+        auth_transport = AuthFakeTransport()
+        with patch("tasknexus_ai.services.auth_service.get_transport", return_value=auth_transport):
+            health_resp = self.client.post("/api/ai/runners/health/", {"runner": ""}, format="json", **self._jwt_headers(self.owner))
+            self.assertEqual(health_resp.status_code, 200)
+            self.assertTrue(health_resp.json()["ok"])
+            self.assertEqual(health_resp.json()["active_runs"], 1)
+
+            status_resp = self.client.post(
+                "/api/ai/agents/auth/status/",
+                {"agent_id": "oauth-agent"},
+                format="json",
+                **self._jwt_headers(self.owner),
+            )
+            self.assertEqual(status_resp.status_code, 200)
+            self.assertTrue(status_resp.json()["cli_login"]["logged_in"])
+            self.assertEqual(status_resp.json()["cli_login"]["account"], "alice@example.com")
+
+            start_resp = self.client.post(
+                "/api/ai/agents/auth/login/start/",
+                {"agent_id": "oauth-agent"},
+                format="json",
+                **self._jwt_headers(self.owner),
+            )
+            self.assertEqual(start_resp.status_code, 200, start_resp.json())
+            session_id = start_resp.json()["session_id"]
+
+            poll1 = self.client.get(f"/api/ai/agents/auth/login/{session_id}/?offset=0", **self._jwt_headers(self.owner))
+            self.assertEqual(poll1.status_code, 200)
+            p1 = poll1.json()
+            self.assertEqual(p1["auth_url"], "https://accounts.example.com/oauth?id=1")
+            self.assertTrue(p1["needs_input"])
+
+            inp = self.client.post(
+                f"/api/ai/agents/auth/login/{session_id}/input/",
+                {"data": "auth-code-999\n"},
+                format="json",
+                **self._jwt_headers(self.owner),
+            )
+            self.assertEqual(inp.status_code, 200)
+            self.assertEqual(auth_transport.received_inputs, ["auth-code-999\n"])
+
+            poll2 = self.client.get(
+                f"/api/ai/agents/auth/login/{session_id}/?offset={p1['next_offset']}",
+                **self._jwt_headers(self.owner),
+            )
+            self.assertEqual(poll2.status_code, 200)
+            p2 = poll2.json()
+            self.assertEqual(p2["status"], "succeeded")
+            self.assertTrue(p2["auth_status"]["cli_login"]["logged_in"])
+
+            logout_resp = self.client.post(
+                "/api/ai/agents/auth/logout/",
+                {"agent_id": "oauth-agent"},
+                format="json",
+                **self._jwt_headers(self.owner),
+            )
+            self.assertEqual(logout_resp.status_code, 200)
+            self.assertTrue(logout_resp.json()["ok"])

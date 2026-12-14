@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import errno
 import hmac
 import json
 import logging
@@ -21,6 +22,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -29,7 +31,16 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+
+if os.name == "posix":
+    import fcntl
+    import pty
+    import termios
+else:
+    fcntl = None
+    pty = None
+    termios = None
 
 VERSION = "2.0.0"
 LOGGER = logging.getLogger("tasknexus_runner")
@@ -94,6 +105,10 @@ FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_")
 ENV_KEY_PATTERN = re.compile(r"[A-Z_][A-Z0-9_]*")
 RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 CANCEL_PATH_PATTERN = re.compile(r"/runs/([^/]+)/cancel")
+AUTH_SESSION_PATH_PATTERN = re.compile(r"/auth/sessions/([^/]+)")
+AUTH_SESSION_INPUT_PATH_PATTERN = re.compile(r"/auth/sessions/([^/]+)/input")
+AUTH_SESSION_CANCEL_PATH_PATTERN = re.compile(r"/auth/sessions/([^/]+)/cancel")
+AUTH_FORBIDDEN_ENV_KEYS = frozenset({"BROWSER"})
 
 MAX_LINE_BYTES = 4 * 1024 * 1024
 STDERR_TAIL_BYTES = 16 * 1024
@@ -101,6 +116,14 @@ KILL_GRACE_SECONDS = 5.0
 CHECK_DEFAULT_TIMEOUT_SECONDS = 20
 CHECK_MAX_TIMEOUT_SECONDS = 120
 CHECK_OUTPUT_LIMIT = 64 * 1024
+AUTH_SESSION_MAX_CONCURRENCY = 8
+AUTH_SESSION_DEFAULT_TIMEOUT_SECONDS = 300
+AUTH_SESSION_MAX_TIMEOUT_SECONDS = 600
+AUTH_SESSION_RETENTION_SECONDS = 120.0
+AUTH_SESSION_MAX_OUTPUT_CHARS = 256 * 1024
+AUTH_SESSION_MAX_INPUT_BYTES = 4 * 1024
+AUTH_PTY_ROWS = 40
+AUTH_PTY_COLS = 240
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_ARGV_ITEMS = 1024
 MAX_TEMP_FILES = 32
@@ -491,13 +514,42 @@ def build_child_env(config: RunnerConfig, home: str, cwd: str, extra: dict) -> d
     return env
 
 
+def validate_auth_env(value) -> dict:
+    result = validate_env(value)
+    for key in result:
+        if key in AUTH_FORBIDDEN_ENV_KEYS:
+            raise RequestError(400, f"认证会话禁止设置环境变量：{key}")
+    return result
+
+
+def build_auth_child_env(config: RunnerConfig, home: str, extra: dict) -> dict:
+    env = {
+        "PATH": config.path,
+        "HOME": home,
+        "USER": "agent",
+        "LOGNAME": "agent",
+        "SHELL": config.shell,
+        "TMPDIR": home,
+        "TMP": home,
+        "TEMP": home,
+        "LANG": "C.UTF-8",
+        "TERM": "xterm-256color",
+        "NO_COLOR": "1",
+        "NO_OPEN_BROWSER": "1",
+        "NO_BROWSER": "true",
+        "BROWSER": "/bin/true",
+    }
+    env.update(extra)
+    return env
+
+
 def _is_within_directory(candidate: str, root: str) -> bool:
     candidate_real = os.path.realpath(candidate)
     root_real = os.path.realpath(root)
     return candidate_real == root_real or candidate_real.startswith(root_real.rstrip("/") + "/")
 
 
-def build_landlock_policy(config: RunnerConfig, home: str, cwd: str, executable: str):
+def build_landlock_policy(config: RunnerConfig, home: str, cwd: str, executable: str, extra_rw_files: tuple = ()):
     if not config.enable_path_isolation:
         return None
     ro_dirs = list(DEFAULT_LANDLOCK_RO_PATHS)
@@ -507,10 +559,11 @@ def build_landlock_policy(config: RunnerConfig, home: str, cwd: str, executable:
         if parent_dir and not _is_within_directory(parent_dir, RUNNER_DIR):
             ro_dirs.append(parent_dir)
     rw_dirs = [home, cwd, *config.landlock_rw_paths]
+    rw_files = [*DEFAULT_LANDLOCK_RW_FILES, *extra_rw_files]
     return {
         "ro_dirs": ro_dirs,
         "rw_dirs": rw_dirs,
-        "rw_files": list(DEFAULT_LANDLOCK_RW_FILES),
+        "rw_files": rw_files,
     }
 
 
@@ -794,6 +847,383 @@ class RunRegistry:
             record.stop("shutdown")
 
 
+def _attach_controlling_tty() -> None:
+    try:
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    except OSError:
+        pass
+
+
+class AuthSession:
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        argv: list,
+        executable: str,
+        home: str,
+        env: dict,
+        timeout_seconds: float,
+        use_pty: bool,
+        run_as,
+        config: RunnerConfig,
+    ):
+        self.session_id = session_id
+        self.argv = argv
+        self.executable = executable
+        self.home = home
+        self.env = env
+        self.timeout_seconds = timeout_seconds
+        self.use_pty = use_pty
+        self.run_as = run_as
+        self.config = config
+        self.proc = None
+        self.master_fd: int | None = None
+        self.status = "running"
+        self.return_code: int | None = None
+        self.error = ""
+        self.stop_reason: str | None = None
+        self.started_at = time.monotonic()
+        self.finished_at: float | None = None
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._output = ""
+        self._base_offset = 0
+
+    def start(self) -> int:
+        slave_fd = None
+        extra_rw_files: tuple = ()
+        if self.use_pty:
+            master_fd, slave_fd = pty.openpty()
+            self.master_fd = master_fd
+            try:
+                slave_name = os.ttyname(slave_fd)
+                if self.run_as is not None:
+                    os.chown(slave_name, self.run_as[0], self.run_as[1])
+                os.chmod(slave_name, 0o600)
+                winsize = struct.pack("HHHH", AUTH_PTY_ROWS, AUTH_PTY_COLS, 0, 0)
+                fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
+                extra_rw_files = (slave_name,)
+            except OSError:
+                os.close(slave_fd)
+                os.close(master_fd)
+                self.master_fd = None
+                raise
+
+        landlock_policy = build_landlock_policy(self.config, self.home, self.home, self.executable, extra_rw_files)
+        if landlock_policy is not None:
+            child_env = dict(self.env)
+            child_env[LANDLOCK_CONFIG_ENV] = json.dumps(
+                landlock_policy,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            exec_executable = sys.executable
+            exec_argv = [sys.executable, LANDLOCK_EXEC_PATH, self.executable, *self.argv]
+        else:
+            child_env = self.env
+            exec_executable = self.executable
+            exec_argv = self.argv
+
+        kwargs: dict = {
+            "executable": exec_executable,
+            "cwd": self.home,
+            "env": child_env,
+            "start_new_session": True,
+            "close_fds": True,
+        }
+        if self.use_pty:
+            kwargs["stdin"] = slave_fd
+            kwargs["stdout"] = slave_fd
+            kwargs["stderr"] = slave_fd
+            if landlock_policy is None:
+                kwargs["preexec_fn"] = _attach_controlling_tty
+        else:
+            kwargs["stdin"] = subprocess.PIPE
+            kwargs["stdout"] = subprocess.PIPE
+            kwargs["stderr"] = subprocess.STDOUT
+        if self.run_as is not None:
+            kwargs.update(user=self.run_as[0], group=self.run_as[1], extra_groups=[])
+
+        try:
+            self.proc = subprocess.Popen(exec_argv, **kwargs)
+        except Exception:
+            if slave_fd is not None:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+            if self.master_fd is not None:
+                try:
+                    os.close(self.master_fd)
+                except OSError:
+                    pass
+                self.master_fd = None
+            raise
+        if slave_fd is not None:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+        threading.Thread(target=self._run_loop, daemon=True, name=f"auth-{self.session_id}").start()
+        return self.proc.pid
+
+    def _append_output(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        text = chunk.decode("utf-8", "replace")
+        with self._lock:
+            self._output += text
+            overflow = len(self._output) - AUTH_SESSION_MAX_OUTPUT_CHARS
+            if overflow > 0:
+                self._output = self._output[overflow:]
+                self._base_offset += overflow
+
+    def _read_fd(self) -> int | None:
+        if self.use_pty:
+            return self.master_fd
+        if self.proc is not None and self.proc.stdout is not None:
+            return self.proc.stdout.fileno()
+        return None
+
+    def _signal_group(self, sig) -> None:
+        if self.proc is None:
+            return
+        try:
+            os.killpg(self.proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def _kill_sequence(self) -> None:
+        self._signal_group(signal.SIGTERM)
+        deadline = time.monotonic() + self.config.kill_grace_seconds
+        while time.monotonic() < deadline:
+            if self.proc is None or self.proc.poll() is not None:
+                return
+            time.sleep(0.05)
+        if self.proc is not None and self.proc.poll() is None:
+            self._signal_group(signal.SIGKILL)
+
+    def terminate(self, reason: str) -> bool:
+        with self._lock:
+            if self.status != "running" or self.stop_reason is not None:
+                return False
+            self.stop_reason = reason
+        threading.Thread(target=self._kill_sequence, daemon=True, name=f"auth-kill-{self.session_id}").start()
+        return True
+
+    def write_input(self, text: str) -> None:
+        with self._lock:
+            if self.status != "running":
+                raise RequestError(409, "登录会话已结束，无法发送输入")
+        encoded = text.encode("utf-8")
+        if len(encoded) > AUTH_SESSION_MAX_INPUT_BYTES:
+            raise RequestError(400, f"输入内容不能超过 {AUTH_SESSION_MAX_INPUT_BYTES} 字节")
+        with self._write_lock:
+            if self.use_pty:
+                fd = self.master_fd
+                if fd is None:
+                    raise RequestError(409, "登录会话终端已关闭")
+                view = memoryview(encoded)
+                written = 0
+                while written < len(encoded):
+                    try:
+                        count = os.write(fd, view[written:])
+                    except OSError as exc:
+                        raise RequestError(409, f"写入登录会话失败：{exc.strerror or exc}") from None
+                    if count <= 0:
+                        raise RequestError(409, "写入登录会话失败")
+                    written += count
+            else:
+                pipe = self.proc.stdin if self.proc is not None else None
+                if pipe is None:
+                    raise RequestError(409, "登录会话输入管道已关闭")
+                try:
+                    pipe.write(encoded)
+                    pipe.flush()
+                except (OSError, ValueError) as exc:
+                    raise RequestError(409, f"写入登录会话失败：{exc}") from None
+
+    def snapshot(self, offset: int = 0) -> dict:
+        with self._lock:
+            clean_offset = max(0, offset)
+            total_end = self._base_offset + len(self._output)
+            relative = max(0, clean_offset - self._base_offset)
+            chunk = self._output[relative:]
+            return {
+                "session_id": self.session_id,
+                "status": self.status,
+                "output_chunk": chunk,
+                "next_offset": total_end,
+                "return_code": self.return_code,
+                "error": self.error,
+            }
+
+    def is_expired(self, now: float) -> bool:
+        with self._lock:
+            return self.finished_at is not None and (now - self.finished_at) >= AUTH_SESSION_RETENTION_SECONDS
+
+    def _run_loop(self) -> None:
+        deadline = self.started_at + self.timeout_seconds
+        exited_at: float | None = None
+        eof = False
+        read_fd = self._read_fd()
+        try:
+            while True:
+                now = time.monotonic()
+                if exited_at is None and self.proc.poll() is not None:
+                    exited_at = now
+                    self._signal_group(signal.SIGKILL)
+                if exited_at is not None:
+                    if eof or (now - exited_at) >= EXIT_DRAIN_SECONDS:
+                        break
+                elif now >= deadline:
+                    self.terminate("timeout")
+                if read_fd is None or eof:
+                    time.sleep(0.05)
+                    continue
+                try:
+                    readable, _, _ = select.select([read_fd], [], [], 0.1)
+                except (OSError, ValueError):
+                    eof = True
+                    continue
+                if not readable:
+                    continue
+                try:
+                    data = os.read(read_fd, 4096)
+                except OSError as exc:
+                    if exc.errno in (errno.EIO, errno.EBADF):
+                        eof = True
+                        continue
+                    eof = True
+                    continue
+                if not data:
+                    eof = True
+                    continue
+                self._append_output(data)
+        finally:
+            return_code = self.proc.poll()
+            if return_code is None:
+                try:
+                    return_code = self.proc.wait(timeout=self.config.kill_grace_seconds + 1)
+                except subprocess.TimeoutExpired:
+                    self._signal_group(signal.SIGKILL)
+                    return_code = self.proc.poll()
+            if self.master_fd is not None:
+                try:
+                    os.close(self.master_fd)
+                except OSError:
+                    pass
+                self.master_fd = None
+            if not self.use_pty and self.proc is not None:
+                for stream in (self.proc.stdin, self.proc.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+            with self._lock:
+                self.return_code = return_code if return_code is not None else -1
+                reason = self.stop_reason
+                if reason == "timeout":
+                    self.status = "timeout"
+                    self.error = f"登录超时（{self.timeout_seconds:g} 秒）"
+                elif reason in ("cancelled", "shutdown"):
+                    self.status = "cancelled"
+                    self.error = "登录已取消"
+                elif self.return_code == 0:
+                    self.status = "succeeded"
+                    self.error = ""
+                else:
+                    self.status = "failed"
+                    self.error = f"登录进程退出（退出码 {self.return_code}）"
+                self.finished_at = time.monotonic()
+
+
+class AuthSessionRegistry:
+    def __init__(self, config: RunnerConfig):
+        self._config = config
+        self._lock = threading.Lock()
+        self._sessions: dict[str, AuthSession] = {}
+        self._closing = False
+
+    def _prune_locked(self) -> None:
+        now = time.monotonic()
+        expired = [sid for sid, item in self._sessions.items() if item.is_expired(now)]
+        for sid in expired:
+            del self._sessions[sid]
+
+    def create(
+        self,
+        *,
+        session_id: str,
+        argv: list,
+        executable: str,
+        home: str,
+        env: dict,
+        timeout_seconds: float,
+        use_pty: bool,
+        run_as,
+    ) -> tuple[AuthSession, int]:
+        home_real = os.path.realpath(home)
+        with self._lock:
+            self._prune_locked()
+            if self._closing:
+                raise RequestError(503, "Runner 正在关闭")
+            if session_id in self._sessions:
+                raise RequestError(409, f"登录会话 {session_id} 已存在")
+            active_sessions = [item for item in self._sessions.values() if item.status == "running"]
+            if len(active_sessions) >= AUTH_SESSION_MAX_CONCURRENCY:
+                raise RequestError(429, f"登录会话并发已满（最多 {AUTH_SESSION_MAX_CONCURRENCY} 个）")
+            for existing in active_sessions:
+                if os.path.realpath(existing.home) == home_real:
+                    raise RequestError(409, "该 Agent 已有进行中的登录会话，请先完成或取消后再试")
+            session = AuthSession(
+                session_id=session_id,
+                argv=argv,
+                executable=executable,
+                home=home,
+                env=env,
+                timeout_seconds=timeout_seconds,
+                use_pty=use_pty,
+                run_as=run_as,
+                config=self._config,
+            )
+            self._sessions[session_id] = session
+        try:
+            pid = session.start()
+        except Exception as exc:
+            with self._lock:
+                if self._sessions.get(session_id) is session:
+                    del self._sessions[session_id]
+            message = getattr(exc, "strerror", None) or str(exc)
+            raise RequestError(500, f"启动登录进程失败：{message}") from None
+        return session, pid
+
+    def get(self, session_id: str) -> AuthSession:
+        with self._lock:
+            self._prune_locked()
+            session = self._sessions.get(session_id)
+        if session is None:
+            raise RequestError(404, "登录会话不存在或已过期")
+        return session
+
+    def cancel(self, session_id: str) -> bool:
+        with self._lock:
+            self._prune_locked()
+            session = self._sessions.get(session_id)
+        if session is None:
+            return False
+        return session.terminate("cancelled")
+
+    def close_and_stop_all(self) -> None:
+        with self._lock:
+            self._closing = True
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.terminate("shutdown")
+
+
 # --------------------------------------------------------------------------- HTTP
 
 
@@ -895,12 +1325,31 @@ class RunnerRequestHandler(BaseHTTPRequestHandler):
             elif path == "/check":
                 self._require_method(method, "POST")
                 self._handle_check()
-            else:
-                match = CANCEL_PATH_PATTERN.fullmatch(path)
-                if not match:
-                    raise RequestError(404, "接口不存在")
+            elif path == "/auth/sessions":
                 self._require_method(method, "POST")
-                self._handle_cancel(unquote(match.group(1)))
+                self._handle_auth_session_create()
+            else:
+                cancel_match = CANCEL_PATH_PATTERN.fullmatch(path)
+                if cancel_match:
+                    self._require_method(method, "POST")
+                    self._handle_cancel(unquote(cancel_match.group(1)))
+                    return
+                auth_input_match = AUTH_SESSION_INPUT_PATH_PATTERN.fullmatch(path)
+                if auth_input_match:
+                    self._require_method(method, "POST")
+                    self._handle_auth_session_input(unquote(auth_input_match.group(1)))
+                    return
+                auth_cancel_match = AUTH_SESSION_CANCEL_PATH_PATTERN.fullmatch(path)
+                if auth_cancel_match:
+                    self._require_method(method, "POST")
+                    self._handle_auth_session_cancel(unquote(auth_cancel_match.group(1)))
+                    return
+                auth_get_match = AUTH_SESSION_PATH_PATTERN.fullmatch(path)
+                if auth_get_match:
+                    self._require_method(method, "GET")
+                    self._handle_auth_session_poll(unquote(auth_get_match.group(1)))
+                    return
+                raise RequestError(404, "接口不存在")
         except RequestError as exc:
             if self._response_started:
                 LOGGER.warning("响应已开始，无法返回错误：%s", exc.message)
@@ -1134,6 +1583,59 @@ class RunnerRequestHandler(BaseHTTPRequestHandler):
         LOGGER.info("check argv0=%s return_code=%s timed_out=%s", argv[0], return_code, timed_out)
         self._send_json(200, _check_result(ok, return_code, stdout.text(), stderr.text(), error))
 
+    def _handle_auth_session_create(self) -> None:
+        server = self.server
+        config = server.config
+        body = self._read_json()
+        session_id = validate_run_id(body.get("session_id"))
+        argv = validate_argv(body.get("argv"))
+        executable = resolve_executable(argv[0], config)
+        home_root, home_parts = resolve_allowed_dir(body.get("home"), config.allowed_homes, "home", allow_root=False)
+        env = validate_auth_env(body.get("env"))
+        timeout = validate_timeout(
+            body.get("timeout_seconds"),
+            AUTH_SESSION_DEFAULT_TIMEOUT_SECONDS,
+            AUTH_SESSION_MAX_TIMEOUT_SECONDS,
+        )
+        use_pty = bool(body.get("use_pty", True))
+        home = prepare_directory(home_root, home_parts, server.run_as, private=True, label="home")
+        session, pid = server.auth_registry.create(
+            session_id=session_id,
+            argv=argv,
+            executable=executable,
+            home=home,
+            env=build_auth_child_env(config, home, env),
+            timeout_seconds=timeout,
+            use_pty=use_pty,
+            run_as=server.run_as,
+        )
+        LOGGER.info("auth session_id=%s 已启动 argv0=%s pid=%s use_pty=%s", session_id, argv[0], pid, use_pty)
+        self._send_json(200, {"session_id": session.session_id, "status": session.status, "pid": pid})
+
+    def _handle_auth_session_poll(self, session_id: str) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        raw_offset = (query.get("offset") or ["0"])[0]
+        try:
+            offset = max(0, int(raw_offset))
+        except ValueError:
+            raise RequestError(400, "offset 必须是非负整数") from None
+        session = self.server.auth_registry.get(session_id)
+        self._send_json(200, session.snapshot(offset))
+
+    def _handle_auth_session_input(self, session_id: str) -> None:
+        body = self._read_json()
+        data = body.get("data")
+        if not _is_clean_text(data):
+            raise RequestError(400, "data 必须是合法字符串（不能含 NUL）")
+        session = self.server.auth_registry.get(session_id)
+        session.write_input(data)
+        self._send_json(200, {"ok": True})
+
+    def _handle_auth_session_cancel(self, session_id: str) -> None:
+        cancelled = self.server.auth_registry.cancel(session_id)
+        LOGGER.info("auth session_id=%s 取消请求 cancelled=%s", _short(session_id, 128), cancelled)
+        self._send_json(200, {"cancelled": cancelled})
+
 
 class RunnerServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -1149,6 +1651,7 @@ class RunnerServer(ThreadingHTTPServer):
             switch_user = os.geteuid() == 0
         self.run_as = (config.run_as_uid, config.run_as_gid) if switch_user else None
         self.registry = RunRegistry(config)
+        self.auth_registry = AuthSessionRegistry(config)
         self.check_slots = threading.BoundedSemaphore(config.max_concurrency)
         for root in tuple(config.allowed_workdirs) + tuple(config.allowed_homes):
             os.makedirs(os.path.realpath(root), mode=0o755, exist_ok=True)
@@ -1158,6 +1661,7 @@ class RunnerServer(ThreadingHTTPServer):
     def shutdown_gracefully(self) -> None:
         LOGGER.info("收到退出信号，终止所有运行")
         self.registry.close_and_stop_all()
+        self.auth_registry.close_and_stop_all()
         deadline = time.monotonic() + self.config.kill_grace_seconds + 2
         while self.registry.active_count() and time.monotonic() < deadline:
             time.sleep(0.1)

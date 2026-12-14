@@ -19,6 +19,12 @@ class Provider:
     def build_list_models_command(self, executable: str) -> list[str] | None: ...
     def parse_models_output(self, stdout: str, stderr: str = "") -> list[str]: ...
     def list_models(self, request: dict) -> list[str]: ...
+    # 以下认证方法均为可选鸭子类型，支持浏览器登录的厂商按需实现
+    def build_auth_login_command(self, executable: str, login_options: dict | None = None) -> dict: ...
+    def parse_auth_output(self, output: str) -> dict: ...
+    def build_auth_status_command(self, executable: str) -> list[str] | None: ...
+    def parse_auth_status(self, return_code: int, stdout: str, stderr: str) -> dict: ...
+    def build_auth_logout_command(self, executable: str) -> list[str] | None: ...
 ```
 
 ### get_metadata()
@@ -42,6 +48,20 @@ class Provider:
     {"key": "ANTHROPIC_BASE_URL", "label": "API Base URL", "type": "url", "placeholder": "https://api.anthropic.com", "description": "..."}
   ],
   "secret_env_keys": ["ANTHROPIC_API_KEY"],
+  "auth": {
+    "modes": ["api_key", "browser_oauth"],
+    "default_mode": "api_key",
+    "browser_login": {
+      "supported": true,
+      "flow": "browser_code",
+      "label": "Anthropic 账号浏览器登录",
+      "description": "...",
+      "input_placeholder": "粘贴浏览器返回的授权码",
+      "supports_status": true,
+      "supports_logout": true,
+      "options": []
+    }
+  },
   "option_fields": [
     {
       "key": "permission_mode",
@@ -59,6 +79,7 @@ class Provider:
 ```
 
 - `type`：`bool` / `select` / `string`。
+- `auth`（可选）：声明厂商支持的认证模式（`modes` 属于 `browser_oauth` / `api_key` / `adc`；`default_mode` 为推荐默认模式）以及 `browser_login` 能力（`flow` 属于 `browser_code` / `browser_poll` / `device_code`；`options` 可声明登录前可选项，格式同 `select`/`text` 字段）。未声明 `auth` 时底座默认视为仅支持 `api_key`。
 - `scope`：`agent`（通道级，仅允许在全局配置中修改，如模型提供方路由）或 `runtime`（默认，运行期可控，全局与项目配置仅作为默认值，所有具 `agent.run` 权限的调用方可按次覆写）。
 - `supported_presets`：声明厂商支持的跨厂商标准预设（`execution_mode`: `read_only` / `workspace_edit` / `auto`；`reasoning_effort`: `low` / `medium` / `high` / `max`），底座通过 `resolve_presets(presets)` 将标准预设映射为厂商原生 `runtime` 选项。
 - 危险判定：`dangerous: true` 表示该字段取非默认值即高权限；`dangerous_values` 表示取这些值时高权限。安全底线由 Runner Linux Landlock 会话沙箱隔离兜底，前端对高权限选项做视觉提醒但不阻断调用方选择。
@@ -109,12 +130,18 @@ class TransportError(Exception): ...          # 连接失败、401、5xx 等
 class TransportBusy(TransportError): ...      # 429，并发已满
 
 class Transport:
+    def health(self) -> dict: ...
     def check(self, *, argv: list[str], home: str, env: dict[str, str], timeout_seconds: int = 20) -> dict: ...
         # -> {"ok": bool, "return_code": int | None, "stdout": str, "stderr": str, "error": str}
     def run(self, *, run_id: str, argv: list[str], stdin: str | None, cwd: str, home: str,
             env: dict[str, str], timeout_seconds: int) -> Iterator[dict]: ...
         # 逐个产出第 3 节的 Runner 事件
     def cancel(self, run_id: str) -> bool: ...
+    def start_auth_session(self, *, session_id: str, argv: list[str], home: str, env: dict[str, str],
+                           timeout_seconds: int = 300, use_pty: bool = True) -> dict: ...
+    def poll_auth_session(self, session_id: str, *, offset: int = 0) -> dict: ...
+    def send_auth_input(self, session_id: str, *, data: str) -> dict: ...
+    def cancel_auth_session(self, session_id: str) -> bool: ...
 
 def get_transport(execution_config: dict) -> Transport  # mode: remote_runner（默认）/ local
 ```
@@ -166,6 +193,15 @@ def get_transport(execution_config: dict) -> Transport  # mode: remote_runner（
 ### GET /health
 
 `{"status": "ok", "version": "2.0.0", "active_runs": 0, "max_concurrency": 4}`。
+
+### 交互式认证会话（/auth/sessions）
+
+供管理员在 Web 控制台完成浏览器 OAuth / 设备码登录，会话池独立于 `/run`，默认最大并发 8，同一 `home` 同时仅允许 1 个活跃登录会话（冲突返回 409），单会话最长 600 秒，结束后保留 120 秒供轮询读取终态。子进程在 Linux 下通过 `pty.openpty()` 启动（并对从端 PTY 路径追加 Landlock 读写权限与 `TIOCSCTTY`），环境强制注入 `NO_OPEN_BROWSER=1`、`NO_BROWSER=true`、`BROWSER=/bin/true`（禁止调用方覆写 `BROWSER`）。
+
+- `POST /auth/sessions`：请求 `{"session_id": "...", "argv": [...], "home": "/data/home/<id>", "env": {...}, "timeout_seconds": 300, "use_pty": true}`，返回 `200 {"session_id", "status": "running", "pid"}`。
+- `GET /auth/sessions/<session_id>?offset=<n>`：返回 `{"session_id", "status": "running|succeeded|failed|cancelled|timeout", "output_chunk": "...", "next_offset": 128, "return_code": null, "error": ""}`。
+- `POST /auth/sessions/<session_id>/input`：请求 `{"data": "<code>\n"}`（上限 4 KiB），写入 PTY / stdin，返回 `{"ok": true}`。
+- `POST /auth/sessions/<session_id>/cancel`：终止登录进程组并返回 `{"cancelled": true|false}`。
 
 ### Runner 安全规则
 
@@ -243,7 +279,14 @@ Run：
 | `GET /api/stream/ai/runs/<id>/events/?after=<seq>` | SSE，见下 |
 | `GET /api/ai/providers/` | `[metadata + {"enabled": true}]` |
 | `GET /api/ai/agents/?project_id=` | `[Agent]` |
-| `POST /api/ai/agents/check/` `{"agent_id","project_id"?}` | `{"ok","version","error"}`；不带 project_id 需要 `platform.plugin_manage` |
+| `POST /api/ai/agents/check/` `{"agent_id","project_id"?}` | `{"ok","version","error","runner"?,"vpn"?,"auth_status"?}`；不带 project_id 需要 `platform.plugin_manage` |
+| `POST /api/ai/runners/health/` `{"runner"?}` | 管理员检测默认或扩展 Runner 连通性与 VPN 状态（需要 `platform.plugin_manage`） |
+| `POST /api/ai/agents/auth/status/` `{"agent_id"}` | 管理员查询 Agent API Key 配置态与 Runner HOME CLI 登录态（需要 `platform.plugin_manage`） |
+| `POST /api/ai/agents/auth/logout/` `{"agent_id"}` | 管理员清理 Agent Runner HOME 中的 CLI 登录态（需要 `platform.plugin_manage`） |
+| `POST /api/ai/agents/auth/login/start/` `{"agent_id","login_options"?}` | 管理员启动交互式浏览器登录会话（需要 `platform.plugin_manage`） |
+| `GET /api/ai/agents/auth/login/<session_id>/?offset=` | 管理员轮询登录会话状态、增量输出及解析出的授权链接/设备码 |
+| `POST /api/ai/agents/auth/login/<session_id>/input/` `{"data"}` | 管理员向登录会话发送授权码或交互输入 |
+| `POST /api/ai/agents/auth/login/<session_id>/cancel/` | 管理员取消运行中的登录会话 |
 
 错误统一 `{"error": "中文说明", "code": "..."}`：400 `invalid`、403 `forbidden`、404 `not_found`、409 `session_busy`、429 `concurrency_limit`、503 `provider_unavailable`。
 

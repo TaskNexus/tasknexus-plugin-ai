@@ -25,7 +25,6 @@ import {
 import { agentIconClass } from '@/lib/provider-icons'
 import { aiApi, aiKeys, providerMap, useProviders, type ProviderMeta } from '@/service/ai'
 import { chatKeys, type AgentInfo } from '@/service/chat'
-import { OptionField } from '@/features/settings/agent-editor-card'
 import {
   credentialFieldsProblem,
   emptyOverride,
@@ -38,7 +37,7 @@ import {
   type AgentOverride,
   type AiProjectConfig,
 } from '@/features/settings/config'
-import { CredentialFieldsEditor, NumberInput } from '@/features/settings/form-controls'
+import { CredentialFieldsEditor, NumberInput, OptionField } from '@/features/settings/form-controls'
 import { PatExamples } from './pat-examples'
 
 const PLUGIN_ID = 'ai'

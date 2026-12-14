@@ -18,7 +18,7 @@ from users.authentication import PersonalAccessTokenAuthentication
 from .config_schema import get_project_default_agent_id, list_project_agents
 from .models import AgentRun, ChatSession
 from .serializers import serialize_message, serialize_run, serialize_session, serialize_sessions
-from .services import AgentRunError, registry_service, runtime_service
+from .services import AgentRunError, auth_service, registry_service, runtime_service
 from .services.runtime import CONTEXT_PROVIDER_SERVICE_PREFIX, can_chat
 
 logger = logging.getLogger("django")
@@ -261,6 +261,84 @@ class AgentModelsView(APIView):
                 options=data.get("options") if "options" in data else None,
             )
         )
+
+
+class RunnerHealthView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request):
+        data = request.data if isinstance(request.data, dict) else {}
+        return Response(auth_service.check_runner_health(request.user, str(data.get("runner") or "").strip()))
+
+
+class AgentAuthStatusView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request):
+        data = request.data if isinstance(request.data, dict) else {}
+        agent_id = str(data.get("agent_id") or "").strip()
+        if not agent_id:
+            return Response({"error": "agent_id 不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(auth_service.get_agent_auth_status(request.user, agent_id))
+
+
+class AgentAuthLogoutView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request):
+        data = request.data if isinstance(request.data, dict) else {}
+        agent_id = str(data.get("agent_id") or "").strip()
+        if not agent_id:
+            return Response({"error": "agent_id 不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(auth_service.logout_agent(request.user, agent_id))
+
+
+class AgentAuthLoginStartView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request):
+        data = request.data if isinstance(request.data, dict) else {}
+        agent_id = str(data.get("agent_id") or "").strip()
+        if not agent_id:
+            return Response({"error": "agent_id 不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
+        login_options = data.get("login_options") if isinstance(data.get("login_options"), dict) else {}
+        return Response(auth_service.start_auth_login(request.user, agent_id, login_options))
+
+
+class AgentAuthLoginPollView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def get(self, request, session_id: str):
+        raw_offset = request.query_params.get("offset") or "0"
+        try:
+            offset = max(0, int(raw_offset))
+        except (TypeError, ValueError):
+            raise AgentRunError("offset 必须是非负整数。")
+        return Response(auth_service.poll_auth_login(request.user, session_id, offset=offset))
+
+
+class AgentAuthLoginInputView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request, session_id: str):
+        data = request.data if isinstance(request.data, dict) else {}
+        if "data" not in data:
+            return Response({"error": "缺少 data 字段。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(auth_service.send_auth_login_input(request.user, session_id, data.get("data")))
+
+
+class AgentAuthLoginCancelView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request, session_id: str):
+        return Response(auth_service.cancel_auth_login(request.user, session_id))
 
 
 # ---------------------------------------------------------------------------

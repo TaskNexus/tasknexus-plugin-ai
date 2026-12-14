@@ -16,6 +16,37 @@ export type ProviderCredentialField = {
   default?: string
 }
 
+export type ProviderAuthMode = 'browser_oauth' | 'api_key' | 'adc'
+
+export type ProviderAuthFlow = 'browser_code' | 'browser_poll' | 'device_code'
+
+export type ProviderAuthLoginOption = {
+  key: string
+  label: string
+  type: 'select' | 'text'
+  placeholder?: string
+  description?: string
+  default?: string
+  choices?: ProviderOptionChoice[]
+}
+
+export type ProviderBrowserLoginMeta = {
+  supported: boolean
+  flow: ProviderAuthFlow
+  label: string
+  description: string
+  input_placeholder: string
+  supports_status: boolean
+  supports_logout: boolean
+  options: ProviderAuthLoginOption[]
+}
+
+export type ProviderAuthMeta = {
+  modes: ProviderAuthMode[]
+  default_mode: ProviderAuthMode
+  browser_login: ProviderBrowserLoginMeta
+}
+
 export type ProviderOptionScope = 'agent' | 'runtime'
 
 export type ProviderSupportedPresets = {
@@ -49,6 +80,7 @@ export type ProviderMeta = {
   suggested_models: string[]
   credential_fields?: ProviderCredentialField[]
   secret_env_keys: string[]
+  auth?: ProviderAuthMeta
   option_fields: ProviderOptionField[]
   enabled: boolean
 }
@@ -66,12 +98,80 @@ export type AgentCheckVpnInfo = {
   error?: string
 }
 
+export type AgentCliLoginStatus = {
+  supported: boolean
+  logged_in: boolean
+  auth_method: string
+  account: string
+  detail: string
+  error: string
+}
+
+export type AgentAuthStatusResult = {
+  agent_id?: string
+  home_dir?: string
+  api_key_configured: boolean
+  adc_enabled: boolean
+  cli_login: AgentCliLoginStatus
+  runner?: AgentCheckRunnerInfo
+  vpn?: AgentCheckVpnInfo
+}
+
 export type AgentCheckResult = {
   ok: boolean
   version: string
   error: string
   runner?: AgentCheckRunnerInfo
   vpn?: AgentCheckVpnInfo
+  auth_status?: AgentAuthStatusResult
+}
+
+export type RunnerHealthResult = {
+  ok: boolean
+  runner: AgentCheckRunnerInfo
+  status: string
+  version: string
+  active_runs: number
+  max_concurrency: number
+  latency_ms: number | null
+  vpn?: AgentCheckVpnInfo
+  error: string
+}
+
+export type AgentAuthLogoutResult = {
+  ok: boolean
+  message: string
+  error: string
+}
+
+export type AuthLoginSessionStatus = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'timeout'
+
+export type AuthLoginStartResponse = {
+  session_id: string
+  agent_id: string
+  provider: string
+  flow: ProviderAuthFlow
+  status: AuthLoginSessionStatus
+  home_dir: string
+  runner: AgentCheckRunnerInfo
+  vpn?: AgentCheckVpnInfo
+}
+
+export type AuthLoginPollResponse = {
+  session_id: string
+  agent_id: string
+  flow: ProviderAuthFlow
+  status: AuthLoginSessionStatus
+  return_code: number | null
+  error: string
+  output_chunk: string
+  next_offset: number
+  auth_url: string
+  user_code: string
+  needs_input: boolean
+  input_prompt: string
+  hint: string
+  auth_status?: AgentAuthStatusResult
 }
 
 export type AgentModelsSource = 'cli' | 'api' | 'unsupported' | 'none'
@@ -107,6 +207,7 @@ export const aiKeys = {
       agentId,
       projectId === undefined || projectId === null ? 'global' : String(projectId),
     ] as const,
+  authStatus: (agentId: string) => [...aiKeys.all, 'auth-status', agentId] as const,
 }
 
 export const aiApi = {
@@ -123,6 +224,28 @@ export const aiApi = {
     http.post<AgentCheckResult>('/api/ai/agents/check/', payload).then((response) => response.data),
   listAgentModels: (payload: AgentModelsRequest) =>
     http.post<AgentModelsResult>('/api/ai/agents/models/', payload).then((response) => response.data),
+  checkRunnerHealth: (payload: { runner?: string }) =>
+    http.post<RunnerHealthResult>('/api/ai/runners/health/', payload).then((response) => response.data),
+  getAgentAuthStatus: (payload: { agent_id: string }) =>
+    http.post<AgentAuthStatusResult>('/api/ai/agents/auth/status/', payload).then((response) => response.data),
+  logoutAgent: (payload: { agent_id: string }) =>
+    http.post<AgentAuthLogoutResult>('/api/ai/agents/auth/logout/', payload).then((response) => response.data),
+  startAgentAuthLogin: (payload: { agent_id: string; login_options?: Record<string, string> }) =>
+    http.post<AuthLoginStartResponse>('/api/ai/agents/auth/login/start/', payload).then((response) => response.data),
+  pollAgentAuthLogin: (sessionId: string, offset = 0) =>
+    http
+      .get<AuthLoginPollResponse>(`/api/ai/agents/auth/login/${encodeURIComponent(sessionId)}/`, {
+        params: { offset },
+      })
+      .then((response) => response.data),
+  sendAgentAuthLoginInput: (sessionId: string, data: string) =>
+    http
+      .post<{ ok: boolean }>(`/api/ai/agents/auth/login/${encodeURIComponent(sessionId)}/input/`, { data })
+      .then((response) => response.data),
+  cancelAgentAuthLogin: (sessionId: string) =>
+    http
+      .post<{ cancelled: boolean }>(`/api/ai/agents/auth/login/${encodeURIComponent(sessionId)}/cancel/`, {})
+      .then((response) => response.data),
 }
 
 export function useProviders() {

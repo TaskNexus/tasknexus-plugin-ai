@@ -297,6 +297,10 @@ class AgentRegistryService:
         }
         if vpn_info is not None:
             response_data["vpn"] = vpn_info
+        if is_global_check and response_data["ok"] and callable(getattr(agent.provider, "build_auth_status_command", None)):
+            from .auth_service import probe_agent_auth_status
+
+            response_data["auth_status"] = probe_agent_auth_status(agent, execution)
         return response_data
 
     def list_agent_models(

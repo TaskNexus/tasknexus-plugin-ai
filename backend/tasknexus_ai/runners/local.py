@@ -39,6 +39,12 @@ LOCAL_MAX_CONCURRENCY = 2
 DEFAULT_RUN_TIMEOUT_SECONDS = 7200
 EXIT_DRAIN_SECONDS = 2.0
 CHECK_OUTPUT_LIMIT = 64 * 1024
+LOCAL_AUTH_MAX_CONCURRENCY = 4
+LOCAL_AUTH_DEFAULT_TIMEOUT_SECONDS = 300
+LOCAL_AUTH_MAX_TIMEOUT_SECONDS = 600
+LOCAL_AUTH_RETENTION_SECONDS = 120.0
+LOCAL_AUTH_MAX_OUTPUT_CHARS = 256 * 1024
+LOCAL_AUTH_MAX_INPUT_BYTES = 4 * 1024
 
 _POSIX = os.name == "posix"
 _SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
@@ -46,6 +52,8 @@ _WINDOWS_ENV_KEYS = ("SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR"
 
 _registry_lock = threading.Lock()
 _active_runs: dict = {}
+_auth_lock = threading.Lock()
+_auth_sessions: dict = {}
 
 
 def _read_line(stream, limit: int):
@@ -222,6 +230,172 @@ class _LocalProcess:
         return self.proc is not None and self.proc.poll() is None
 
 
+class _LocalAuthSession:
+    def __init__(self, *, session_id: str, argv: list[str], executable: str, home: str, env: dict[str, str], timeout_seconds: float, kill_grace_seconds: float):
+        self.session_id = session_id
+        self.argv = argv
+        self.executable = executable
+        self.home = home
+        self.env = env
+        self.timeout_seconds = timeout_seconds
+        self.kill_grace_seconds = kill_grace_seconds
+        self.proc = None
+        self.status = "running"
+        self.return_code: int | None = None
+        self.error = ""
+        self.stop_reason: str | None = None
+        self.started_at = time.monotonic()
+        self.finished_at: float | None = None
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._output = ""
+        self._base_offset = 0
+
+    def start(self) -> int:
+        kwargs: dict = {
+            "executable": self.executable,
+            "cwd": self.home,
+            "env": self.env,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+        }
+        if _POSIX:
+            kwargs["start_new_session"] = True
+        else:
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        self.proc = subprocess.Popen(self.argv, **kwargs)
+        threading.Thread(target=self._pump_output, daemon=True).start()
+        threading.Thread(target=self._watch_process, daemon=True).start()
+        return self.proc.pid
+
+    def _pump_output(self) -> None:
+        stream = self.proc.stdout
+        fd = stream.fileno()
+        try:
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", "replace")
+                with self._lock:
+                    self._output += text
+                    overflow = len(self._output) - LOCAL_AUTH_MAX_OUTPUT_CHARS
+                    if overflow > 0:
+                        self._output = self._output[overflow:]
+                        self._base_offset += overflow
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+    def _signal(self, sig) -> None:
+        proc = self.proc
+        if proc is None:
+            return
+        try:
+            if _POSIX:
+                os.killpg(proc.pid, sig)
+            elif sig == _SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    def _kill_sequence(self) -> None:
+        self._signal(signal.SIGTERM)
+        deadline = time.monotonic() + self.kill_grace_seconds
+        while time.monotonic() < deadline:
+            if self.proc is None or self.proc.poll() is not None:
+                return
+            time.sleep(0.05)
+        if self.proc is not None and self.proc.poll() is None:
+            self._signal(_SIGKILL)
+
+    def terminate(self, reason: str) -> bool:
+        with self._lock:
+            if self.status != "running" or self.stop_reason is not None:
+                return False
+            self.stop_reason = reason
+        threading.Thread(target=self._kill_sequence, daemon=True).start()
+        return True
+
+    def _watch_process(self) -> None:
+        deadline = self.started_at + self.timeout_seconds
+        while self.proc.poll() is None:
+            if time.monotonic() >= deadline:
+                self.terminate("timeout")
+                break
+            time.sleep(0.1)
+        return_code = self.proc.poll()
+        if return_code is None:
+            try:
+                return_code = self.proc.wait(timeout=self.kill_grace_seconds + 1)
+            except subprocess.TimeoutExpired:
+                self._signal(_SIGKILL)
+                return_code = self.proc.poll()
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+        with self._lock:
+            self.return_code = return_code if return_code is not None else -1
+            if self.stop_reason == "timeout":
+                self.status = "timeout"
+                self.error = f"登录超时（{self.timeout_seconds:g} 秒）"
+            elif self.stop_reason in ("cancelled", "shutdown"):
+                self.status = "cancelled"
+                self.error = "登录已取消"
+            elif self.return_code == 0:
+                self.status = "succeeded"
+                self.error = ""
+            else:
+                self.status = "failed"
+                self.error = f"登录进程退出（退出码 {self.return_code}）"
+            self.finished_at = time.monotonic()
+
+    def write_input(self, data: str) -> None:
+        with self._lock:
+            if self.status != "running":
+                raise TransportError("登录会话已结束，无法发送输入", status_code=409)
+        encoded = data.encode("utf-8")
+        if len(encoded) > LOCAL_AUTH_MAX_INPUT_BYTES:
+            raise TransportError(f"输入内容不能超过 {LOCAL_AUTH_MAX_INPUT_BYTES} 字节", status_code=400)
+        with self._write_lock:
+            pipe = self.proc.stdin if self.proc is not None else None
+            if pipe is None:
+                raise TransportError("登录会话输入管道已关闭", status_code=409)
+            try:
+                pipe.write(encoded)
+                pipe.flush()
+            except (OSError, ValueError) as exc:
+                raise TransportError(f"写入登录会话失败：{exc}", status_code=409) from exc
+
+    def snapshot(self, offset: int = 0) -> dict:
+        with self._lock:
+            clean_offset = max(0, int(offset or 0))
+            total_end = self._base_offset + len(self._output)
+            relative = max(0, clean_offset - self._base_offset)
+            chunk = self._output[relative:]
+            return {
+                "session_id": self.session_id,
+                "status": self.status,
+                "output_chunk": chunk,
+                "next_offset": total_end,
+                "return_code": self.return_code,
+                "error": self.error,
+            }
+
+    def is_expired(self, now: float) -> bool:
+        with self._lock:
+            return self.finished_at is not None and (now - self.finished_at) >= LOCAL_AUTH_RETENTION_SECONDS
+
+
 def _validate_timeout(value, default: float) -> float:
     if value is None:
         return float(default)
@@ -257,6 +431,100 @@ class LocalTransport(Transport):
         self.max_concurrency = max_concurrency
 
     # ------------------------------------------------------------------ 公共接口
+
+    def health(self) -> dict:
+        with _registry_lock:
+            active = len(_active_runs)
+        return {
+            "status": "ok",
+            "version": "local",
+            "active_runs": active,
+            "max_concurrency": self.max_concurrency,
+        }
+
+    def start_auth_session(
+        self,
+        *,
+        session_id: str,
+        argv: list[str],
+        home: str,
+        env: dict[str, str],
+        timeout_seconds: int = LOCAL_AUTH_DEFAULT_TIMEOUT_SECONDS,
+        use_pty: bool = True,
+    ) -> dict:
+        session_key = str(session_id).strip()
+        if not session_key:
+            raise TransportError("session_id 不能为空", status_code=400)
+        argv = validate_argv(argv)
+        clean_env = validate_env(env)
+        if "BROWSER" in clean_env:
+            raise TransportError("认证会话禁止设置环境变量：BROWSER", status_code=400)
+        home = _validate_dir(home, "home")
+        timeout = min(_validate_timeout(timeout_seconds, LOCAL_AUTH_DEFAULT_TIMEOUT_SECONDS), float(LOCAL_AUTH_MAX_TIMEOUT_SECONDS))
+        executable = self._resolve_executable(argv[0])
+        if executable is None:
+            raise TransportError(f"找不到可执行文件：{argv[0]}", status_code=400)
+        self._prepare_dirs(home, home)
+        auth_env = self._build_env(home, clean_env)
+        auth_env["NO_OPEN_BROWSER"] = "1"
+        auth_env["NO_BROWSER"] = "true"
+        if _POSIX:
+            auth_env["BROWSER"] = "/bin/true"
+            auth_env["TERM"] = "xterm-256color"
+        home_real = os.path.realpath(home)
+        with _auth_lock:
+            now = time.monotonic()
+            expired = [key for key, item in _auth_sessions.items() if item.is_expired(now)]
+            for key in expired:
+                del _auth_sessions[key]
+            if session_key in _auth_sessions:
+                raise TransportError(f"登录会话 {session_key} 已存在", status_code=409)
+            active_sessions = [item for item in _auth_sessions.values() if item.status == "running"]
+            if len(active_sessions) >= LOCAL_AUTH_MAX_CONCURRENCY:
+                raise TransportBusy(f"本地登录会话并发已满（最多 {LOCAL_AUTH_MAX_CONCURRENCY} 个）", status_code=429)
+            for existing in active_sessions:
+                if os.path.realpath(existing.home) == home_real:
+                    raise TransportError("该 Agent 已有进行中的登录会话，请先完成或取消后再试", status_code=409)
+            session = _LocalAuthSession(
+                session_id=session_key,
+                argv=argv,
+                executable=executable,
+                home=home,
+                env=auth_env,
+                timeout_seconds=timeout,
+                kill_grace_seconds=self.kill_grace_seconds,
+            )
+            _auth_sessions[session_key] = session
+        try:
+            pid = session.start()
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            with _auth_lock:
+                if _auth_sessions.get(session_key) is session:
+                    del _auth_sessions[session_key]
+            raise TransportError(f"启动登录进程失败：{exc}") from exc
+        return {"session_id": session_key, "status": "running", "pid": pid}
+
+    def poll_auth_session(self, session_id: str, *, offset: int = 0) -> dict:
+        with _auth_lock:
+            session = _auth_sessions.get(str(session_id))
+        if session is None:
+            raise TransportError("登录会话不存在或已过期", status_code=404)
+        return session.snapshot(offset)
+
+    def send_auth_input(self, session_id: str, *, data: str) -> dict:
+        with _auth_lock:
+            session = _auth_sessions.get(str(session_id))
+        if session is None:
+            raise TransportError("登录会话不存在或已过期", status_code=404)
+        session.write_input(str(data))
+        return {"ok": True}
+
+    def cancel_auth_session(self, session_id: str) -> bool:
+        with _auth_lock:
+            session = _auth_sessions.get(str(session_id))
+        if session is None:
+            return False
+        return session.terminate("cancelled")
 
     def run(self, *, run_id, argv, stdin, cwd, home, env, timeout_seconds, temp_files=None) -> Iterator[dict]:
         run_key = str(run_id)

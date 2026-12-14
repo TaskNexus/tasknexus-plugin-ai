@@ -174,6 +174,15 @@ def main() -> None:
 
     apply_landlock(policy)
 
+    if os.isatty(0):
+        try:
+            import fcntl
+            import termios
+
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
     target_executable = sys.argv[1]
     target_argv = sys.argv[2:]
     try:

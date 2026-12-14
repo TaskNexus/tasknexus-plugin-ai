@@ -108,6 +108,46 @@ class PackageTests(unittest.TestCase):
     def test_local_concurrency_default(self):
         self.assertEqual(runners_local.LOCAL_MAX_CONCURRENCY, 2)
 
+    def test_local_health_and_auth_session(self):
+        import tempfile
+
+        transport = LocalTransport()
+        health = transport.health()
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["version"], "local")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = os.path.join(temp_dir, "home-auth")
+            session_id = f"local-auth-{int(time.time() * 1000)}"
+            script = "import sys; print('URL:https://example.com/auth', flush=True); line=sys.stdin.readline().strip(); print('GOT:' + line, flush=True)"
+            started = transport.start_auth_session(
+                session_id=session_id,
+                argv=[sys.executable, "-c", script],
+                home=home,
+                env={},
+                timeout_seconds=15,
+                use_pty=False,
+            )
+            self.assertEqual(started["status"], "running")
+            collected = ""
+            offset = 0
+            sent = False
+            final = None
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                snap = transport.poll_auth_session(session_id, offset=offset)
+                collected += snap["output_chunk"]
+                offset = snap["next_offset"]
+                if not sent and "URL:https://example.com/auth" in collected:
+                    transport.send_auth_input(session_id, data="token-xyz\n")
+                    sent = True
+                if snap["status"] != "running":
+                    final = snap
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(final)
+            self.assertEqual(final["status"], "succeeded", collected)
+            self.assertIn("GOT:token-xyz", collected)
+
 
 @unittest.skipUnless(helpers.IS_POSIX, "Runner 只支持 POSIX")
 class RemoteHttpTransportTests(unittest.TestCase):

@@ -76,12 +76,13 @@ RUN set -eux; \
     fi
 
 # Antigravity CLI：官方安装脚本，支持通过 --dir 直接安装到 /usr/local/bin/agy
+ARG AGY_CACHE_BUST=1
 RUN set -eux; \
     if [ "$INSTALL_AGY" = "1" ]; then \
         curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh; \
         bash /tmp/agy-install.sh --dir /usr/local/bin; \
         rm -f /tmp/agy-install.sh; \
-        rm -rf /root/.cache/antigravity; \
+        rm -rf /root/.cache/antigravity /root/.local/bin/agy; \
         agy --version; \
     fi
 

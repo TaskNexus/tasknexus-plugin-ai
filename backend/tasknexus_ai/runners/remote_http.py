@@ -114,6 +114,59 @@ class RemoteHttpTransport(Transport):
         finally:
             exchange.close()
 
+    def start_auth_session(
+        self,
+        *,
+        session_id: str,
+        argv: list[str],
+        home: str,
+        env: dict[str, str],
+        timeout_seconds: int = 300,
+        use_pty: bool = True,
+    ) -> dict:
+        payload = {
+            "session_id": str(session_id),
+            "argv": list(argv),
+            "home": home,
+            "env": dict(env or {}),
+            "timeout_seconds": timeout_seconds,
+            "use_pty": bool(use_pty),
+        }
+        exchange = self._request("POST", "/auth/sessions", payload, read_timeout=30.0)
+        try:
+            self._raise_for_status(exchange.response)
+            return self._json(exchange.response)
+        finally:
+            exchange.close()
+
+    def poll_auth_session(self, session_id: str, *, offset: int = 0) -> dict:
+        clean_offset = max(0, int(offset or 0))
+        path = f"/auth/sessions/{quote(str(session_id), safe='')}?offset={clean_offset}"
+        exchange = self._request("GET", path, None, read_timeout=15.0)
+        try:
+            self._raise_for_status(exchange.response)
+            return self._json(exchange.response)
+        finally:
+            exchange.close()
+
+    def send_auth_input(self, session_id: str, *, data: str) -> dict:
+        path = f"/auth/sessions/{quote(str(session_id), safe='')}/input"
+        exchange = self._request("POST", path, {"data": str(data)}, read_timeout=15.0)
+        try:
+            self._raise_for_status(exchange.response)
+            return self._json(exchange.response)
+        finally:
+            exchange.close()
+
+    def cancel_auth_session(self, session_id: str) -> bool:
+        path = f"/auth/sessions/{quote(str(session_id), safe='')}/cancel"
+        exchange = self._request("POST", path, {}, read_timeout=CANCEL_TIMEOUT_SECONDS)
+        try:
+            self._raise_for_status(exchange.response)
+            return bool(self._json(exchange.response).get("cancelled"))
+        finally:
+            exchange.close()
+
     # ------------------------------------------------------------------ 内部
 
     def _request(self, method: str, path: str, payload, *, read_timeout: float, stream: bool = False) -> _Exchange:
