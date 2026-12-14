@@ -64,6 +64,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
   const [persisted, setPersisted] = useState<Record<string, string>>({})
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [runnerToken, setRunnerToken] = useState('')
+  const [newRunnerKey, setNewRunnerKey] = useState('')
   const [initialized, setInitialized] = useState(false)
 
   const load = (raw: unknown) => {
@@ -157,7 +158,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
     setExpanded((current) => new Set(current).add(key))
   }
 
-  const [newRunnerKey, setNewRunnerKey] = useState('')
   const addExtraRunner = () => {
     const cleanKey = newRunnerKey.trim().toLowerCase()
     if (!cleanKey) return
