@@ -5,10 +5,17 @@ export const SECRET_MASK = '***'
 
 export type ExecutionMode = 'remote_runner' | 'local'
 
+export type ExecutionRunnerConfig = {
+  label: string
+  url: string
+  vpn: boolean
+}
+
 export type ExecutionConfig = {
   mode: ExecutionMode
   runner_url: string
   runner_token: string
+  runners: Record<string, ExecutionRunnerConfig>
   default_timeout_seconds: number
   max_timeout_seconds: number
   max_concurrency: number
@@ -21,6 +28,7 @@ export type GlobalAgentConfig = {
   name: string
   provider: string
   enabled: boolean
+  runner: string
   executable: string
   default_model: string
   available_models: string[]
@@ -63,6 +71,7 @@ export const defaultExecution: ExecutionConfig = {
   mode: 'remote_runner',
   runner_url: 'http://ai-agent-runner:8790',
   runner_token: '',
+  runners: {},
   default_timeout_seconds: 1800,
   max_timeout_seconds: DEFAULT_MAX_TIMEOUT_SECONDS,
   max_concurrency: 4,
@@ -96,6 +105,7 @@ export const FORBIDDEN_ENV_KEYS = new Set([
 
 const ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]*$/
 const AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
+const RUNNER_KEY_PATTERN = /^[a-z0-9][a-z0-9-]{0,24}$/
 const CREDENTIAL_URL_PATTERN = /^https?:\/\/[^\s'"`]+$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -129,6 +139,7 @@ export function normalizeAgent(raw: unknown): GlobalAgentConfig {
     name: text(item.name),
     provider: text(item.provider),
     enabled: item.enabled !== false,
+    runner: text(item.runner),
     executable: text(item.executable),
     default_model: text(item.default_model),
     available_models: stringList(item.available_models),
@@ -146,11 +157,23 @@ export function normalizeAgent(raw: unknown): GlobalAgentConfig {
 export function normalizeGlobalConfig(raw: unknown): AiGlobalConfig {
   const config = isRecord(raw) ? raw : {}
   const execution = isRecord(config.execution) ? config.execution : {}
+  const runners: Record<string, ExecutionRunnerConfig> = {}
+  if (isRecord(execution.runners)) {
+    for (const [key, entry] of Object.entries(execution.runners)) {
+      if (!isRecord(entry)) continue
+      runners[key] = {
+        label: text(entry.label) || key,
+        url: text(entry.url),
+        vpn: Boolean(entry.vpn),
+      }
+    }
+  }
   return {
     execution: {
       mode: execution.mode === 'local' ? 'local' : 'remote_runner',
       runner_url: text(execution.runner_url ?? defaultExecution.runner_url),
       runner_token: text(execution.runner_token),
+      runners,
       default_timeout_seconds: toInt(
         execution.default_timeout_seconds,
         defaultExecution.default_timeout_seconds,
@@ -174,13 +197,22 @@ export function suggestAgentId(provider: string, existingIds: string[]) {
   }
 }
 
-export function createAgent(provider: ProviderMeta | undefined, existingIds: string[]) {
+export function createAgent(
+  provider: ProviderMeta | undefined,
+  existingIds: string[],
+  availableRunners?: Record<string, ExecutionRunnerConfig>,
+) {
   const providerKey = provider?.provider ?? ''
+  const preferredRunner =
+    provider?.default_runner && availableRunners && provider.default_runner in availableRunners
+      ? provider.default_runner
+      : ''
   return normalizeAgent({
     id: suggestAgentId(providerKey, existingIds),
     name: provider?.display_name ?? '',
     provider: providerKey,
     enabled: true,
+    runner: preferredRunner,
     working_dir: DEFAULT_AGENT_WORKING_DIR,
   })
 }
@@ -295,6 +327,15 @@ export function validateGlobalConfig(
   if (execution.mode === 'remote_runner' && !execution.runner_url.trim()) {
     return { agentIndex: null, code: 'runnerUrlRequired' }
   }
+  for (const [runnerKey, runnerEntry] of Object.entries(execution.runners)) {
+    const cleanKey = runnerKey.trim()
+    if (!RUNNER_KEY_PATTERN.test(cleanKey) || cleanKey === 'default') {
+      return { agentIndex: null, code: 'extraRunnerKeyInvalid' }
+    }
+    if (!CREDENTIAL_URL_PATTERN.test(runnerEntry.url.trim())) {
+      return { agentIndex: null, code: 'extraRunnerUrlInvalid' }
+    }
+  }
   if (!execution.workspace_root.startsWith('/')) {
     return { agentIndex: null, code: 'workspaceRootAbsolute' }
   }
@@ -303,6 +344,9 @@ export function validateGlobalConfig(
     const idProblem = agentIdProblem(agent.id, ids)
     if (idProblem) return { agentIndex: index, code: `agentId.${idProblem}` }
     if (!agent.provider) return { agentIndex: index, code: 'providerRequired' }
+    if (agent.runner && !(agent.runner in execution.runners)) {
+      return { agentIndex: index, code: 'agentRunnerMissing' }
+    }
     for (const key of Object.keys(agent.env)) {
       if (!key.trim()) continue
       const problem = envKeyProblem(key.trim())
@@ -411,6 +455,7 @@ export function serializeAgent(
     name: agent.name.trim() || agent.id.trim(),
     provider: agent.provider,
     enabled: agent.enabled,
+    runner: agent.runner.trim(),
     executable: agent.executable.trim(),
     default_model:
       provider && !provider.supports_model_override ? '' : agent.default_model.trim(),
@@ -434,11 +479,22 @@ export function serializeGlobalConfig(
   runnerTokenDraft: string,
 ) {
   const baselineAgents = new Map(baseline.agents.map((agent) => [agent.id, agent]))
+  const runners: Record<string, ExecutionRunnerConfig> = {}
+  for (const [runnerKey, entry] of Object.entries(config.execution.runners)) {
+    const cleanKey = runnerKey.trim()
+    if (!cleanKey) continue
+    runners[cleanKey] = {
+      label: entry.label.trim() || cleanKey,
+      url: entry.url.trim(),
+      vpn: Boolean(entry.vpn),
+    }
+  }
   return {
     execution: {
       ...config.execution,
       runner_url: config.execution.runner_url.trim(),
       runner_token: runnerTokenDraft.trim() || baseline.execution.runner_token || '',
+      runners,
       workspace_root: config.execution.workspace_root.trim().replace(/\/+$/, '') || '/',
     },
     agents: config.agents.map((agent) =>

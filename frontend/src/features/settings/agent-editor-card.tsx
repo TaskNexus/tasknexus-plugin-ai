@@ -25,6 +25,7 @@ import {
   isDangerousValue,
   optionValue,
   providerCredentialFields,
+  type ExecutionRunnerConfig,
   type GlobalAgentConfig,
 } from './config'
 import { CredentialFieldsEditor, EnvEditor, NumberInput } from './form-controls'
@@ -106,6 +107,7 @@ export type AgentEditorCardProps = {
   saved: GlobalAgentConfig | undefined
   /** Enabled providers. */
   providers: ProviderMeta[]
+  runners: Record<string, ExecutionRunnerConfig>
   allIds: string[]
   /** The whole global config has unsaved changes. */
   unsaved: boolean
@@ -119,6 +121,7 @@ export function AgentEditorCard({
   agent,
   saved,
   providers,
+  runners,
   allIds,
   unsaved,
   expanded,
@@ -147,6 +150,7 @@ export function AgentEditorCard({
       aiApi.listAgentModels({
         agent_id: saved ? agent.id : '',
         provider: agent.provider,
+        runner: agent.runner,
         executable: agent.executable,
         home_dir: agent.home_dir,
         credentials: agent.credentials,
@@ -192,8 +196,13 @@ export function AgentEditorCard({
     }
     modelsMutation.reset()
     autoFetchedRef.current = null
+    const nextRunner =
+      !saved && !agent.runner && meta?.default_runner && meta.default_runner in runners
+        ? meta.default_runner
+        : agent.runner
     update({
       provider: next,
+      runner: nextRunner,
       default_model: '',
       available_models: [],
       options: {},
@@ -314,9 +323,33 @@ export function AgentEditorCard({
           tone={checkResult.ok ? 'success' : 'error'}
           title={checkResult.ok ? t('agent.checkOk') : t('agent.checkFailed')}
         >
-          <span className="whitespace-pre-wrap break-words system-xs-regular">
-            {checkResult.ok ? checkResult.version || '-' : checkResult.error || '-'}
-          </span>
+          <div className="flex flex-col gap-1">
+            <span className="whitespace-pre-wrap break-words system-xs-regular">
+              {checkResult.ok ? checkResult.version || '-' : checkResult.error || '-'}
+            </span>
+            {checkResult.runner && (
+              <span className="text-text-secondary system-xs-regular">
+                {t('agent.checkRunner', {
+                  runner: checkResult.runner.label || checkResult.runner.key || t('agent.runnerDirect'),
+                })}
+              </span>
+            )}
+            {checkResult.vpn && (
+              <span className="text-text-secondary system-xs-regular">
+                {checkResult.vpn.ready
+                  ? t('agent.checkVpnReady', {
+                      node: checkResult.vpn.node || '-',
+                      delay:
+                        typeof checkResult.vpn.delay_ms === 'number'
+                          ? `${checkResult.vpn.delay_ms} ms`
+                          : '-',
+                    })
+                  : t('agent.checkVpnUnavailable', {
+                      error: checkResult.vpn.error || '-',
+                    })}
+              </span>
+            )}
+          </div>
         </Alert>
       )}
 
@@ -342,6 +375,19 @@ export function AgentEditorCard({
                 placeholder={t('agent.providerPlaceholder')}
                 options={providerOptions}
                 onChange={changeProvider}
+              />
+            </Field>
+            <Field label={t('agent.runner')} hint={t('agent.runnerHint')}>
+              <Select
+                value={agent.runner}
+                options={[
+                  { value: '', label: t('agent.runnerDirect') },
+                  ...Object.entries(runners).map(([runnerKey, runnerEntry]) => ({
+                    value: runnerKey,
+                    label: runnerEntry.label || runnerKey,
+                  })),
+                ]}
+                onChange={(runner) => update({ runner })}
               />
             </Field>
             <Field label={t('agent.executable')} hint={t('agent.executableHint')}>

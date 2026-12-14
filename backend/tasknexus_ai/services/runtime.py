@@ -33,7 +33,7 @@ from ..config_schema import (
 from ..events import fetch_events_after, publish_run_update
 from ..models import AgentRun, ChatMessage, ChatSession
 from ..providers import list_provider_metadata
-from ..runners import TransportError, get_transport
+from ..runners import MODE_REMOTE_RUNNER, TransportError, get_transport, resolve_runner_config
 
 logger = logging.getLogger("django")
 
@@ -83,9 +83,15 @@ def _title_from_prompt(prompt: str) -> str:
     return (title[:40] + "…") if len(title) > 40 else (title or "New Chat")
 
 
+def _execution_target_for_runner(runner: str) -> str:
+    clean = str(runner or "").strip()
+    return f"runner:{clean}" if clean else "runner"
+
+
 def _cancel_on_runner(run_id: int) -> None:
     try:
-        get_transport(get_execution_config(include_secrets=True)).cancel(str(run_id))
+        target = AgentRun.objects.filter(id=run_id).values_list("execution_target", flat=True).first() or "runner"
+        get_transport(get_execution_config(include_secrets=True), target).cancel(str(run_id))
     except TransportError:
         logger.warning("AI run %s cancel on runner failed", run_id, exc_info=True)
     except Exception:
@@ -173,25 +179,67 @@ class AgentRegistryService:
             raise AgentRunError(str(exc), code="not_found", status=404)
         if agent.provider is None:
             return {"ok": False, "version": "", "error": agent.unavailable_reason}
+        execution = get_execution_config(include_secrets=True)
+        run_target = _execution_target_for_runner(agent.runner)
+        runner_meta: dict[str, Any] = {"key": agent.runner, "label": "默认直连", "vpn": False}
+        vpn_info: dict[str, Any] | None = None
+        is_global_check = project_id in (None, "")
+        if execution.get("mode") == MODE_REMOTE_RUNNER:
+            try:
+                resolved_runner = resolve_runner_config(execution, run_target)
+                runner_meta = {
+                    "key": resolved_runner["key"],
+                    "label": resolved_runner["label"],
+                    "vpn": bool(resolved_runner.get("vpn")),
+                }
+            except TransportError as exc:
+                return {"ok": False, "version": "", "error": f"Runner 不可用：{exc}", "runner": runner_meta}
+            if runner_meta["vpn"]:
+                vpn_service = get_service("vpn.egress")
+                if vpn_service is not None:
+                    raw_status = vpn_service.status()
+                    if is_global_check:
+                        vpn_info = {
+                            "ready": bool(raw_status.get("enabled")) and bool(raw_status.get("ready")),
+                            "node": str(raw_status.get("node") or ""),
+                            "delay_ms": raw_status.get("delay_ms"),
+                            "error": str(raw_status.get("error") or ""),
+                        }
+                    else:
+                        ready = bool(raw_status.get("enabled")) and bool(raw_status.get("ready"))
+                        vpn_info = {
+                            "ready": ready,
+                            "error": "" if ready else "VPN 出口不可用，请联系管理员检查。",
+                        }
         try:
             argv = list(agent.provider.build_version_command(agent.executable))
-            result = get_transport(get_execution_config(include_secrets=True)).check(
+            result = get_transport(execution, run_target).check(
                 argv=argv,
                 home=agent.home_dir,
                 env=agent.env,
                 timeout_seconds=20,
             )
         except TransportError as exc:
-            return {"ok": False, "version": "", "error": f"Runner 不可用：{exc}"}
+            payload: dict[str, Any] = {"ok": False, "version": "", "error": f"Runner 不可用：{exc}", "runner": runner_meta}
+            if vpn_info is not None:
+                payload["vpn"] = vpn_info
+            return payload
         except Exception as exc:
             logger.exception("AI agent check failed: %s", agent_id)
-            return {"ok": False, "version": "", "error": str(exc)}
+            payload = {"ok": False, "version": "", "error": str(exc), "runner": runner_meta}
+            if vpn_info is not None:
+                payload["vpn"] = vpn_info
+            return payload
         stdout = str(result.get("stdout") or "").strip()
-        return {
+        response_data: dict[str, Any] = {
             "ok": bool(result.get("ok")),
             "version": stdout.splitlines()[0] if stdout else "",
             "error": str(result.get("error") or result.get("stderr") or "").strip()[-2000:] if not result.get("ok") else "",
+            "runner": runner_meta,
         }
+        if vpn_info is not None:
+            response_data["vpn"] = vpn_info
+        return response_data
 
     def list_agent_models(
         self,
@@ -200,6 +248,7 @@ class AgentRegistryService:
         agent_id: str = "",
         project_id: Any = None,
         provider_key: str = "",
+        runner: str | None = None,
         executable: str = "",
         home_dir: str = "",
         credentials: dict[str, Any] | None = None,
@@ -216,6 +265,7 @@ class AgentRegistryService:
                 agent = resolve_global_probe_context(
                     agent_id=agent_id,
                     provider_key=provider_key,
+                    runner=runner,
                     executable=executable,
                     home_dir=home_dir,
                     credentials=credentials,
@@ -252,24 +302,42 @@ class AgentRegistryService:
             return result
 
         errors: list[str] = []
+        execution = get_execution_config(include_secrets=True)
+        run_target = _execution_target_for_runner(agent.runner)
+        api_proxy_url: str | None = None
+        vpn_blocked_message = ""
+        if execution.get("mode") == MODE_REMOTE_RUNNER:
+            try:
+                runner_cfg = resolve_runner_config(execution, run_target)
+            except TransportError as exc:
+                runner_cfg = None
+                errors.append(f"Runner 不可用：{exc}")
+            if runner_cfg and runner_cfg.get("vpn"):
+                vpn_service = get_service("vpn.egress")
+                if vpn_service is not None:
+                    api_proxy_url = vpn_service.proxy_url()
+                    if not api_proxy_url:
+                        vpn_blocked_message = "VPN 出口不可用，请在系统设置 → VPN 查看。"
 
         list_via_api = getattr(agent.provider, "list_models", None)
         if callable(list_via_api):
-            try:
-                api_models = clean_models(
-                    list_via_api(
-                        {
-                            "executable": agent.executable,
-                            "env": dict(agent.env),
-                            "options": dict(agent.options),
-                            "timeout_seconds": 15,
-                        }
-                    )
-                )
-                if api_models:
-                    return {"models": api_models, "source": "api", "error": ""}
-            except Exception as exc:
-                errors.append(str(exc))
+            if vpn_blocked_message:
+                errors.append(vpn_blocked_message)
+            else:
+                try:
+                    api_request: dict[str, Any] = {
+                        "executable": agent.executable,
+                        "env": dict(agent.env),
+                        "options": dict(agent.options),
+                        "timeout_seconds": 15,
+                    }
+                    if api_proxy_url:
+                        api_request["proxy_url"] = api_proxy_url
+                    api_models = clean_models(list_via_api(api_request))
+                    if api_models:
+                        return {"models": api_models, "source": "api", "error": ""}
+                except Exception as exc:
+                    errors.append(str(exc))
 
         build_list_cmd = getattr(agent.provider, "build_list_models_command", None)
         parse_output = getattr(agent.provider, "parse_models_output", None)
@@ -281,7 +349,7 @@ class AgentRegistryService:
                 errors.append(f"构造模型查询命令失败：{exc}")
             if argv:
                 try:
-                    check_res = get_transport(get_execution_config(include_secrets=True)).check(
+                    check_res = get_transport(execution, run_target).check(
                         argv=list(argv),
                         home=agent.home_dir,
                         env=agent.env,
@@ -382,6 +450,20 @@ class AgentRuntimeService:
                 raise AgentRunError(str(exc), code="provider_unavailable", status=503)
             if not agent.available:
                 raise AgentRunError(agent.unavailable_reason, code="provider_unavailable", status=503)
+            run_target = _execution_target_for_runner(agent.runner)
+            if execution.get("mode") == MODE_REMOTE_RUNNER:
+                try:
+                    runner_cfg = resolve_runner_config(execution, run_target)
+                except TransportError as exc:
+                    raise AgentRunError(f"Runner 不可用：{exc}", code="runner_unavailable", status=503)
+                if runner_cfg.get("vpn"):
+                    vpn_service = get_service("vpn.egress")
+                    if vpn_service is not None and not vpn_service.is_ready():
+                        raise AgentRunError(
+                            "VPN 出口不可用，请在系统设置 → VPN 查看。",
+                            code="vpn_unavailable",
+                            status=503,
+                        )
             if normalized_mcp_servers and not agent.metadata.get("supports_dynamic_mcp"):
                 raise AgentRunError(f"Agent {agent.name}（{agent.provider_key}）不支持按次动态挂载 MCP 服务。")
             try:
@@ -492,6 +574,7 @@ class AgentRuntimeService:
                 source=source,
                 user_message=user_message,
                 caller_meta=clean_caller_meta,
+                execution_target=run_target,
                 runtime_secrets_encrypted=runtime_secrets_encrypted,
             )
             if session.title in ("", "New Chat"):

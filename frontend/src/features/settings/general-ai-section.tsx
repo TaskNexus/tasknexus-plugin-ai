@@ -7,12 +7,14 @@ import {
   EmptyState,
   Field,
   FieldGroup,
+  IconButton,
   Input,
   Loading,
   Panel,
   SaveBar,
   SecretField,
   Select,
+  Switch,
   confirm,
   errorMessage,
   pluginKeys,
@@ -31,6 +33,7 @@ import {
   type AiGlobalConfig,
   type ExecutionConfig,
   type ExecutionMode,
+  type ExecutionRunnerConfig,
   type GlobalAgentConfig,
 } from './config'
 import { NumberInput } from './form-controls'
@@ -146,11 +149,61 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
     const agent = createAgent(
       providers[0],
       form.agents.map((item) => item.id),
+      form.execution.runners,
     )
     const key = nextAgentKey()
     setForm((current) => ({ ...current, agents: [...current.agents, agent] }))
     setAgentKeys((current) => [...current, key])
     setExpanded((current) => new Set(current).add(key))
+  }
+
+  const [newRunnerKey, setNewRunnerKey] = useState('')
+  const addExtraRunner = () => {
+    const cleanKey = newRunnerKey.trim().toLowerCase()
+    if (!cleanKey) return
+    if (cleanKey in execution.runners || cleanKey === 'default') {
+      toast.error(t('validation.title'), t('validation.extraRunnerKeyInvalid'))
+      return
+    }
+    updateExecution({
+      runners: {
+        ...execution.runners,
+        [cleanKey]: {
+          label: cleanKey === 'vpn' ? 'VPN 出口' : cleanKey,
+          url: cleanKey === 'vpn' ? 'http://ai-agent-runner-vpn:8790' : '',
+          vpn: cleanKey === 'vpn',
+        },
+      },
+    })
+    setNewRunnerKey('')
+  }
+
+  const updateExtraRunner = (runnerKey: string, patch: Partial<ExecutionRunnerConfig>) => {
+    const current = execution.runners[runnerKey]
+    if (!current) return
+    updateExecution({
+      runners: {
+        ...execution.runners,
+        [runnerKey]: { ...current, ...patch },
+      },
+    })
+  }
+
+  const removeExtraRunner = (runnerKey: string) => {
+    const usedBy = form.agents.filter((agent) => agent.runner === runnerKey)
+    if (usedBy.length > 0) {
+      toast.error(
+        t('execution.extraRunnerInUseTitle'),
+        t('execution.extraRunnerInUse', {
+          key: runnerKey,
+          agents: usedBy.map((agent) => agent.name || agent.id).join('、'),
+        }),
+      )
+      return
+    }
+    const nextRunners = { ...execution.runners }
+    delete nextRunners[runnerKey]
+    updateExecution({ runners: nextRunners })
   }
 
   const removeAgent = async (index: number) => {
@@ -201,21 +254,93 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
             </Alert>
           )}
           {execution.mode === 'remote_runner' && (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <Field label={t('execution.runnerUrl')} required hint={t('execution.runnerUrlHint')}>
-                <Input
-                  value={execution.runner_url}
-                  placeholder="http://ai-agent-runner:8790"
-                  onChange={(event) => updateExecution({ runner_url: event.target.value })}
+            <>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <Field label={t('execution.runnerUrl')} required hint={t('execution.runnerUrlHint')}>
+                  <Input
+                    value={execution.runner_url}
+                    placeholder="http://ai-agent-runner:8790"
+                    onChange={(event) => updateExecution({ runner_url: event.target.value })}
+                  />
+                </Field>
+                <SecretField
+                  label={t('execution.runnerToken')}
+                  value={runnerToken}
+                  masked={savedToken || undefined}
+                  onChange={setRunnerToken}
                 />
-              </Field>
-              <SecretField
-                label={t('execution.runnerToken')}
-                value={runnerToken}
-                masked={savedToken || undefined}
-                onChange={setRunnerToken}
-              />
-            </div>
+              </div>
+              <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-text-secondary system-xs-medium">
+                      {t('execution.extraRunners')}
+                    </span>
+                    <span className="text-text-tertiary system-xs-regular">
+                      {t('execution.extraRunnersHint')}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      className="w-36"
+                      value={newRunnerKey}
+                      placeholder="vpn"
+                      onChange={(event) => setNewRunnerKey(event.target.value)}
+                    />
+                    <Button
+                      size="small"
+                      variant="secondary-accent"
+                      disabled={!newRunnerKey.trim()}
+                      onClick={addExtraRunner}
+                    >
+                      <span className="icon-[ri--add-line] size-3.5" />
+                      {t('execution.addExtraRunner')}
+                    </Button>
+                  </div>
+                </div>
+                {Object.entries(execution.runners).map(([runnerKey, runnerEntry]) => (
+                  <div
+                    key={runnerKey}
+                    className="grid grid-cols-1 items-end gap-3 rounded-lg border-[0.5px] border-divider-regular bg-components-panel-bg p-3 md:grid-cols-[120px_1fr_2fr_auto_auto]"
+                  >
+                    <Field label={t('execution.extraRunnerKey')}>
+                      <Input value={runnerKey} readOnly />
+                    </Field>
+                    <Field label={t('execution.extraRunnerLabel')}>
+                      <Input
+                        value={runnerEntry.label}
+                        placeholder="VPN 出口"
+                        onChange={(event) =>
+                          updateExtraRunner(runnerKey, { label: event.target.value })
+                        }
+                      />
+                    </Field>
+                    <Field label={t('execution.extraRunnerUrl')}>
+                      <Input
+                        value={runnerEntry.url}
+                        placeholder="http://ai-agent-runner-vpn:8790"
+                        onChange={(event) =>
+                          updateExtraRunner(runnerKey, { url: event.target.value })
+                        }
+                      />
+                    </Field>
+                    <div className="pb-1.5">
+                      <Switch
+                        checked={runnerEntry.vpn}
+                        label={t('execution.extraRunnerVpn')}
+                        onChange={(vpn) => updateExtraRunner(runnerKey, { vpn })}
+                      />
+                    </div>
+                    <IconButton
+                      variant="destructive"
+                      icon="icon-[ri--delete-bin-line]"
+                      label={t('common.remove')}
+                      onClick={() => removeExtraRunner(runnerKey)}
+                    />
+                  </div>
+                ))}
+              </div>
+            </>
           )}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <Field label={t('execution.defaultTimeout')} hint={t('execution.secondsHint')}>
@@ -299,6 +424,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
                 agent={agent}
                 saved={persisted[key] ? savedAgents.get(persisted[key]) : undefined}
                 providers={providers}
+                runners={execution.runners}
                 allIds={allIds}
                 unsaved={dirty}
                 expanded={expanded.has(key)}

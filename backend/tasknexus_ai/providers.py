@@ -91,6 +91,7 @@ def get_provider_metadata(provider: Any, key: str = "") -> dict[str, Any]:
     metadata.setdefault("display_name", key)
     metadata.setdefault("icon", "")
     metadata.setdefault("default_executable", key)
+    metadata["default_runner"] = str(metadata.get("default_runner") or "").strip()
     metadata["supports_native_session"] = bool(metadata.get("supports_native_session", False))
     metadata["supports_model_override"] = bool(metadata.get("supports_model_override", False))
     metadata["supports_dynamic_mcp"] = bool(metadata.get("supports_dynamic_mcp", False))

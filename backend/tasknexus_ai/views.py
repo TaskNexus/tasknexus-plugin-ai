@@ -227,6 +227,7 @@ class AgentModelsView(APIView):
                 agent_id=str(data.get("agent_id") or "").strip(),
                 project_id=data.get("project_id"),
                 provider_key=str(data.get("provider") or "").strip(),
+                runner=str(data.get("runner") or "").strip() if "runner" in data else None,
                 executable=str(data.get("executable") or "").strip(),
                 home_dir=str(data.get("home_dir") or "").strip(),
                 credentials=data.get("credentials") if "credentials" in data else None,

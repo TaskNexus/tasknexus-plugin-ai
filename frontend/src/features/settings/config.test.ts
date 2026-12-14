@@ -144,6 +144,33 @@ describe('validation', () => {
       code: 'credentials.invalidUrl',
     })
   })
+
+  it('validates extra runners and agent runner references', () => {
+    const valid = normalizeGlobalConfig({
+      execution: {
+        runner_url: 'http://ai-agent-runner:8790',
+        runners: {
+          vpn: { label: 'VPN 出口', url: 'http://ai-agent-runner-vpn:8790', vpn: true },
+        },
+      },
+      agents: [{ id: 'claude-main', provider: 'claude', runner: 'vpn' }],
+    })
+    expect(validateGlobalConfig(valid)).toBeNull()
+
+    const badKey = normalizeGlobalConfig({
+      execution: {
+        runner_url: 'http://ai-agent-runner:8790',
+        runners: { default: { label: 'bad', url: 'http://x:8790', vpn: false } },
+      },
+    })
+    expect(validateGlobalConfig(badKey)).toEqual({ agentIndex: null, code: 'extraRunnerKeyInvalid' })
+
+    const missingRunner = normalizeGlobalConfig({
+      execution: { runner_url: 'http://ai-agent-runner:8790', runners: {} },
+      agents: [{ id: 'claude-main', provider: 'claude', runner: 'vpn' }],
+    })
+    expect(validateGlobalConfig(missingRunner)).toEqual({ agentIndex: 0, code: 'agentRunnerMissing' })
+  })
 })
 
 describe('secrets', () => {

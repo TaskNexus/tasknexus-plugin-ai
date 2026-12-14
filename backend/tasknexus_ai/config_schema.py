@@ -31,6 +31,7 @@ DEFAULT_HOME_ROOT = "/data/home"
 DEFAULT_EXECUTION = {
     "mode": "remote_runner",
     "runner_url": "http://ai-agent-runner:8790",
+    "runners": {},
     "default_timeout_seconds": 1800,
     "max_timeout_seconds": 7200,
     "max_concurrency": 4,
@@ -40,6 +41,7 @@ DEFAULT_EXECUTION = {
 }
 
 AGENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+RUNNER_KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,24}$")
 MCP_SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 BLOCKED_MCP_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal", "metadata"})
 ENV_KEY_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -340,9 +342,29 @@ def normalize_execution(raw: Any) -> dict[str, Any]:
     workspace_root = normalize_posix_dir(raw.get("workspace_root"), "execution.workspace_root") or DEFAULT_WORKSPACE_ROOT
     if workspace_root == "/":
         raise AgentConfigError("execution.workspace_root 不能是根目录。")
+    raw_runners = raw.get("runners") or {}
+    if not isinstance(raw_runners, dict):
+        raise AgentConfigError("execution.runners 必须是对象。")
+    runners: dict[str, dict[str, Any]] = {}
+    for raw_key, raw_entry in raw_runners.items():
+        runner_key = _as_str(raw_key)
+        if not RUNNER_KEY_PATTERN.match(runner_key) or runner_key == "default":
+            raise AgentConfigError(f"execution.runners 的键 {runner_key!r} 只能包含小写字母、数字和连字符，长度 1-25 且不能为 default。")
+        if not isinstance(raw_entry, dict):
+            raise AgentConfigError(f"execution.runners.{runner_key} 必须是对象。")
+        entry_url = _as_str(raw_entry.get("url"))
+        if not re.match(r"^https?://[^\s]+$", entry_url):
+            raise AgentConfigError(f"execution.runners.{runner_key}.url 必须是 http(s) 地址。")
+        entry_label = _as_str(raw_entry.get("label")) or runner_key
+        runners[runner_key] = {
+            "label": entry_label,
+            "url": entry_url.rstrip("/"),
+            "vpn": bool(raw_entry.get("vpn", False)),
+        }
     return {
         "mode": mode,
         "runner_url": runner_url.rstrip("/"),
+        "runners": runners,
         "default_timeout_seconds": default_timeout,
         "max_timeout_seconds": max_timeout,
         "max_concurrency": _as_int(
@@ -405,6 +427,7 @@ def normalize_agent(
     *,
     existing_secrets: dict[str, Any],
     max_timeout: int,
+    available_runners: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     name_prefix = f"agents[{index}]"
     if not isinstance(raw, dict):
@@ -447,11 +470,16 @@ def normalize_agent(
         existing_credentials=None,
         name=f"{name_prefix}.credentials",
     )
+    runner = _as_str(raw.get("runner"))
+    if runner:
+        if available_runners is None or runner not in available_runners:
+            raise AgentConfigError(f"{name_prefix}.runner 指定的 Runner {runner!r} 不存在于 execution.runners 中。")
     agent = {
         "id": agent_id,
         "name": _as_str(raw.get("name")) or agent_id,
         "provider": provider_key,
         "enabled": bool(raw.get("enabled", True)),
+        "runner": runner,
         "executable": executable,
         "default_model": default_model,
         "available_models": available_models,
@@ -495,6 +523,7 @@ def normalize_global_config(raw: Any, existing_secrets: dict[str, Any] | None = 
             index,
             existing_secrets=existing_secrets,
             max_timeout=execution["max_timeout_seconds"],
+            available_runners=execution["runners"],
         )
         if agent["id"] in seen:
             raise AgentConfigError(f"Agent ID {agent['id']} 重复。")
@@ -786,6 +815,7 @@ class ResolvedAgent:
     extra_args: list[str]
     options: dict[str, Any]
     env: dict[str, str] = field(default_factory=dict, repr=False)
+    runner: str = ""
     knowledge_dataset_ids: list[str] = field(default_factory=list)
     knowledge_retrieval_mode: str = "auto"
 
@@ -798,6 +828,7 @@ class ResolvedAgent:
             "icon": self.metadata.get("icon") or "",
             "available": self.available,
             "unavailable_reason": self.unavailable_reason,
+            "runner": self.runner,
             "default_model": self.default_model,
             "available_models": list(self.available_models),
             "supports_native_session": bool(self.metadata.get("supports_native_session")),
@@ -902,6 +933,7 @@ def _resolve(
         extra_args=list(agent.get("extra_args") or []),
         options=dict(agent.get("options") or {}),
         env=env,
+        runner=_as_str(agent.get("runner")),
         knowledge_dataset_ids=list(override.get("knowledge_dataset_ids") or []),
         knowledge_retrieval_mode=str(override.get("knowledge_retrieval_mode") or "auto"),
     )
@@ -1007,6 +1039,7 @@ def resolve_global_probe_context(
     *,
     agent_id: str = "",
     provider_key: str = "",
+    runner: str | None = None,
     executable: str = "",
     home_dir: str = "",
     credentials: dict[str, Any] | None = None,
@@ -1076,6 +1109,7 @@ def resolve_global_probe_context(
         if isinstance(options, dict)
         else dict(saved_agent.get("options") or {}) if saved_agent else {}
     )
+    resolved_runner = _as_str(runner) if runner is not None else (_as_str(saved_agent.get("runner")) if saved_agent else "")
     return ResolvedAgent(
         id=resolved_id,
         name=(saved_agent.get("name") if saved_agent else "") or resolved_id,
@@ -1093,4 +1127,5 @@ def resolve_global_probe_context(
         extra_args=[],
         options=resolved_options,
         env=merged_env,
+        runner=resolved_runner,
     )

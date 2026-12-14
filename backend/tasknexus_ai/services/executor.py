@@ -208,7 +208,7 @@ def execute_agent_run(run_id: int) -> None:
             if override_timeout
             else agent.timeout_seconds
         )
-        transport = get_transport(execution)
+        transport = get_transport(execution, run.execution_target)
         heartbeat = _Heartbeat(run.id, transport)
         heartbeat.start()
         run_kwargs: dict[str, Any] = {

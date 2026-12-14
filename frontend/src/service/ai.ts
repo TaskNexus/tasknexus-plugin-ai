@@ -34,6 +34,7 @@ export type ProviderMeta = {
   display_name: string
   icon: string
   default_executable: string
+  default_runner?: string
   supports_native_session: boolean
   supports_model_override: boolean
   supports_dynamic_models?: boolean
@@ -44,7 +45,26 @@ export type ProviderMeta = {
   enabled: boolean
 }
 
-export type AgentCheckResult = { ok: boolean; version: string; error: string }
+export type AgentCheckRunnerInfo = {
+  key: string
+  label: string
+  vpn: boolean
+}
+
+export type AgentCheckVpnInfo = {
+  ready: boolean
+  node?: string
+  delay_ms?: number | null
+  error?: string
+}
+
+export type AgentCheckResult = {
+  ok: boolean
+  version: string
+  error: string
+  runner?: AgentCheckRunnerInfo
+  vpn?: AgentCheckVpnInfo
+}
 
 export type AgentModelsSource = 'cli' | 'api' | 'unsupported' | 'none'
 
@@ -58,6 +78,7 @@ export type AgentModelsRequest = {
   agent_id?: string
   project_id?: number | string
   provider?: string
+  runner?: string
   executable?: string
   home_dir?: string
   credentials?: Record<string, string>

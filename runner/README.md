@@ -148,8 +148,10 @@ docker compose exec -it -u agent -e HOME=/data/home/gemini-main -e NO_BROWSER=tr
 
 ### 代理与其他环境变量
 
-CLI 的环境从空白构造，**不会**继承 Runner 容器的 `HTTP_PROXY` 等变量。CLI 需要代理时，
-在全局配置里给该 Agent 的 `env` 加上 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY`。
+CLI 的环境从空白构造，**不会**继承 Runner 容器的 `HTTP_PROXY` 等变量。
+- **k8s 部署（推荐）**：部署独立的 `ai-agent-runner-vpn`（带 mihomo TUN sidecar，见主仓 `docs/ai-runner-vpn-egress.md` 与 `ops/ai-runner/k8s-ai-runner-vpn-deployment.yaml`），在全局配置中将该 Agent 的「出网方式」设为 `vpn`，CLI、git、npm 与 Node fetch 等全部流量自动经 VPN 出口出网。切换完成后请清理该 Agent `env` 中旧的内网 `HTTPS_PROXY` / `HTTP_PROXY` 变量。
+- **本地 compose 或未部署 VPN Runner**：可在全局配置里给该 Agent 的 `env` 加上 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY`。
+
 Claude Code 的自动更新在容器里会失败（agent 用户没有写 `/usr/local` 的权限），可以在 `env` 里设置 `DISABLE_AUTOUPDATER=1`。
 升级 CLI 的方式是重新构建镜像。
 

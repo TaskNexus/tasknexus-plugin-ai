@@ -1047,3 +1047,198 @@ class AgentModelsDiscoveryTests(AiTestMixin, APITestCase):
         self.assertEqual(run.status, AgentRun.STATUS_CANCELLED)
         self.assertFalse(runtime_service.cancel_run_by_id(run_id=run.id))
         self.assertIsNone(runtime_service.get_run_snapshot(run_id=999999))
+
+
+class MultiRunnerAndVpnTests(AiTestMixin, APITestCase):
+    def _auth_headers(self, user: User) -> dict[str, str]:
+        token = str(RefreshToken.for_user(user).access_token)
+        return {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+
+    def test_runner_key_validation_and_reference_protection(self):
+        with self.assertRaises(AgentConfigError):
+            normalize_global_config(
+                {
+                    "execution": {
+                        "runner_url": "http://ai-agent-runner:8790",
+                        "runners": {"default": {"label": "x", "url": "http://vpn:8790"}},
+                    },
+                    "agents": [],
+                }
+            )
+        with self.assertRaises(AgentConfigError):
+            normalize_global_config(
+                {
+                    "execution": {
+                        "runner_url": "http://ai-agent-runner:8790",
+                        "runners": {"a" * 26: {"label": "too-long", "url": "http://vpn:8790"}},
+                    },
+                    "agents": [],
+                }
+            )
+        with self.assertRaises(AgentConfigError):
+            normalize_global_config(
+                {
+                    "execution": {"runner_url": "http://ai-agent-runner:8790", "runners": {}},
+                    "agents": [{"id": "fake-vpn", "provider": "fake", "runner": "vpn"}],
+                }
+            )
+
+    def test_vpn_runner_precheck_execution_target_and_cancel_target(self):
+        self.save_global(
+            {
+                "execution": {
+                    "mode": "remote_runner",
+                    "runner_url": "http://ai-agent-runner:8790",
+                    "runner_token": "tok",
+                    "runners": {
+                        "vpn": {"label": "VPN 出口", "url": "http://ai-agent-runner-vpn:8790", "vpn": True},
+                    },
+                },
+                "agents": [
+                    {
+                        "id": "fake-vpn",
+                        "name": "Fake VPN",
+                        "provider": "fake",
+                        "runner": "vpn",
+                        "default_model": "m1",
+                        "available_models": ["m1"],
+                    }
+                ],
+            }
+        )
+
+        class FakeVpnService:
+            def __init__(self, ready: bool):
+                self.ready = ready
+
+            def is_ready(self):
+                return self.ready
+
+            def status(self):
+                return {
+                    "enabled": True,
+                    "ready": self.ready,
+                    "node": "HK 01" if self.ready else "",
+                    "delay_ms": 50 if self.ready else None,
+                    "error": "" if self.ready else "网关未就绪",
+                }
+
+            def proxy_url(self):
+                return "http://services:pwd@vpn-gateway:7890" if self.ready else None
+
+        register_service("vpn.egress", FakeVpnService(False))
+        self.addCleanup(unregister_service, "vpn.egress")
+        with self.assertRaises(AgentRunError) as ctx:
+            self.start(agent_id="fake-vpn")
+        self.assertEqual(ctx.exception.code, "vpn_unavailable")
+        self.assertEqual(ctx.exception.status, 503)
+
+        register_service("vpn.egress", FakeVpnService(True))
+        captured_targets: list[str] = []
+
+        def fake_get_transport(execution, target="runner"):
+            captured_targets.append(target)
+            return self.transport
+
+        with patch("tasknexus_ai.services.executor.get_transport", side_effect=fake_get_transport):
+            run, _ = self.start(agent_id="fake-vpn")
+        self.assertEqual(run.execution_target, "runner:vpn")
+        self.assertEqual(captured_targets, ["runner:vpn"])
+
+        # 运行结束后即使 Agent 改回默认 Runner，取消仍按 run.execution_target 路由
+        self.save_global(
+            {
+                "execution": {
+                    "mode": "remote_runner",
+                    "runner_url": "http://ai-agent-runner:8790",
+                    "runner_token": "tok",
+                    "runners": {
+                        "vpn": {"label": "VPN 出口", "url": "http://ai-agent-runner-vpn:8790", "vpn": True},
+                    },
+                },
+                "agents": [{"id": "fake-vpn", "name": "Fake VPN", "provider": "fake", "runner": ""}],
+            }
+        )
+        cancel_targets: list[str] = []
+
+        def cancel_get_transport(execution, target="runner"):
+            cancel_targets.append(target)
+            return self.transport
+
+        with patch("tasknexus_ai.services.runtime.get_transport", side_effect=cancel_get_transport):
+            from .services.runtime import _cancel_on_runner
+
+            _cancel_on_runner(run.id)
+        self.assertEqual(cancel_targets, ["runner:vpn"])
+
+    def test_check_agent_and_list_models_with_vpn_proxy_and_unsaved_runner(self):
+        self.save_global(
+            {
+                "execution": {
+                    "mode": "remote_runner",
+                    "runner_url": "http://ai-agent-runner:8790",
+                    "runner_token": "tok",
+                    "runners": {
+                        "vpn": {"label": "VPN 出口", "url": "http://ai-agent-runner-vpn:8790", "vpn": True},
+                    },
+                },
+                "agents": [
+                    {
+                        "id": "fake-vpn",
+                        "name": "Fake VPN",
+                        "provider": "fake",
+                        "runner": "vpn",
+                    }
+                ],
+            }
+        )
+
+        class ReadyVpn:
+            def is_ready(self):
+                return True
+
+            def status(self):
+                return {"enabled": True, "ready": True, "node": "HK-Secret-01", "delay_ms": 45, "error": ""}
+
+            def proxy_url(self):
+                return "http://services:pwd@vpn-gateway:7890"
+
+        register_service("vpn.egress", ReadyVpn())
+        self.addCleanup(unregister_service, "vpn.egress")
+
+        owner_check = self.client.post(
+            "/api/ai/agents/check/",
+            {"agent_id": "fake-vpn"},
+            format="json",
+            **self._auth_headers(self.owner),
+        )
+        self.assertEqual(owner_check.status_code, 200)
+        self.assertEqual(owner_check.json()["runner"]["key"], "vpn")
+        self.assertEqual(owner_check.json()["vpn"]["node"], "HK-Secret-01")
+
+        dev_check = self.client.post(
+            "/api/ai/agents/check/",
+            {"agent_id": "fake-vpn", "project_id": self.project.id},
+            format="json",
+            **self._auth_headers(self.dev),
+        )
+        self.assertEqual(dev_check.status_code, 200)
+        self.assertTrue(dev_check.json()["vpn"]["ready"])
+        self.assertNotIn("node", dev_check.json()["vpn"])
+
+        received_proxy: list[str] = []
+
+        def fake_list_models(context):
+            received_proxy.append(str(context.get("proxy_url") or ""))
+            return ["model-via-vpn"]
+
+        self.provider.list_models = fake_list_models
+        models_resp = self.client.post(
+            "/api/ai/agents/models/",
+            {"provider": "fake", "runner": "vpn"},
+            format="json",
+            **self._auth_headers(self.owner),
+        )
+        self.assertEqual(models_resp.status_code, 200)
+        self.assertEqual(models_resp.json()["models"], ["model-via-vpn"])
+        self.assertEqual(received_proxy, ["http://services:pwd@vpn-gateway:7890"])

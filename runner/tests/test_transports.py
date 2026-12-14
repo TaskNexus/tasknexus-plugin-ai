@@ -80,6 +80,20 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(transport.connect_timeout, 10)
         transport = get_transport({"mode": "remote_runner", "runner_url": "http://x", "runner_token": "t"})
         self.assertIsInstance(transport, RemoteHttpTransport)
+        vpn_config = {
+            "mode": "remote_runner",
+            "runner_url": "http://ai-agent-runner:8790",
+            "runner_token": "t",
+            "runners": {
+                "vpn": {"label": "VPN 出口", "url": "http://ai-agent-runner-vpn:8790/", "vpn": True},
+            },
+        }
+        vpn_transport = get_transport(vpn_config, "runner:vpn")
+        self.assertIsInstance(vpn_transport, RemoteHttpTransport)
+        self.assertEqual(vpn_transport.runner_url, "http://ai-agent-runner-vpn:8790")
+        with self.assertRaises(TransportError):
+            get_transport(vpn_config, "runner:missing")
+        self.assertIsInstance(get_transport({"mode": "local"}, "runner:vpn"), LocalTransport)
         self.assertIsInstance(get_transport({"mode": "local"}), LocalTransport)
         custom_local = get_transport({"mode": "local", "max_concurrency": 5})
         self.assertIsInstance(custom_local, LocalTransport)
