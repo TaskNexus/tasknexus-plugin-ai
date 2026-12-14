@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -17,7 +18,7 @@ from urllib.parse import urlparse
 from plugin_system.base import PluginGlobalConfigHandler, ProjectPluginConfigHandler
 from plugin_system.crypto import decrypt_secret, encrypt_secret
 
-from .providers import get_provider, get_provider_metadata
+from .providers import get_provider, get_provider_metadata, resolve_presets_for_provider, split_option_fields
 
 PLUGIN_ID = "ai"
 SECRET_MASK = "***"
@@ -26,7 +27,7 @@ RUNNER_TOKEN_SECRET = "runner_token"
 AGENT_SECRET_PREFIX = "agent_secret_env:"
 
 EXECUTION_MODES = ("remote_runner", "local")
-DEFAULT_WORKSPACE_ROOT = "/data/workspaces"
+DEFAULT_SANDBOX_ROOT = "/data/workspaces"
 DEFAULT_HOME_ROOT = "/data/home"
 DEFAULT_EXECUTION = {
     "mode": "remote_runner",
@@ -37,7 +38,6 @@ DEFAULT_EXECUTION = {
     "max_concurrency": 4,
     "max_runs_per_user": 2,
     "max_automation_concurrency": 8,
-    "workspace_root": DEFAULT_WORKSPACE_ROOT,
 }
 
 AGENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -73,7 +73,8 @@ FORBIDDEN_ENV_KEYS = frozenset(
 FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_")
 PROJECT_TOP_LEVEL_KEYS = frozenset({"inherit_global_agents", "bound_agent_ids", "default_agent_id", "agent_overrides"})
 PROJECT_READONLY_KEYS = frozenset({"workspace_root", "max_timeout_seconds"})
-PROJECT_OVERRIDE_KEYS = frozenset({"working_dir", "default_model", "timeout_seconds", "credentials", "secret_env", "knowledge_dataset_ids", "knowledge_retrieval_mode"})
+PROJECT_OVERRIDE_KEYS = frozenset({"default_model", "timeout_seconds", "credentials", "secret_env", "default_options"})
+PROJECT_LEGACY_IGNORED_OVERRIDE_KEYS = frozenset({"working_dir", "knowledge_dataset_ids", "knowledge_retrieval_mode"})
 
 
 class AgentConfigError(ValueError):
@@ -143,12 +144,18 @@ def normalize_posix_dir(value: Any, name: str, *, allow_placeholder: bool = Fals
     return normalized
 
 
-def is_within(path: str, root: str) -> bool:
-    try:
-        PurePosixPath(path).relative_to(PurePosixPath(root))
-        return True
-    except ValueError:
-        return False
+def get_sandbox_root() -> str:
+    raw = str(os.environ.get("AI_RUNNER_SANDBOX_ROOT") or "").strip()
+    if not raw:
+        return DEFAULT_SANDBOX_ROOT
+    normalized = normalize_posix_dir(raw, "AI_RUNNER_SANDBOX_ROOT")
+    if normalized == "/":
+        return DEFAULT_SANDBOX_ROOT
+    return normalized
+
+
+def build_session_sandbox_dir(project_id: int, session_id: int) -> str:
+    return str(PurePosixPath(get_sandbox_root()) / f"p_{int(project_id)}" / f"s_{int(session_id)}")
 
 
 def _keep_or_encrypt(raw_value: Any, existing_encrypted: Any) -> str | None:
@@ -339,9 +346,6 @@ def normalize_execution(raw: Any) -> dict[str, Any]:
         maximum=max_timeout,
         default=min(DEFAULT_EXECUTION["default_timeout_seconds"], max_timeout),
     )
-    workspace_root = normalize_posix_dir(raw.get("workspace_root"), "execution.workspace_root") or DEFAULT_WORKSPACE_ROOT
-    if workspace_root == "/":
-        raise AgentConfigError("execution.workspace_root 不能是根目录。")
     raw_runners = raw.get("runners") or {}
     if not isinstance(raw_runners, dict):
         raise AgentConfigError("execution.runners 必须是对象。")
@@ -388,11 +392,16 @@ def normalize_execution(raw: Any) -> dict[str, Any]:
             maximum=256,
             default=DEFAULT_EXECUTION["max_automation_concurrency"],
         ),
-        "workspace_root": workspace_root,
     }
 
 
-def _validate_options(raw: Any, provider_metadata: dict[str, Any] | None, name: str) -> dict[str, Any]:
+def _validate_options(
+    raw: Any,
+    provider_metadata: dict[str, Any] | None,
+    name: str,
+    *,
+    allowed_scopes: tuple[str, ...] = ("agent", "runtime"),
+) -> dict[str, Any]:
     if raw in (None, ""):
         return {}
     if not isinstance(raw, dict):
@@ -408,6 +417,9 @@ def _validate_options(raw: Any, provider_metadata: dict[str, Any] | None, name: 
         field_def = fields.get(key)
         if field_def is None:
             raise AgentConfigError(f"{name} 包含未知选项 {key}。")
+        scope = str(field_def.get("scope") or "runtime")
+        if scope not in allowed_scopes:
+            raise AgentConfigError(f"{name}.{key} 为通道级配置，仅可在全局配置中修改。")
         field_type = field_def.get("type", "string")
         if field_type == "bool":
             value = bool(value)
@@ -419,6 +431,14 @@ def _validate_options(raw: Any, provider_metadata: dict[str, Any] | None, name: 
             value = "" if value is None else str(value)
         result[key] = value
     return result
+
+
+def validate_runtime_options(
+    raw: Any,
+    provider_metadata: dict[str, Any] | None,
+    name: str = "options",
+) -> dict[str, Any]:
+    return _validate_options(raw, provider_metadata, name, allowed_scopes=("runtime",))
 
 
 def normalize_agent(
@@ -483,7 +503,6 @@ def normalize_agent(
         "executable": executable,
         "default_model": default_model,
         "available_models": available_models,
-        "working_dir": normalize_posix_dir(raw.get("working_dir"), f"{name_prefix}.working_dir", allow_placeholder=True),
         "home_dir": normalize_posix_dir(raw.get("home_dir"), f"{name_prefix}.home_dir"),
         "timeout_seconds": timeout_seconds,
         "extra_args": _as_str_list(raw.get("extra_args"), f"{name_prefix}.extra_args"),
@@ -545,6 +564,7 @@ def serialize_global_config(config: dict[str, Any], secrets: dict[str, Any]) -> 
         if not isinstance(agent, dict):
             continue
         item = copy.deepcopy(agent)
+        item.pop("working_dir", None)
         item["credentials"] = dict(agent.get("credentials") or {})
         item["secret_env"] = {key: SECRET_MASK for key in _collect_agent_secrets(secrets, str(agent.get("id") or ""))}
         agents.append(item)
@@ -604,10 +624,6 @@ def list_global_agents() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _project_root(workspace_root: str, project_id: int) -> str:
-    return str(PurePosixPath(workspace_root) / str(project_id))
-
-
 def normalize_project_config(
     project_id: int,
     raw: Any,
@@ -644,7 +660,6 @@ def normalize_project_config(
     raw_overrides = raw.get("agent_overrides") or {}
     if not isinstance(raw_overrides, dict):
         raise AgentConfigError("agent_overrides 必须是对象。")
-    project_root = _project_root(execution["workspace_root"], project_id)
     overrides: dict[str, dict[str, Any]] = {}
     secrets: dict[str, str] = {}
     for agent_id, raw_override in raw_overrides.items():
@@ -654,23 +669,21 @@ def normalize_project_config(
             raise AgentConfigError(f"Agent {agent_id} 不存在于全局配置。")
         if not isinstance(raw_override, dict):
             raise AgentConfigError(f"{name} 必须是对象。")
-        forbidden = sorted(set(raw_override) - PROJECT_OVERRIDE_KEYS)
+        cleaned_override = {
+            key: value for key, value in raw_override.items() if key not in PROJECT_LEGACY_IGNORED_OVERRIDE_KEYS
+        }
+        forbidden = sorted(set(cleaned_override) - PROJECT_OVERRIDE_KEYS)
         if forbidden:
             raise AgentConfigError(f"项目级不允许覆写 {', '.join(forbidden)}，这些只能在全局配置中设置。")
         override: dict[str, Any] = {}
-        working_dir = normalize_posix_dir(raw_override.get("working_dir"), f"{name}.working_dir")
-        if working_dir:
-            if not is_within(working_dir, project_root):
-                raise AgentConfigError(f"{name}.working_dir 必须位于 {project_root}/ 下。")
-            override["working_dir"] = working_dir
-        default_model = validate_model_name(raw_override.get("default_model"), f"{name}.default_model")
+        default_model = validate_model_name(cleaned_override.get("default_model"), f"{name}.default_model")
         if default_model:
             available = agent.get("available_models") or []
             if available and default_model not in available:
                 raise AgentConfigError(f"{name}.default_model 必须在 {', '.join(available)} 内。")
             override["default_model"] = default_model
         timeout_seconds = _as_int(
-            raw_override.get("timeout_seconds"),
+            cleaned_override.get("timeout_seconds"),
             f"{name}.timeout_seconds",
             minimum=0,
             maximum=execution["max_timeout_seconds"],
@@ -682,14 +695,14 @@ def normalize_project_config(
         metadata = get_provider_metadata(provider, agent["provider"]) if provider is not None else None
         existing_override = existing_overrides.get(agent_id) if isinstance(existing_overrides.get(agent_id), dict) else {}
         override_credentials = _validate_credentials(
-            raw_override.get("credentials"),
+            cleaned_override.get("credentials"),
             provider_metadata=metadata,
             existing_credentials=existing_override.get("credentials"),
             name=f"{name}.credentials",
             preserve_existing_only=metadata is None,
         )
         override_secrets = _validate_secret_env(
-            raw_override.get("secret_env"),
+            cleaned_override.get("secret_env"),
             agent_id=agent_id,
             existing_secrets=existing_secrets,
             allowed_keys=metadata["secret_env_keys"] if metadata is not None else None,
@@ -706,16 +719,15 @@ def normalize_project_config(
                 raise AgentConfigError("项目级配置自定义 Base URL 时必须同时配置项目级 API Key，不能复用全局凭证。")
         if override_credentials:
             override["credentials"] = override_credentials
-        raw_kb_ids = raw_override.get("knowledge_dataset_ids")
-        if raw_kb_ids not in (None, ""):
-            kb_ids = [item.strip() for item in _as_str_list(raw_kb_ids, f"{name}.knowledge_dataset_ids") if item.strip()]
-            if kb_ids:
-                override["knowledge_dataset_ids"] = list(dict.fromkeys(kb_ids))
-        raw_kb_mode = _as_str(raw_override.get("knowledge_retrieval_mode"))
-        if raw_kb_mode:
-            if raw_kb_mode not in {"auto", "mcp", "inject"}:
-                raise AgentConfigError(f"{name}.knowledge_retrieval_mode 必须是 auto、mcp 或 inject。")
-            override["knowledge_retrieval_mode"] = raw_kb_mode
+        raw_default_options = cleaned_override.get("default_options")
+        if raw_default_options not in (None, ""):
+            default_options = validate_runtime_options(
+                raw_default_options,
+                metadata,
+                f"{name}.default_options",
+            )
+            if default_options:
+                override["default_options"] = default_options
         secrets.update(override_secrets)
         if override:
             overrides[agent_id] = override
@@ -730,7 +742,17 @@ def normalize_project_config(
 
 def serialize_project_config(config: dict[str, Any], secrets: dict[str, Any]) -> dict[str, Any]:
     config = config if isinstance(config, dict) else {}
-    overrides = copy.deepcopy(config.get("agent_overrides") or {})
+    overrides = {}
+    for agent_id, raw_override in (config.get("agent_overrides") or {}).items():
+        if not isinstance(raw_override, dict):
+            continue
+        cleaned = {
+            key: copy.deepcopy(value)
+            for key, value in raw_override.items()
+            if key not in PROJECT_LEGACY_IGNORED_OVERRIDE_KEYS
+        }
+        if cleaned:
+            overrides[agent_id] = cleaned
     secret_agents = {
         name[len(AGENT_SECRET_PREFIX):].split(":", 1)[0]
         for name in secrets
@@ -745,7 +767,6 @@ def serialize_project_config(config: dict[str, Any], secrets: dict[str, Any]) ->
         "bound_agent_ids": list(config.get("bound_agent_ids") or []),
         "default_agent_id": str(config.get("default_agent_id") or ""),
         "agent_overrides": overrides,
-        "workspace_root": execution["workspace_root"],
         "max_timeout_seconds": execution["max_timeout_seconds"],
     }
 
@@ -809,17 +830,44 @@ class ResolvedAgent:
     executable: str
     default_model: str
     available_models: list[str]
-    working_dir: str
     home_dir: str
     timeout_seconds: int
     extra_args: list[str]
     options: dict[str, Any]
     env: dict[str, str] = field(default_factory=dict, repr=False)
     runner: str = ""
-    knowledge_dataset_ids: list[str] = field(default_factory=list)
-    knowledge_retrieval_mode: str = "auto"
+
+    def runtime_default_options(self) -> dict[str, Any]:
+        _, runtime_fields = split_option_fields(self.metadata)
+        runtime_keys = {item["key"] for item in runtime_fields}
+        return {key: value for key, value in (self.options or {}).items() if key in runtime_keys}
+
+    def resolve_runtime_options(
+        self,
+        *,
+        execution_mode: str = "",
+        reasoning_effort: str = "",
+        options: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], list[str]]:
+        effective = self.runtime_default_options()
+        try:
+            preset_options, ignored = resolve_presets_for_provider(
+                self.provider,
+                self.metadata,
+                execution_mode=execution_mode,
+                reasoning_effort=reasoning_effort,
+            )
+        except ValueError as exc:
+            raise AgentConfigError(str(exc)) from exc
+        if preset_options:
+            effective.update(validate_runtime_options(preset_options, self.metadata, "presets"))
+        if options not in (None, ""):
+            explicit = validate_runtime_options(options, self.metadata, "options")
+            effective.update(explicit)
+        return effective, ignored
 
     def to_public_dict(self) -> dict[str, Any]:
+        _, runtime_fields = split_option_fields(self.metadata)
         return {
             "id": self.id,
             "name": self.name,
@@ -834,8 +882,9 @@ class ResolvedAgent:
             "supports_native_session": bool(self.metadata.get("supports_native_session")),
             "supports_model_override": bool(self.metadata.get("supports_model_override")),
             "supports_dynamic_mcp": bool(self.metadata.get("supports_dynamic_mcp")),
-            "knowledge_dataset_ids": list(self.knowledge_dataset_ids),
-            "knowledge_retrieval_mode": self.knowledge_retrieval_mode,
+            "supported_presets": copy.deepcopy(self.metadata.get("supported_presets") or {}),
+            "runtime_option_fields": copy.deepcopy(runtime_fields),
+            "default_options": self.runtime_default_options(),
         }
 
     def resolve_model(self, requested: str) -> str:
@@ -881,8 +930,6 @@ def _resolve(
     elif provider is None:
         available, reason = False, f"厂商插件 {provider_key} 未安装或未启用。"
 
-    working_dir = override.get("working_dir") or agent.get("working_dir") or f"{execution['workspace_root']}/{{project_id}}"
-    working_dir = working_dir.replace("{project_id}", str(project_id))
     base_home_dir = agent.get("home_dir") or f"{DEFAULT_HOME_ROOT}/{agent_id}"
     global_credentials = dict(agent.get("credentials") or {})
     project_credentials = dict(override.get("credentials") or {})
@@ -915,6 +962,15 @@ def _resolve(
             env.update(global_credentials)
             env.update(_decrypt_map(_collect_agent_secrets(global_secrets, agent_id)))
 
+    merged_options = dict(agent.get("options") or {})
+    project_default_options = override.get("default_options")
+    if isinstance(project_default_options, dict) and project_default_options:
+        _, runtime_fields = split_option_fields(metadata)
+        runtime_keys = {item["key"] for item in runtime_fields}
+        for key, value in project_default_options.items():
+            if not runtime_keys or key in runtime_keys:
+                merged_options[key] = value
+
     supports_model_override = bool(metadata.get("supports_model_override"))
     return ResolvedAgent(
         id=agent_id,
@@ -927,15 +983,12 @@ def _resolve(
         executable=agent.get("executable") or metadata.get("default_executable") or provider_key,
         default_model=(override.get("default_model") or agent.get("default_model") or "") if supports_model_override else "",
         available_models=list(agent.get("available_models") or []) if supports_model_override else [],
-        working_dir=str(PurePosixPath(working_dir)),
         home_dir=str(PurePosixPath(home_dir)),
         timeout_seconds=timeout,
         extra_args=list(agent.get("extra_args") or []),
-        options=dict(agent.get("options") or {}),
+        options=merged_options,
         env=env,
         runner=_as_str(agent.get("runner")),
-        knowledge_dataset_ids=list(override.get("knowledge_dataset_ids") or []),
-        knowledge_retrieval_mode=str(override.get("knowledge_retrieval_mode") or "auto"),
     )
 
 
@@ -1121,7 +1174,6 @@ def resolve_global_probe_context(
         executable=resolved_executable,
         default_model="",
         available_models=[],
-        working_dir=str(PurePosixPath(resolved_home)),
         home_dir=str(PurePosixPath(resolved_home)),
         timeout_seconds=15,
         extra_args=[],

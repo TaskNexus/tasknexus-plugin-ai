@@ -16,15 +16,21 @@ export type ProviderCredentialField = {
   default?: string
 }
 
+export type ProviderOptionScope = 'agent' | 'runtime'
+
+export type ProviderSupportedPresets = {
+  execution_mode?: string[]
+  reasoning_effort?: string[]
+}
+
 export type ProviderOptionField = {
   key: string
   label: string
   type: 'bool' | 'select' | 'string'
+  scope?: ProviderOptionScope
   choices?: ProviderOptionChoice[]
   default?: unknown
-  /** Any non-default value is dangerous. */
   dangerous?: boolean
-  /** These values are dangerous. */
   dangerous_values?: unknown[]
   description?: string
 }
@@ -37,7 +43,9 @@ export type ProviderMeta = {
   default_runner?: string
   supports_native_session: boolean
   supports_model_override: boolean
+  supports_dynamic_mcp?: boolean
   supports_dynamic_models?: boolean
+  supported_presets?: ProviderSupportedPresets
   suggested_models: string[]
   credential_fields?: ProviderCredentialField[]
   secret_env_keys: string[]

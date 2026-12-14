@@ -29,6 +29,11 @@ import { AgentSelectors } from '../components/agent-selectors'
 import { ChatWelcome } from '../components/chat-welcome'
 import { Composer } from '../components/composer'
 import { MessageList } from '../components/message-list'
+import {
+  EMPTY_RUNTIME_OPTIONS,
+  RuntimeOptionsControl,
+  type ChatRuntimeOptionsState,
+} from '../components/runtime-options-control'
 import { SessionSidebar } from '../components/session-sidebar'
 import { useChatConversation } from '../use-chat-conversation'
 
@@ -68,6 +73,7 @@ export default function ChatPage() {
   const projectsQuery = useChatProjects()
   const conversation = useChatConversation()
   const [selection, setSelection] = useState<ChatSelection>(emptySelection)
+  const [runtimeOptions, setRuntimeOptions] = useState<ChatRuntimeOptionsState>(EMPTY_RUNTIME_OPTIONS)
   const [selectedKnowledgeIds, setSelectedKnowledgeIds] = useState<string[]>([])
   const [input, setInput] = useState('')
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -110,8 +116,12 @@ export default function ChatPage() {
   const busy = conversation.running || conversation.sending || conversation.loadingHistory
   const agent = resolved.agent
   const activeProject = projects.find((project) => project.id === resolved.projectId) ?? null
-  const availableKnowledgeDatasets = activeProject?.knowledge_datasets ?? []
-  const knowledgeEnabled = Boolean(activeProject?.knowledge_available && availableKnowledgeDatasets.length > 0)
+  const knowledgeProvider = activeProject?.context_providers?.knowledge
+  const availableKnowledgeDatasets = knowledgeProvider?.resources ?? activeProject?.knowledge_datasets ?? []
+  const knowledgeEnabled = Boolean(
+    (knowledgeProvider?.available ?? activeProject?.knowledge_available) &&
+      availableKnowledgeDatasets.length > 0,
+  )
   const nativeSessionId = conversation.liveNativeSessionId || activeSession?.native_session_id || ''
 
   // Restore the session from ?session= once, so a page refresh re-attaches to its active run.
@@ -148,7 +158,6 @@ export default function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversation.sessionId])
 
-  // An open session is bound to its project, agent and model.
   useEffect(() => {
     if (!activeSession) return
     setSelection({
@@ -156,13 +165,17 @@ export default function ChatPage() {
       agentId: activeSession.agent_id || null,
       model: activeSession.model || null,
     })
-    setSelectedKnowledgeIds(activeSession.knowledge_dataset_ids ?? [])
+    const kbAttachment = activeSession.context_attachments?.knowledge
+    const attachedIds = Array.isArray(kbAttachment?.dataset_ids)
+      ? kbAttachment.dataset_ids.map(String)
+      : (activeSession.knowledge_dataset_ids ?? [])
+    setSelectedKnowledgeIds(attachedIds)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSession?.id])
 
   useEffect(() => {
-    if (activeSession) return
-    setSelectedKnowledgeIds(agent?.knowledge_dataset_ids ?? [])
+    setRuntimeOptions(EMPTY_RUNTIME_OPTIONS)
+    if (!activeSession) setSelectedKnowledgeIds([])
   }, [activeSession, agent?.id])
 
   const removeSession = useMutation({
@@ -220,7 +233,17 @@ export default function ChatPage() {
       projectId: resolved.projectId,
       agentId: agent.id,
       model: resolved.model,
-      ...(knowledgeEnabled ? { knowledgeDatasetIds: selectedKnowledgeIds } : {}),
+      executionMode: runtimeOptions.executionMode,
+      reasoningEffort: runtimeOptions.reasoningEffort,
+      options: runtimeOptions.options,
+      ...(knowledgeEnabled
+        ? {
+            contextAttachments:
+              selectedKnowledgeIds.length > 0
+                ? { knowledge: { dataset_ids: selectedKnowledgeIds } }
+                : {},
+          }
+        : {}),
     })
     if (!ok) setInput((current) => current || content)
   }
@@ -370,15 +393,23 @@ export default function ChatPage() {
                   })
                 }
               />
+              <RuntimeOptionsControl
+                agent={agent ?? null}
+                value={runtimeOptions}
+                disabled={busy || readOnly}
+                onChange={setRuntimeOptions}
+              />
               {knowledgeEnabled && (
                 <div className="min-w-[160px] max-w-[260px]">
                   <MultiSelect
                     value={selectedKnowledgeIds}
                     disabled={busy || readOnly}
-                    placeholder="挂载知识库（可选）"
+                    placeholder={t('runtimeOptions.knowledgePlaceholder')}
                     options={availableKnowledgeDatasets.map((dataset) => ({
                       value: dataset.id,
-                      label: dataset.is_shared ? `${dataset.name}（共享）` : dataset.name,
+                      label: dataset.is_shared
+                        ? `${dataset.name}${t('runtimeOptions.knowledgeSharedSuffix')}`
+                        : dataset.name,
                     }))}
                     onChange={(nextIds) => setSelectedKnowledgeIds(nextIds)}
                   />

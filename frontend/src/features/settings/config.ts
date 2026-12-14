@@ -20,7 +20,6 @@ export type ExecutionConfig = {
   max_timeout_seconds: number
   max_concurrency: number
   max_runs_per_user: number
-  workspace_root: string
 }
 
 export type GlobalAgentConfig = {
@@ -32,7 +31,6 @@ export type GlobalAgentConfig = {
   executable: string
   default_model: string
   available_models: string[]
-  working_dir: string
   home_dir: string
   timeout_seconds: number
   extra_args: string[]
@@ -45,13 +43,11 @@ export type GlobalAgentConfig = {
 export type AiGlobalConfig = { execution: ExecutionConfig; agents: GlobalAgentConfig[] }
 
 export type AgentOverride = {
-  working_dir: string
   default_model: string
   timeout_seconds: number
   credentials: Record<string, string>
   secret_env: Record<string, string>
-  knowledge_dataset_ids?: string[]
-  knowledge_retrieval_mode?: 'auto' | 'mcp' | 'inject'
+  default_options: Record<string, unknown>
 }
 
 export type AiProjectConfig = {
@@ -61,10 +57,8 @@ export type AiProjectConfig = {
   agent_overrides: Record<string, AgentOverride>
 }
 
-/** Read-only hints the backend may add to the project config response (not part of the payload). */
-export type ProjectConfigHints = { workspace_root: string; max_timeout_seconds: number }
+export type ProjectConfigHints = { max_timeout_seconds: number }
 
-export const DEFAULT_WORKSPACE_ROOT = '/data/workspaces'
 export const DEFAULT_MAX_TIMEOUT_SECONDS = 7200
 
 export const defaultExecution: ExecutionConfig = {
@@ -76,10 +70,7 @@ export const defaultExecution: ExecutionConfig = {
   max_timeout_seconds: DEFAULT_MAX_TIMEOUT_SECONDS,
   max_concurrency: 4,
   max_runs_per_user: 2,
-  workspace_root: DEFAULT_WORKSPACE_ROOT,
 }
-
-export const DEFAULT_AGENT_WORKING_DIR = '/data/workspaces/{project_id}'
 
 export const FORBIDDEN_ENV_KEYS = new Set([
   'PATH',
@@ -143,7 +134,6 @@ export function normalizeAgent(raw: unknown): GlobalAgentConfig {
     executable: text(item.executable),
     default_model: text(item.default_model),
     available_models: stringList(item.available_models),
-    working_dir: text(item.working_dir),
     home_dir: text(item.home_dir),
     timeout_seconds: toInt(item.timeout_seconds, 0),
     extra_args: stringList(item.extra_args),
@@ -181,7 +171,6 @@ export function normalizeGlobalConfig(raw: unknown): AiGlobalConfig {
       max_timeout_seconds: toInt(execution.max_timeout_seconds, defaultExecution.max_timeout_seconds),
       max_concurrency: toInt(execution.max_concurrency, defaultExecution.max_concurrency),
       max_runs_per_user: toInt(execution.max_runs_per_user, defaultExecution.max_runs_per_user),
-      workspace_root: text(execution.workspace_root) || defaultExecution.workspace_root,
     },
     agents: Array.isArray(config.agents) ? config.agents.map(normalizeAgent) : [],
   }
@@ -213,7 +202,6 @@ export function createAgent(
     provider: providerKey,
     enabled: true,
     runner: preferredRunner,
-    working_dir: DEFAULT_AGENT_WORKING_DIR,
   })
 }
 
@@ -246,6 +234,19 @@ export function dangerousFields(agent: GlobalAgentConfig, provider: ProviderMeta
   return (provider?.option_fields ?? []).filter((field) =>
     isDangerousValue(field, optionValue(field, agent.options)),
   )
+}
+
+export function splitOptionFields(provider: ProviderMeta | undefined): {
+  agentFields: ProviderOptionField[]
+  runtimeFields: ProviderOptionField[]
+} {
+  const agentFields: ProviderOptionField[] = []
+  const runtimeFields: ProviderOptionField[] = []
+  for (const field of provider?.option_fields ?? []) {
+    if (field.scope === 'agent') agentFields.push(field)
+    else runtimeFields.push(field)
+  }
+  return { agentFields, runtimeFields }
 }
 
 function coerceOption(field: ProviderOptionField, value: unknown) {
@@ -336,9 +337,6 @@ export function validateGlobalConfig(
       return { agentIndex: null, code: 'extraRunnerUrlInvalid' }
     }
   }
-  if (!execution.workspace_root.startsWith('/')) {
-    return { agentIndex: null, code: 'workspaceRootAbsolute' }
-  }
   const ids = config.agents.map((agent) => agent.id)
   for (const [index, agent] of config.agents.entries()) {
     const idProblem = agentIdProblem(agent.id, ids)
@@ -357,26 +355,6 @@ export function validateGlobalConfig(
     if (credentialProblem) return { agentIndex: index, code: `credentials.${credentialProblem}` }
   }
   return null
-}
-
-/**
- * Lexical check mirroring the backend (PurePosixPath): absolute, no `..`,
- * and inside `<workspace_root>/<project_id>/`.
- */
-export function workingDirProblem(
-  path: string,
-  workspaceRoot: string,
-  projectId: string | number,
-): 'absolute' | 'dotdot' | 'outside' | null {
-  const value = path.trim()
-  if (!value) return null
-  if (!value.startsWith('/')) return 'absolute'
-  const segments = value.split('/').filter((segment) => segment && segment !== '.')
-  if (segments.includes('..')) return 'dotdot'
-  const normalized = `/${segments.join('/')}`
-  const rootSegments = workspaceRoot.split('/').filter((segment) => segment && segment !== '.')
-  const base = `/${[...rootSegments, String(projectId)].join('/')}`
-  return normalized === base || normalized.startsWith(`${base}/`) ? null : 'outside'
 }
 
 // ---------- serialization ----------
@@ -461,7 +439,6 @@ export function serializeAgent(
       provider && !provider.supports_model_override ? '' : agent.default_model.trim(),
     available_models:
       provider && !provider.supports_model_override ? [] : cleanList(agent.available_models),
-    working_dir: agent.working_dir.trim(),
     home_dir: agent.home_dir.trim(),
     timeout_seconds: Math.max(0, agent.timeout_seconds),
     extra_args: agent.extra_args.map((arg) => arg.trim()).filter(Boolean),
@@ -495,7 +472,6 @@ export function serializeGlobalConfig(
       runner_url: config.execution.runner_url.trim(),
       runner_token: runnerTokenDraft.trim() || baseline.execution.runner_token || '',
       runners,
-      workspace_root: config.execution.workspace_root.trim().replace(/\/+$/, '') || '/',
     },
     agents: config.agents.map((agent) =>
       serializeAgent(agent, baselineAgents.get(agent.id), providers.get(agent.provider)),
@@ -505,28 +481,22 @@ export function serializeGlobalConfig(
 
 function normalizeOverride(raw: unknown): AgentOverride {
   const item = isRecord(raw) ? raw : {}
-  const rawMode = text(item.knowledge_retrieval_mode)
-  const mode = rawMode === 'mcp' || rawMode === 'inject' ? rawMode : 'auto'
   return {
-    working_dir: text(item.working_dir),
     default_model: text(item.default_model),
     timeout_seconds: toInt(item.timeout_seconds, 0),
     credentials: stringRecord(item.credentials),
     secret_env: stringRecord(item.secret_env),
-    knowledge_dataset_ids: cleanList(stringList(item.knowledge_dataset_ids)),
-    knowledge_retrieval_mode: mode,
+    default_options: isRecord(item.default_options) ? { ...item.default_options } : {},
   }
 }
 
 export function emptyOverride(): AgentOverride {
   return {
-    working_dir: '',
     default_model: '',
     timeout_seconds: 0,
     credentials: {},
     secret_env: {},
-    knowledge_dataset_ids: [],
-    knowledge_retrieval_mode: 'auto',
+    default_options: {},
   }
 }
 
@@ -549,7 +519,6 @@ export function normalizeProjectConfig(raw: unknown): AiProjectConfig {
 export function projectConfigHints(raw: unknown): ProjectConfigHints {
   const config = isRecord(raw) ? raw : {}
   return {
-    workspace_root: text(config.workspace_root) || DEFAULT_WORKSPACE_ROOT,
     max_timeout_seconds: toInt(config.max_timeout_seconds, DEFAULT_MAX_TIMEOUT_SECONDS),
   }
 }
@@ -561,6 +530,7 @@ export function serializeProjectConfig(
     knownAgentIds?: string[]
     secretKeysFor: (agentId: string) => string[] | undefined
     credentialKeysFor?: (agentId: string) => string[] | undefined
+    runtimeOptionFieldsFor?: (agentId: string) => ProviderOptionField[] | undefined
   },
 ) {
   const known = options.knownAgentIds ? new Set(options.knownAgentIds) : null
@@ -571,16 +541,22 @@ export function serializeProjectConfig(
     const secretEnv = secretEnvPayload(override.secret_env, savedKeys, options.secretKeysFor(agentId))
     const credentials = credentialsPayload(override.credentials, options.credentialKeysFor?.(agentId))
     const entry: Partial<AgentOverride> = {}
-    if (override.working_dir.trim()) entry.working_dir = override.working_dir.trim()
     if (override.default_model.trim()) entry.default_model = override.default_model.trim()
     if (override.timeout_seconds > 0) entry.timeout_seconds = override.timeout_seconds
     if (Object.keys(credentials).length > 0) entry.credentials = credentials
     if (Object.keys(secretEnv).length > 0) entry.secret_env = secretEnv
-    const kbIds = cleanList(override.knowledge_dataset_ids ?? [])
-    if (kbIds.length > 0) entry.knowledge_dataset_ids = kbIds
-    if (override.knowledge_retrieval_mode && override.knowledge_retrieval_mode !== 'auto') {
-      entry.knowledge_retrieval_mode = override.knowledge_retrieval_mode
+    const runtimeFields = options.runtimeOptionFieldsFor?.(agentId)
+    const defaultOptions: Record<string, unknown> = {}
+    if (runtimeFields) {
+      for (const field of runtimeFields) {
+        if (field.key in override.default_options && override.default_options[field.key] !== undefined) {
+          defaultOptions[field.key] = coerceOption(field, override.default_options[field.key])
+        }
+      }
+    } else {
+      Object.assign(defaultOptions, override.default_options)
     }
+    if (Object.keys(defaultOptions).length > 0) entry.default_options = defaultOptions
     if (Object.keys(entry).length > 0) overrides[agentId] = entry
   }
   return {

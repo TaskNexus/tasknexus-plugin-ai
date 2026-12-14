@@ -25,12 +25,13 @@ import {
   isDangerousValue,
   optionValue,
   providerCredentialFields,
+  splitOptionFields,
   type ExecutionRunnerConfig,
   type GlobalAgentConfig,
 } from './config'
 import { CredentialFieldsEditor, EnvEditor, NumberInput } from './form-controls'
 
-function OptionField({
+export function OptionField({
   field,
   value,
   onChange,
@@ -40,30 +41,24 @@ function OptionField({
   onChange: (value: unknown) => void
 }) {
   const { t } = useTranslation('aiSettings')
-  const dangerous = isDangerousValue(field, value)
+  const elevated = isDangerousValue(field, value)
   const label = (
-    <span className={cn('inline-flex items-center gap-1', dangerous && 'text-text-destructive')}>
-      {dangerous && <span className="icon-[ri--alarm-warning-line] size-3.5" />}
-      {field.label || field.key}
+    <span className="inline-flex items-center gap-1.5">
+      <span>{field.label || field.key}</span>
+      {elevated && (
+        <Badge tone="orange" icon="icon-[ri--shield-flash-line]">
+          {t('agent.dangerValue')}
+        </Badge>
+      )}
     </span>
   )
-  const error = dangerous ? t('agent.dangerousValue') : undefined
+  const hint = elevated ? t('agent.dangerousValue') : field.description
   if (field.type === 'bool') {
     return (
-      <div
-        className={cn(
-          'flex items-start justify-between gap-4 rounded-lg border-[0.5px] px-3 py-2.5',
-          dangerous
-            ? 'border-state-destructive-border bg-state-destructive-hover'
-            : 'border-divider-regular',
-        )}
-      >
+      <div className="flex items-start justify-between gap-4 rounded-lg border-[0.5px] border-divider-regular px-3 py-2.5">
         <div className="flex min-w-0 flex-col gap-0.5">
           <span className="system-sm-medium text-text-primary">{label}</span>
-          {field.description && (
-            <span className="text-text-tertiary system-xs-regular">{field.description}</span>
-          )}
-          {error && <span className="text-text-destructive system-xs-medium">{error}</span>}
+          {hint && <span className="text-text-tertiary system-xs-regular">{hint}</span>}
         </div>
         <Switch checked={value === true || value === 'true'} onChange={onChange} />
       </div>
@@ -71,30 +66,22 @@ function OptionField({
   }
   if (field.type === 'select') {
     return (
-      <Field label={label} hint={field.description} error={error}>
-        <div
-          className={cn(
-            'rounded-lg',
-            dangerous && 'ring-1 ring-components-input-border-destructive',
-          )}
-        >
-          <Select
-            value={String(value ?? '')}
-            options={(field.choices ?? []).map((choice) => ({
-              value: String(choice.value),
-              label: choice.label || String(choice.value),
-            }))}
-            onChange={onChange}
-          />
-        </div>
+      <Field label={label} hint={hint}>
+        <Select
+          value={String(value ?? '')}
+          options={(field.choices ?? []).map((choice) => ({
+            value: String(choice.value),
+            label: choice.label || String(choice.value),
+          }))}
+          onChange={onChange}
+        />
       </Field>
     )
   }
   return (
-    <Field label={label} hint={field.description} error={error}>
+    <Field label={label} hint={hint}>
       <Input
         value={String(value ?? '')}
-        invalid={dangerous}
         onChange={(event) => onChange(event.target.value)}
       />
     </Field>
@@ -136,6 +123,7 @@ export function AgentEditorCard({
   const providerMissing = Boolean(agent.provider) && !provider
   const idProblem = agentIdProblem(agent.id, allIds)
   const dangers = dangerousFields(agent, provider)
+  const { agentFields, runtimeFields } = splitOptionFields(provider)
   const update = (patch: Partial<GlobalAgentConfig>) => onChange({ ...agent, ...patch })
 
   const checkMutation = useMutation({
@@ -259,12 +247,7 @@ export function AgentEditorCard({
   ]
 
   return (
-    <Panel
-      className={cn(
-        'flex flex-col gap-4 p-4',
-        dangers.length > 0 && 'border-state-destructive-border',
-      )}
-    >
+    <Panel className="flex flex-col gap-4 p-4">
       <div className="flex items-center gap-3">
         <Switch
           checked={agent.enabled}
@@ -291,7 +274,7 @@ export function AgentEditorCard({
           provider && <Badge tone="gray">{provider.display_name || provider.provider}</Badge>
         )}
         {dangers.length > 0 && (
-          <Badge tone="red" icon="icon-[ri--alarm-warning-line]">
+          <Badge tone="orange" icon="icon-[ri--shield-flash-line]">
             {t('agent.dangerBadge')}
           </Badge>
         )}
@@ -453,16 +436,6 @@ export function AgentEditorCard({
                 </Field>
               )
             )}
-            <Field
-              label={t('agent.workingDir')}
-              hint={t('agent.workingDirHint', { placeholder: '{project_id}' })}
-            >
-              <Input
-                value={agent.working_dir}
-                placeholder="/data/workspaces/{project_id}"
-                onChange={(event) => update({ working_dir: event.target.value })}
-              />
-            </Field>
             <Field label={t('agent.homeDir')} hint={t('agent.homeDirHint')}>
               <Input
                 value={agent.home_dir}
@@ -497,20 +470,41 @@ export function AgentEditorCard({
             />
           </div>
 
-          {provider && provider.option_fields.length > 0 && (
+          {provider && agentFields.length > 0 && (
             <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
-              <span className="text-text-tertiary system-xs-medium-uppercase">
-                {t('agent.options')}
-              </span>
-              {dangers.length > 0 && (
-                <Alert tone="error" title={t('agent.dangerTitle')}>
-                  {t('agent.dangerDescription', {
-                    fields: dangers.map((field) => field.label || field.key).join('、'),
-                  })}
-                </Alert>
-              )}
+              <div className="flex flex-col gap-0.5">
+                <span className="text-text-tertiary system-xs-medium-uppercase">
+                  {t('agent.agentOptions')}
+                </span>
+                <span className="text-text-tertiary system-xs-regular">
+                  {t('agent.agentOptionsHint')}
+                </span>
+              </div>
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {provider.option_fields.map((field) => (
+                {agentFields.map((field) => (
+                  <OptionField
+                    key={field.key}
+                    field={field}
+                    value={optionValue(field, agent.options)}
+                    onChange={(value) => update({ options: { ...agent.options, [field.key]: value } })}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {provider && runtimeFields.length > 0 && (
+            <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-text-tertiary system-xs-medium-uppercase">
+                  {t('agent.options')}
+                </span>
+                <span className="text-text-tertiary system-xs-regular">
+                  {t('agent.runtimeOptionsHint')}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {runtimeFields.map((field) => (
                   <OptionField
                     key={field.key}
                     field={field}

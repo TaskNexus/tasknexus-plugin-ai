@@ -49,6 +49,10 @@ class FakeProvider:
             "supports_native_session": True,
             "supports_model_override": True,
             "supports_dynamic_mcp": True,
+            "supported_presets": {
+                "execution_mode": ["read_only", "workspace_edit", "auto"],
+                "reasoning_effort": ["low", "medium", "high", "max"],
+            },
             "suggested_models": ["m1"],
             "credential_fields": [
                 {"key": "FAKE_API_KEY", "label": "API Key", "type": "secret"},
@@ -59,12 +63,41 @@ class FakeProvider:
                 {
                     "key": "mode",
                     "type": "select",
-                    "choices": [{"value": "safe"}, {"value": "yolo"}],
+                    "scope": "runtime",
+                    "choices": [{"value": "safe"}, {"value": "edit"}, {"value": "yolo"}],
                     "default": "safe",
                     "dangerous_values": ["yolo"],
-                }
+                },
+                {
+                    "key": "effort",
+                    "type": "select",
+                    "scope": "runtime",
+                    "choices": [{"value": "default"}, {"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "max"}],
+                    "default": "default",
+                },
+                {
+                    "key": "channel_route",
+                    "type": "select",
+                    "scope": "agent",
+                    "choices": [{"value": "default"}, {"value": "direct"}],
+                    "default": "default",
+                },
             ],
         }
+
+    def resolve_presets(self, presets):
+        resolved = {}
+        mode = str(presets.get("execution_mode") or "")
+        if mode == "read_only":
+            resolved["mode"] = "safe"
+        elif mode == "workspace_edit":
+            resolved["mode"] = "edit"
+        elif mode == "auto":
+            resolved["mode"] = "yolo"
+        effort = str(presets.get("reasoning_effort") or "")
+        if effort in ("low", "medium", "high", "max"):
+            resolved["effort"] = effort
+        return resolved
 
     def create_parse_state(self):
         return {}
@@ -208,13 +241,26 @@ class ConfigTests(AiTestMixin, TestCase):
         with self.assertRaises(AgentConfigError):
             normalize_project_config(self.project.id, {"executable": "/bin/sh"})
 
-    def test_project_working_dir_must_stay_in_project_root(self):
-        root = f"/data/workspaces/{self.project.id}"
-        config, _ = normalize_project_config(self.project.id, {"agent_overrides": {"fake-main": {"working_dir": f"{root}/repo"}}})
-        self.assertEqual(config["agent_overrides"]["fake-main"]["working_dir"], f"{root}/repo")
-        for bad in ("/data/workspaces/999/repo", f"{root}/../other", "relative/dir", "/etc"):
-            with self.assertRaises(AgentConfigError):
-                normalize_project_config(self.project.id, {"agent_overrides": {"fake-main": {"working_dir": bad}}})
+    def test_project_ignores_legacy_workspace_and_knowledge_fields_and_validates_default_options(self):
+        config, _ = normalize_project_config(
+            self.project.id,
+            {
+                "agent_overrides": {
+                    "fake-main": {
+                        "working_dir": "/data/workspaces/999/repo",
+                        "knowledge_dataset_ids": ["ds-1"],
+                        "knowledge_retrieval_mode": "mcp",
+                        "default_options": {"mode": "edit"},
+                    }
+                }
+            },
+        )
+        self.assertEqual(config["agent_overrides"]["fake-main"], {"default_options": {"mode": "edit"}})
+        with self.assertRaises(AgentConfigError):
+            normalize_project_config(
+                self.project.id,
+                {"agent_overrides": {"fake-main": {"default_options": {"channel_route": "direct"}}}},
+            )
 
     def test_project_model_and_secret_rules(self):
         with self.assertRaises(AgentConfigError):
@@ -230,16 +276,15 @@ class ConfigTests(AiTestMixin, TestCase):
         self.assertEqual(agent.default_model, "m2")
         self.assertEqual(agent.env["FAKE_API_KEY"], "proj-key")
         self.assertEqual(agent.env["FOO"], "bar")
-        self.assertEqual(agent.working_dir, f"/data/workspaces/{self.project.id}")
         self.assertEqual(agent.home_dir, "/data/home/fake-main")
 
     def test_project_config_exposes_readonly_execution_fields_and_ignores_them_on_save(self):
         from .config_schema import serialize_project_config
 
         serialized = serialize_project_config({}, {})
-        self.assertEqual(serialized["workspace_root"], "/data/workspaces")
+        self.assertNotIn("workspace_root", serialized)
         self.assertEqual(serialized["max_timeout_seconds"], 7200)
-        config, _ = normalize_project_config(self.project.id, serialized)
+        config, _ = normalize_project_config(self.project.id, {**serialized, "workspace_root": "/data/workspaces"})
         self.assertNotIn("workspace_root", config)
 
     def test_list_agents_without_project_returns_public_global_agents(self):
@@ -369,7 +414,7 @@ class RunLifecycleTests(AiTestMixin, TestCase):
         run, session = self.start()
         self.assertEqual(run.status, AgentRun.STATUS_SUCCEEDED)
         self.assertEqual(session.native_session_id, "native-1")
-        self.assertEqual(session.working_dir, f"/data/workspaces/{self.project.id}")
+        self.assertEqual(session.working_dir, f"/data/workspaces/p_{self.project.id}/s_{session.id}")
         call = self.transport.calls[0]
         self.assertEqual(call["stdin"], "hello")
         self.assertEqual(call["env"]["FAKE_API_KEY"], "global-key")
@@ -765,6 +810,8 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
 
         run, _ = self.start(
             source="autotest",
+            quota_pool="automation",
+            trusted_internal=True,
             mcp_servers=[
                 {
                     "name": "gat",
@@ -790,15 +837,18 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
                 project_id=self.project.id,
                 agent_id="fake-main",
                 provider="fake",
-                source="autotest",
+                source="web",
+                quota_pool="user",
                 status=AgentRun.STATUS_RUNNING,
             )
         with self.assertRaises(AgentRunError) as web_ctx:
             runtime_service.start_run(user=self.dev, project_id=self.project.id, prompt="web-blocked", source="web")
         self.assertEqual(web_ctx.exception.status, 429)
 
-        run, _ = self.start(prompt="auto-allowed", source="autotest")
+        run, _ = self.start(prompt="auto-allowed", source="custom_worker", quota_pool="automation", trusted_internal=True)
         self.assertEqual(run.status, AgentRun.STATUS_SUCCEEDED)
+        self.assertEqual(run.quota_pool, "automation")
+        self.assertEqual(run.source, "custom_worker")
 
     def test_ai_agent_run_component_mounts_mcp_and_cleans_up_resources(self):
         from pipeline.core.data.base import DataObject
@@ -836,7 +886,12 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
                 revoked_leases.append(lease_id)
 
         register_service("autotest.device_mcp", FakeDeviceMcpService())
+        register_service(
+            "ai.run_cleanup.autotest",
+            lambda payload: revoked_leases.append(str(payload.get("lease_id") or "")),
+        )
         self.addCleanup(unregister_service, "autotest.device_mcp")
+        self.addCleanup(unregister_service, "ai.run_cleanup.autotest")
 
         service = AiAgentRunService()
         service.root_pipeline_id = task.pipeline_id
@@ -845,6 +900,9 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
             inputs={
                 "agent_id": "fake-main",
                 "prompt": "打开首页并检查登录状态",
+                "execution_mode": "read_only",
+                "reasoning_effort": "high",
+                "options": {"effort": "max"},
                 "enable_platform_mcp": True,
                 "autotest_device_id": "42",
                 "fail_on_error": True,
@@ -856,6 +914,7 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
             executed = service.execute(data, parent_data)
         self.assertTrue(executed, getattr(data.outputs, "ex_data", ""))
         self.assertEqual(len(self.provider.requests[0]["mcp_servers"]), 2)
+        self.assertEqual(self.provider.requests[0]["options"], {"mode": "safe", "effort": "max"})
         self.assertTrue(service.schedule(data, parent_data))
         self.assertEqual(data.get_one_of_outputs("status"), AgentRun.STATUS_SUCCEEDED)
         self.assertEqual(data.get_one_of_outputs("content"), "Hello")
@@ -1242,3 +1301,135 @@ class MultiRunnerAndVpnTests(AiTestMixin, APITestCase):
         self.assertEqual(models_resp.status_code, 200)
         self.assertEqual(models_resp.json()["models"], ["model-via-vpn"])
         self.assertEqual(received_proxy, ["http://services:pwd@vpn-gateway:7890"])
+
+
+class RelayCallerControlAndDecouplingTests(AiTestMixin, APITestCase):
+    def _pat_headers(self, user):
+        raw, _ = create_personal_access_token(user, "relay-test-pat")
+        return {"HTTP_AUTHORIZATION": f"Bearer {raw}"}
+
+    def _jwt_headers(self, user):
+        token = str(RefreshToken.for_user(user).access_token)
+        return {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+
+    def test_runtime_option_precedence_and_agent_scope_protection(self):
+        self.save_global(
+            {
+                "execution": {"mode": "remote_runner", "runner_url": "http://runner:8790", "runner_token": "tok"},
+                "agents": [
+                    {
+                        "id": "fake-main",
+                        "name": "Fake",
+                        "provider": "fake",
+                        "options": {"mode": "safe", "effort": "low", "channel_route": "direct"},
+                    }
+                ],
+            }
+        )
+        ProjectPluginConfig.objects.create(
+            project=self.project,
+            plugin_id="ai",
+            config={"agent_overrides": {"fake-main": {"default_options": {"effort": "medium"}}}},
+            secrets={},
+        )
+
+        agents_resp = self.client.get(
+            f"/api/ai/agents/?project_id={self.project.id}",
+            **self._jwt_headers(self.dev),
+        )
+        self.assertEqual(agents_resp.status_code, 200)
+        public_agent = agents_resp.json()[0]
+        self.assertEqual([field["key"] for field in public_agent["runtime_option_fields"]], ["mode", "effort"])
+        self.assertEqual(public_agent["default_options"], {"mode": "safe", "effort": "medium"})
+        self.assertEqual(
+            public_agent["supported_presets"],
+            {"execution_mode": ["read_only", "workspace_edit", "auto"], "reasoning_effort": ["low", "medium", "high", "max"]},
+        )
+
+        run, _ = self.start(
+            execution_mode="auto",
+            reasoning_effort="high",
+            options={"effort": "max"},
+        )
+        self.assertEqual(run.options, {"mode": "yolo", "effort": "max"})
+        self.assertEqual(
+            self.provider.requests[-1]["options"],
+            {"mode": "yolo", "effort": "max", "channel_route": "direct"},
+        )
+
+        with self.assertRaises(AgentRunError) as scope_err:
+            runtime_service.start_run(
+                user=self.dev,
+                project_id=self.project.id,
+                prompt="hi",
+                options={"channel_route": "default"},
+            )
+        self.assertEqual(scope_err.exception.status, 400)
+
+    def test_public_runs_and_invoke_support_caller_runtime_options_and_timeout(self):
+        pat_headers = self._pat_headers(self.dev)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                "/api/public/ai/runs/",
+                {
+                    "project_id": self.project.id,
+                    "agent_id": "fake-main",
+                    "prompt": "review code",
+                    "execution_mode": "read_only",
+                    "reasoning_effort": "high",
+                    "timeout_seconds": 120,
+                },
+                format="json",
+                **pat_headers,
+            )
+        self.assertEqual(response.status_code, 201)
+        payload = response.json()
+        self.assertEqual(payload["run"]["options"], {"mode": "safe", "effort": "high"})
+        self.assertEqual(payload["run"]["quota_pool"], "user")
+        self.assertNotIn("working_dir", payload["session"])
+        self.assertEqual(self.transport.calls[-1]["timeout_seconds"], 120)
+
+    def test_context_provider_and_cleanup_hooks_decouple_relay(self):
+        cleaned: list[dict] = []
+
+        class FakeContextProvider:
+            def list_project_resources(self, user, project_id):
+                return [{"id": "ctx-1", "name": "Demo Context"}]
+
+            def prepare_run(self, *, user, project_id, prompt, agent_meta, config, timeout_seconds):
+                return {
+                    "prompt_prefix": "上下文片段",
+                    "citations": [{"document_name": "doc.md", "score": 0.9}],
+                    "mcp_servers": [{"name": "ctx-mcp", "transport": "http", "url": "http://backend:8000/ctx-mcp"}],
+                    "cleanup_handlers": [{"handler": "fake_ctx", "payload": {"token": "t-1"}}],
+                    "meta": {"ctx_tag": "attached"},
+                }
+
+        register_service("ai.context_provider.fake_ctx", FakeContextProvider())
+        register_service("ai.run_cleanup.fake_ctx", lambda payload: cleaned.append(payload))
+        self.addCleanup(unregister_service, "ai.context_provider.fake_ctx")
+        self.addCleanup(unregister_service, "ai.run_cleanup.fake_ctx")
+
+        projects_resp = self.client.get("/api/chat/projects/", **self._jwt_headers(self.dev))
+        self.assertEqual(projects_resp.status_code, 200)
+        proj = next(item for item in projects_resp.json() if item["id"] == self.project.id)
+        self.assertTrue(proj["context_providers"]["fake_ctx"]["available"])
+        self.assertEqual(proj["context_providers"]["fake_ctx"]["resources"][0]["id"], "ctx-1")
+
+        run, session = self.start(
+            context_attachments={"fake_ctx": {"enabled": True}},
+        )
+        self.assertEqual(run.status, AgentRun.STATUS_SUCCEEDED)
+        self.assertEqual(cleaned, [{"token": "t-1"}])
+        self.assertTrue(self.transport.calls[-1]["stdin"].startswith("上下文片段\n\n"))
+        self.assertEqual(self.provider.requests[-1]["mcp_servers"][0]["name"], "ctx-mcp")
+        reply = ChatMessage.objects.get(id=run.assistant_message_id)
+        self.assertEqual(reply.metadata["citations"][0]["document_name"], "doc.md")
+        self.assertEqual(session.context_attachments, {"fake_ctx": {"enabled": True}})
+        from .serializers import serialize_run
+
+        serialized_run = serialize_run(run)
+        self.assertEqual(serialized_run["caller_meta"], {"ctx_tag": "attached"})
+        self.assertNotIn("_cleanup_handlers", serialized_run["caller_meta"])
+        self.assertNotIn("_prompt_prefix", serialized_run["caller_meta"])
+        self.assertNotIn("_citations", serialized_run["caller_meta"])

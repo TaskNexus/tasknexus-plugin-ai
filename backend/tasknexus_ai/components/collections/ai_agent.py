@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import secrets
 from datetime import timedelta
@@ -10,6 +11,7 @@ from pipeline.component_framework.component import Component
 from pipeline.core.data.base import DataObject
 from pipeline.core.flow.activity import Service, StaticIntervalGenerator
 from pipeline.core.flow.io import (
+    ArrayItemSchema,
     BooleanItemSchema,
     IntItemSchema,
     ObjectItemSchema,
@@ -44,6 +46,40 @@ def _as_optional_int(value: Any) -> int | None:
     if not text:
         return None
     return int(text)
+
+
+def _as_optional_dict(value: Any, name: str) -> dict[str, Any] | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        parsed = json.loads(value)
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError(f"{name} 必须是 JSON 对象。")
+
+
+def _as_optional_list(value: Any, name: str) -> list[dict[str, Any]]:
+    if value in (None, ""):
+        return []
+    if isinstance(value, list):
+        return list(value)
+    if isinstance(value, str):
+        parsed = json.loads(value)
+        if isinstance(parsed, list):
+            return parsed
+    raise ValueError(f"{name} 必须是 JSON 数组。")
+
+
+def cleanup_pipeline_platform_token(payload: dict[str, Any]) -> None:
+    token_id = payload.get("platform_token_id")
+    if not token_id:
+        return
+    PersonalAccessToken.objects.filter(
+        id=int(token_id),
+        name__startswith=PLATFORM_TOKEN_NAME_PREFIX,
+    ).delete()
 
 
 def _internal_backend_url() -> str:
@@ -90,6 +126,39 @@ class AiAgentRunService(Service):
                 type="string",
                 required=False,
                 schema=StringItemSchema(description="可选，覆盖 Agent 默认模型"),
+            ),
+            self.InputItem(
+                name="执行模式",
+                key="execution_mode",
+                type="string",
+                required=False,
+                schema=StringItemSchema(
+                    description="可选跨厂商权限预设：default / read_only / workspace_edit / auto"
+                ),
+            ),
+            self.InputItem(
+                name="推理强度",
+                key="reasoning_effort",
+                type="string",
+                required=False,
+                schema=StringItemSchema(description="可选跨厂商推理强度预设：default / low / medium / high / max"),
+            ),
+            self.InputItem(
+                name="运行选项",
+                key="options",
+                type="object",
+                required=False,
+                schema=ObjectItemSchema(description="可选，透传厂商原生运行期 options（JSON 对象）", property_schemas={}),
+            ),
+            self.InputItem(
+                name="动态 MCP 列表",
+                key="mcp_servers",
+                type="array",
+                required=False,
+                schema=ArrayItemSchema(
+                    description="可选，按次挂载的 HTTP MCP 服务列表",
+                    item_schema=ObjectItemSchema(description="MCP 服务配置", property_schemas={}),
+                ),
             ),
             self.InputItem(
                 name="外部会话键",
@@ -200,12 +269,15 @@ class AiAgentRunService(Service):
         try:
             timeout_seconds = _as_optional_int(data.get_one_of_inputs("timeout_seconds"))
             autotest_device_id = _as_optional_int(data.get_one_of_inputs("autotest_device_id"))
-        except ValueError:
-            data.outputs.ex_data = "timeout_seconds 或 autotest_device_id 必须是整数。"
+            runtime_options = _as_optional_dict(data.get_one_of_inputs("options"), "options")
+            custom_mcp_servers = _as_optional_list(data.get_one_of_inputs("mcp_servers"), "mcp_servers")
+        except (ValueError, json.JSONDecodeError) as exc:
+            data.outputs.ex_data = f"节点输入参数格式错误：{exc}"
             return False
 
         effective_ttl = timeout_seconds if (timeout_seconds and timeout_seconds > 0) else 1800
-        mcp_servers: list[dict[str, Any]] = []
+        mcp_servers: list[dict[str, Any]] = list(custom_mcp_servers)
+        cleanup_handlers: list[dict[str, Any]] = []
         caller_meta: dict[str, Any] = {
             "pipeline_id": str(self.root_pipeline_id or ""),
             "task_id": root_task.id,
@@ -216,6 +288,12 @@ class AiAgentRunService(Service):
             if _as_bool(data.get_one_of_inputs("enable_platform_mcp"), default=False):
                 raw_token, token_id = _issue_task_platform_token(user, root_task.id, effective_ttl)
                 caller_meta["platform_token_id"] = token_id
+                cleanup_handlers.append(
+                    {
+                        "handler": "pipeline_platform_token",
+                        "payload": {"platform_token_id": token_id},
+                    }
+                )
                 mcp_servers.append(
                     {
                         "name": "tasknexus",
@@ -235,6 +313,12 @@ class AiAgentRunService(Service):
                 )
                 caller_meta["autotest_device_id"] = autotest_device_id
                 caller_meta["autotest_lease_id"] = lease["lease_id"]
+                cleanup_handlers.append(
+                    {
+                        "handler": "autotest",
+                        "payload": {"lease_id": lease["lease_id"]},
+                    }
+                )
                 mcp_servers.append(
                     {
                         "name": "gat",
@@ -250,14 +334,20 @@ class AiAgentRunService(Service):
                 prompt=prompt,
                 agent_id=_as_str(data.get_one_of_inputs("agent_id")),
                 model=_as_str(data.get_one_of_inputs("model")),
+                execution_mode=_as_str(data.get_one_of_inputs("execution_mode")),
+                reasoning_effort=_as_str(data.get_one_of_inputs("reasoning_effort")),
+                options=runtime_options,
                 external_session_key=_as_str(data.get_one_of_inputs("external_session_key")),
                 source="pipeline",
+                quota_pool="automation",
+                trusted_internal=True,
                 mcp_servers=mcp_servers or None,
+                cleanup_handlers=cleanup_handlers or None,
                 caller_meta=caller_meta,
                 timeout_seconds=timeout_seconds,
             )
         except Exception as exc:
-            cleanup_run_resources(caller_meta)
+            cleanup_run_resources({"_cleanup_handlers": cleanup_handlers})
             data.outputs.ex_data = getattr(exc, "message", None) or getattr(exc, "detail", None) or str(exc)
             return False
 

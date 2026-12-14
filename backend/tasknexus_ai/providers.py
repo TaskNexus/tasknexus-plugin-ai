@@ -28,6 +28,41 @@ def get_provider(key: str) -> Any | None:
 
 
 CREDENTIAL_FIELD_TYPES = ("secret", "url", "text", "select")
+OPTION_SCOPES = ("agent", "runtime")
+PRESET_EXECUTION_MODES = ("read_only", "workspace_edit", "auto")
+PRESET_REASONING_EFFORTS = ("low", "medium", "high", "max")
+PRESET_ALLOWED_VALUES: dict[str, tuple[str, ...]] = {
+    "execution_mode": PRESET_EXECUTION_MODES,
+    "reasoning_effort": PRESET_REASONING_EFFORTS,
+}
+
+
+def _normalize_option_fields(raw_fields: Any) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    if not isinstance(raw_fields, list):
+        return normalized
+    for field in raw_fields:
+        if not isinstance(field, dict) or not field.get("key"):
+            continue
+        entry = dict(field)
+        scope = str(entry.get("scope") or "runtime").strip()
+        entry["scope"] = scope if scope in OPTION_SCOPES else "runtime"
+        normalized.append(entry)
+    return normalized
+
+
+def _normalize_supported_presets(raw_presets: Any) -> dict[str, list[str]]:
+    if not isinstance(raw_presets, dict):
+        return {}
+    result: dict[str, list[str]] = {}
+    for preset_key, allowed in PRESET_ALLOWED_VALUES.items():
+        raw_values = raw_presets.get(preset_key)
+        if not isinstance(raw_values, (list, tuple)):
+            continue
+        values = [str(item).strip() for item in raw_values if str(item).strip() in allowed]
+        if values:
+            result[preset_key] = list(dict.fromkeys(values))
+    return result
 
 
 def _normalize_credential_fields(raw_fields: Any, legacy_secret_keys: list[str]) -> list[dict[str, Any]]:
@@ -107,8 +142,8 @@ def get_provider_metadata(provider: Any, key: str = "") -> dict[str, Any]:
     credential_fields = _normalize_credential_fields(metadata.get("credential_fields"), legacy_secret_keys)
     metadata["credential_fields"] = credential_fields
     metadata["secret_env_keys"] = [field["key"] for field in credential_fields if field["type"] == "secret"]
-    option_fields = metadata.get("option_fields") or []
-    metadata["option_fields"] = [field for field in option_fields if isinstance(field, dict) and field.get("key")]
+    metadata["option_fields"] = _normalize_option_fields(metadata.get("option_fields"))
+    metadata["supported_presets"] = _normalize_supported_presets(metadata.get("supported_presets"))
     return metadata
 
 
@@ -130,3 +165,55 @@ def is_dangerous_option(field: dict[str, Any], value: Any) -> bool:
     if field.get("dangerous"):
         return value != field.get("default")
     return False
+
+
+def split_option_fields(metadata: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    agent_fields: list[dict[str, Any]] = []
+    runtime_fields: list[dict[str, Any]] = []
+    for field in (metadata or {}).get("option_fields") or []:
+        if not isinstance(field, dict) or not field.get("key"):
+            continue
+        if field.get("scope") == "agent":
+            agent_fields.append(field)
+        else:
+            runtime_fields.append(field)
+    return agent_fields, runtime_fields
+
+
+def resolve_presets_for_provider(
+    provider: Any,
+    metadata: dict[str, Any] | None,
+    *,
+    execution_mode: str = "",
+    reasoning_effort: str = "",
+) -> tuple[dict[str, Any], list[str]]:
+    requested: dict[str, str] = {}
+    for key, raw_value in (("execution_mode", execution_mode), ("reasoning_effort", reasoning_effort)):
+        value = str(raw_value or "").strip()
+        if not value or value == "default":
+            continue
+        if value not in PRESET_ALLOWED_VALUES[key]:
+            allowed_text = "、".join(PRESET_ALLOWED_VALUES[key])
+            raise ValueError(f"{key} 必须是 default、{allowed_text} 之一。")
+        requested[key] = value
+    if not requested:
+        return {}, []
+    supported = (metadata or {}).get("supported_presets") or {}
+    ignored: list[str] = []
+    applicable: dict[str, str] = {}
+    for key, value in requested.items():
+        supported_values = supported.get(key) or []
+        if value in supported_values:
+            applicable[key] = value
+        else:
+            ignored.append(key)
+    resolver = getattr(provider, "resolve_presets", None)
+    if not applicable or not callable(resolver):
+        return {}, list(requested.keys()) if not callable(resolver) else ignored
+    raw_resolved = resolver(dict(applicable)) or {}
+    if not isinstance(raw_resolved, dict):
+        return {}, ignored
+    _, runtime_fields = split_option_fields(metadata)
+    runtime_keys = {field["key"] for field in runtime_fields}
+    filtered = {key: value for key, value in raw_resolved.items() if key in runtime_keys}
+    return filtered, ignored

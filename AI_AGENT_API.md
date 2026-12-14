@@ -16,7 +16,7 @@
 ```bash
 curl -X POST "$TASKNEXUS/api/stream/public/ai/invoke/" \
   -H "Authorization: Bearer $PAT" -H "Content-Type: application/json" \
-  -d '{"project_id": 3, "agent_id": "claude-main", "prompt": "总结 README", "wait_seconds": 60}'
+  -d '{"project_id": 3, "agent_id": "claude-main", "prompt": "总结 README", "execution_mode": "read_only", "timeout_seconds": 300, "wait_seconds": 60}'
 ```
 
 - 结束：`200 {"run", "session", "message"}`。
@@ -45,8 +45,22 @@ curl -X POST "$TASKNEXUS/api/public/ai/runs/<run_id>/cancel/" -H "Authorization:
 | `external_session_key` | 调用方自己的键（如工单号）；同一用户、项目、Agent 下相同的键复用同一会话 |
 | `native_session_id` | CLI 原生会话 ID；只能续接属于自己的会话 |
 
-续聊只使用各 CLI 的原生续聊能力，不拼接历史。会话首轮之后锁定工作目录和 HOME。
+续聊只使用各 CLI 的原生续聊能力，不拼接历史。会话首轮之后自动锁定 Runner 内部隔离沙箱目录与 HOME。
 Agent 不支持原生续聊时（`supports_native_session=false`），每次运行都是新上下文。
+
+## 调用方运行期参数
+
+`POST /api/public/ai/runs/` 与 `POST /api/stream/public/ai/invoke/` 均支持以下调用方可控参数：
+
+| 字段 | 说明 |
+| :-- | :-- |
+| `model` | 覆盖 Agent 默认模型（受 `available_models` 白名单约束） |
+| `execution_mode` | 跨厂商权限预设：`default` / `read_only` / `workspace_edit` / `auto` |
+| `reasoning_effort` | 跨厂商推理强度预设：`default` / `low` / `medium` / `high` / `max`（不支持的厂商自动忽略） |
+| `options` | 厂商原生运行期选项对象（仅允许 `scope="runtime"` 选项，优先级高于预设与默认值） |
+| `timeout_seconds` | 单次运行超时（秒），上限受全局 `max_timeout_seconds` 约束 |
+| `mcp_servers` | 按次挂载的 HTTP MCP 列表（外部 HTTP 入口需 `platform.plugin_manage` 权限） |
+| `context_attachments` | 可插拔上下文附件（如 `{"knowledge": {"dataset_ids": [...], "retrieval_mode": "auto"}}`） |
 
 ## 接口一览
 

@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { http } from '@tasknexus/plugin-sdk'
+import type { ProviderOptionField, ProviderSupportedPresets } from './ai'
 
 export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'timeout'
 
@@ -37,6 +38,11 @@ export type KnowledgeCitation = {
   content: string
 }
 
+export type ContextProviderState = {
+  available: boolean
+  resources: KnowledgeDatasetBrief[]
+}
+
 export type AgentInfo = {
   id: string
   name: string
@@ -50,8 +56,9 @@ export type AgentInfo = {
   supports_native_session: boolean
   supports_model_override: boolean
   supports_dynamic_mcp?: boolean
-  knowledge_dataset_ids?: string[]
-  knowledge_retrieval_mode?: 'auto' | 'mcp' | 'inject'
+  supported_presets?: ProviderSupportedPresets
+  runtime_option_fields?: ProviderOptionField[]
+  default_options?: Record<string, unknown>
 }
 
 export type ChatProject = {
@@ -59,6 +66,7 @@ export type ChatProject = {
   name: string
   default_agent_id: string
   agents: AgentInfo[]
+  context_providers?: Record<string, ContextProviderState>
   knowledge_available?: boolean
   knowledge_datasets?: KnowledgeDatasetBrief[]
 }
@@ -72,10 +80,10 @@ export type ChatSession = {
   source: string
   model: string
   native_session_id: string
-  working_dir: string
   legacy: boolean
   active_run_id: number | null
   external_session_key: string
+  context_attachments?: Record<string, Record<string, unknown>>
   knowledge_dataset_ids?: string[]
   created_at: string
   updated_at: string
@@ -115,6 +123,8 @@ export type AgentRun = {
   provider: string
   model: string
   source: string
+  quota_pool?: string
+  options?: Record<string, unknown>
   status: RunStatus
   cancel_requested: boolean
   exit_code: number | null
@@ -139,6 +149,11 @@ export type CreateRunPayload = {
   prompt: string
   session_id?: number
   model?: string
+  execution_mode?: string
+  reasoning_effort?: string
+  options?: Record<string, unknown>
+  timeout_seconds?: number
+  context_attachments?: Record<string, Record<string, unknown>>
   knowledge_dataset_ids?: string[]
 }
 

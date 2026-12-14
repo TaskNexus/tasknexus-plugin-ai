@@ -13,8 +13,8 @@ import {
   secretEnvPayload,
   serializeGlobalConfig,
   serializeProjectConfig,
+  splitOptionFields,
   validateGlobalConfig,
-  workingDirProblem,
 } from './config'
 
 const permissionMode: ProviderOptionField = {
@@ -95,15 +95,18 @@ describe('validation', () => {
     ).toEqual({ agentIndex: null, code: 'runnerUrlRequired' })
   })
 
-  it('validates project working directories lexically', () => {
-    expect(workingDirProblem('', '/data/workspaces', 3)).toBeNull()
-    expect(workingDirProblem('/data/workspaces/3', '/data/workspaces', 3)).toBeNull()
-    expect(workingDirProblem('/data/workspaces/3/repo/', '/data/workspaces/', '3')).toBeNull()
-    expect(workingDirProblem('/data/workspaces/./3//repo', '/data/workspaces', 3)).toBeNull()
-    expect(workingDirProblem('data/workspaces/3', '/data/workspaces', 3)).toBe('absolute')
-    expect(workingDirProblem('/data/workspaces/3/../4', '/data/workspaces', 3)).toBe('dotdot')
-    expect(workingDirProblem('/data/workspaces/33', '/data/workspaces', 3)).toBe('outside')
-    expect(workingDirProblem('/tmp', '/data/workspaces', 3)).toBe('outside')
+  it('splits agent-scoped and runtime-scoped option fields', () => {
+    const provider: ProviderMeta = {
+      ...claude,
+      option_fields: [
+        { ...permissionMode, scope: 'runtime' },
+        { key: 'model_provider', label: '模型提供方', type: 'select', scope: 'agent', default: 'default' },
+        fullAuto,
+      ],
+    }
+    const { agentFields, runtimeFields } = splitOptionFields(provider)
+    expect(agentFields.map((field) => field.key)).toEqual(['model_provider'])
+    expect(runtimeFields.map((field) => field.key)).toEqual(['permission_mode', 'full_auto'])
   })
 
   it('validates credential URLs and project atomic credential bundles', () => {
@@ -254,27 +257,27 @@ describe('serialization', () => {
       inherit_global_agents: false,
       bound_agent_ids: ['claude-main'],
       agent_overrides: { 'claude-main': { secret_env: { ANTHROPIC_API_KEY: SECRET_MASK } } },
-      workspace_root: '/data/workspaces',
     })
     const form = {
       ...baseline,
       default_agent_id: 'claude-main',
       agent_overrides: {
         'claude-main': {
-          working_dir: ' /data/workspaces/3/repo ',
           default_model: 'opus',
           timeout_seconds: 600,
           credentials: { ANTHROPIC_BASE_URL: ' https://proj.example.com ' },
           secret_env: {},
+          default_options: { permission_mode: 'acceptEdits', model_provider: 'gemini' },
         },
-        codex: { working_dir: '', default_model: '', timeout_seconds: 0, credentials: {}, secret_env: {} },
-        gone: { working_dir: '/data/workspaces/3', default_model: '', timeout_seconds: 0, credentials: {}, secret_env: {} },
+        codex: { default_model: '', timeout_seconds: 0, credentials: {}, secret_env: {}, default_options: {} },
+        gone: { default_model: 'opus', timeout_seconds: 0, credentials: {}, secret_env: {}, default_options: {} },
       },
     }
     const payload = serializeProjectConfig(form, baseline, {
       knownAgentIds: ['claude-main', 'codex'],
       secretKeysFor: (agentId) => (agentId === 'claude-main' ? ['ANTHROPIC_API_KEY'] : []),
       credentialKeysFor: (agentId) => (agentId === 'claude-main' ? ['ANTHROPIC_BASE_URL'] : []),
+      runtimeOptionFieldsFor: (agentId) => (agentId === 'claude-main' ? [permissionMode] : []),
     })
     expect(payload).toEqual({
       inherit_global_agents: false,
@@ -282,11 +285,11 @@ describe('serialization', () => {
       default_agent_id: 'claude-main',
       agent_overrides: {
         'claude-main': {
-          working_dir: '/data/workspaces/3/repo',
           default_model: 'opus',
           timeout_seconds: 600,
           credentials: { ANTHROPIC_BASE_URL: 'https://proj.example.com' },
           secret_env: { ANTHROPIC_API_KEY: '' },
+          default_options: { permission_mode: 'acceptEdits' },
         },
       },
     })

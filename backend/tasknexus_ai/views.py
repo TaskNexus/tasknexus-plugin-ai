@@ -7,7 +7,7 @@ from functools import wraps
 
 from django.db import transaction
 from django.shortcuts import get_object_or_404
-from plugin_system.sdk.services import get_service
+from plugin_system.sdk.services import list_services
 from projects.models import Project
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
@@ -19,7 +19,7 @@ from .config_schema import get_project_default_agent_id, list_project_agents
 from .models import AgentRun, ChatSession
 from .serializers import serialize_message, serialize_run, serialize_session, serialize_sessions
 from .services import AgentRunError, registry_service, runtime_service
-from .services.runtime import can_chat
+from .services.runtime import CONTEXT_PROVIDER_SERVICE_PREFIX, can_chat
 
 logger = logging.getLogger("django")
 
@@ -44,24 +44,40 @@ def _visible_projects(user):
     return [project for project in queryset.order_by("id") if can_chat(user, project)]
 
 
-def _start_kwargs(request, source: str) -> dict:
-    data = request.data if isinstance(request.data, dict) else {}
-    kwargs = {
-        "user": request.user,
-        "project_id": data.get("project_id"),
-        "prompt": data.get("prompt") or "",
-        "agent_id": str(data.get("agent_id") or ""),
-        "session_id": data.get("session_id"),
-        "external_session_key": str(data.get("external_session_key") or ""),
-        "native_session_id": str(data.get("native_session_id") or ""),
-        "model": str(data.get("model") or ""),
+def parse_start_run_payload(data: Any, *, user, source: str) -> dict:
+    payload = data if isinstance(data, dict) else {}
+    kwargs: dict = {
+        "user": user,
+        "project_id": payload.get("project_id"),
+        "prompt": payload.get("prompt") or "",
+        "agent_id": str(payload.get("agent_id") or ""),
+        "session_id": payload.get("session_id"),
+        "external_session_key": str(payload.get("external_session_key") or ""),
+        "native_session_id": str(payload.get("native_session_id") or ""),
+        "model": str(payload.get("model") or ""),
+        "execution_mode": str(payload.get("execution_mode") or ""),
+        "reasoning_effort": str(payload.get("reasoning_effort") or ""),
         "source": source,
+        "quota_pool": "user",
+        "trusted_internal": False,
     }
-    if "knowledge_dataset_ids" in data and isinstance(data.get("knowledge_dataset_ids"), list):
-        kwargs["knowledge_dataset_ids"] = data["knowledge_dataset_ids"]
-    if "knowledge_retrieval_mode" in data:
-        kwargs["knowledge_retrieval_mode"] = str(data.get("knowledge_retrieval_mode") or "")
+    if "options" in payload and payload.get("options") is not None:
+        kwargs["options"] = payload["options"]
+    if "timeout_seconds" in payload and payload.get("timeout_seconds") not in (None, ""):
+        kwargs["timeout_seconds"] = payload["timeout_seconds"]
+    if "mcp_servers" in payload and payload.get("mcp_servers") is not None:
+        kwargs["mcp_servers"] = payload["mcp_servers"]
+    if "context_attachments" in payload and payload.get("context_attachments") is not None:
+        kwargs["context_attachments"] = payload["context_attachments"]
+    if "knowledge_dataset_ids" in payload and payload.get("knowledge_dataset_ids") is not None:
+        kwargs["knowledge_dataset_ids"] = payload["knowledge_dataset_ids"]
+    if "knowledge_retrieval_mode" in payload:
+        kwargs["knowledge_retrieval_mode"] = str(payload.get("knowledge_retrieval_mode") or "")
     return kwargs
+
+
+def _start_kwargs(request, source: str) -> dict:
+    return parse_start_run_payload(request.data, user=request.user, source=source)
 
 
 def _own_session(user, pk, *, source: str | None = None) -> ChatSession:
@@ -101,25 +117,34 @@ class ChatProjectsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        kb_service = get_service("knowledge.retrieval")
-        list_kb = kb_service.get("list_accessible_datasets") if isinstance(kb_service, dict) else None
+        context_services = list_services(CONTEXT_PROVIDER_SERVICE_PREFIX)
         items = []
         for project in _visible_projects(request.user):
             agents = list_project_agents(project.id)
-            datasets = []
-            if callable(list_kb):
+            context_providers: dict[str, dict] = {}
+            for service_name, service in context_services.items():
+                provider_key = service_name[len(CONTEXT_PROVIDER_SERVICE_PREFIX):]
+                list_fn = getattr(service, "list_project_resources", None)
+                if not provider_key or not callable(list_fn):
+                    continue
                 try:
-                    datasets = list_kb(request.user, project_id=project.id, include_shared=True)
+                    resources = list_fn(request.user, project.id) or []
                 except Exception:
-                    datasets = []
+                    resources = []
+                context_providers[provider_key] = {
+                    "available": True,
+                    "resources": resources,
+                }
+            kb_provider = context_providers.get("knowledge")
             items.append(
                 {
                     "id": project.id,
                     "name": project.name,
                     "default_agent_id": get_project_default_agent_id(project.id),
                     "agents": [agent.to_public_dict() for agent in agents],
-                    "knowledge_available": callable(list_kb),
-                    "knowledge_datasets": datasets,
+                    "context_providers": context_providers,
+                    "knowledge_available": bool(kb_provider and kb_provider.get("available")),
+                    "knowledge_datasets": list(kb_provider.get("resources") or []) if kb_provider else [],
                 }
             )
         return Response(items)

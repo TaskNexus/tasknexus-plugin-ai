@@ -16,7 +16,7 @@ from django.utils import timezone
 
 from plugin_system.crypto import decrypt_secret
 
-from ..config_schema import AgentConfigError, get_execution_config, resolve_project_agent
+from ..config_schema import AgentConfigError, build_session_sandbox_dir, get_execution_config, resolve_project_agent
 from ..events import RunEventWriter, publish_run_update
 from ..models import AgentRun, ChatMessage, ChatSession
 from ..runners import TransportBusy, TransportError, get_transport
@@ -167,22 +167,26 @@ def execute_agent_run(run_id: int) -> None:
             raise AgentConfigError(agent.unavailable_reason or "厂商插件未启用。")
         provider = agent.provider
         prompt = run.user_message.content if run.user_message else ""
-        knowledge_context = str((run.caller_meta or {}).get("knowledge_context") or "").strip()
-        if knowledge_context:
-            prompt = f"{knowledge_context}\n\n---\n用户问题：\n{prompt}"
-        effective_cwd = session.working_dir or agent.working_dir
+        caller_meta = run.caller_meta if isinstance(run.caller_meta, dict) else {}
+        prompt_prefix = str(caller_meta.get("_prompt_prefix") or "").strip()
+        if prompt_prefix:
+            prompt = f"{prompt_prefix}\n\n{prompt}"
+        effective_cwd = session.working_dir or build_session_sandbox_dir(run.project_id, session.id)
         runtime_dir = f"{effective_cwd.rstrip('/')}/{RUNTIME_TEMP_DIR_NAME}/{run.id}"
         mcp_servers: list[dict[str, Any]] = []
         if run.runtime_secrets_encrypted:
             runtime_payload = json.loads(decrypt_secret(run.runtime_secrets_encrypted))
             mcp_servers = list(runtime_payload.get("mcp_servers") or [])
+        effective_options = dict(agent.options)
+        if isinstance(run.options, dict) and run.options:
+            effective_options.update(run.options)
         request = {
             "prompt": prompt,
             "executable": agent.executable,
             "model": run.model or "",
             "native_session_id": session.native_session_id or "",
             "extra_args": list(agent.extra_args),
-            "options": dict(agent.options),
+            "options": effective_options,
             "mcp_servers": mcp_servers,
             "runtime_dir": runtime_dir,
         }
@@ -311,7 +315,8 @@ def _complete(
         "native_session_id": session.native_session_id or collector.native_session_id,
         "status": status,
     }
-    citations = (run.caller_meta or {}).get("knowledge_citations")
+    caller_meta = run.caller_meta if isinstance(run.caller_meta, dict) else {}
+    citations = caller_meta.get("_citations")
     if isinstance(citations, list) and citations:
         metadata["citations"] = citations
     if text.strip():

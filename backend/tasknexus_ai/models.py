@@ -4,15 +4,6 @@ from users.models import User
 
 
 class ChatSession(models.Model):
-    SOURCE_CHOICES = [
-        ("web", "Web"),
-        ("api", "API"),
-        ("service", "Service"),
-        ("pipeline", "Pipeline"),
-        ("autotest", "AutoTest"),
-        ("client_agent", "Client Agent"),
-    ]
-
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="chat_sessions")
     project_id = models.IntegerField(null=True, blank=True)
     agent_id = models.CharField(max_length=64, blank=True, default="")
@@ -23,7 +14,8 @@ class ChatSession(models.Model):
     home_dir = models.CharField(max_length=1024, blank=True, default="")
     external_session_key = models.CharField(max_length=255, blank=True, default="")
     knowledge_dataset_ids = models.JSONField(default=list, blank=True)
-    source = models.CharField(max_length=20, choices=SOURCE_CHOICES, default="web")
+    context_attachments = models.JSONField(default=dict, blank=True)
+    source = models.CharField(max_length=32, default="web")
     title = models.CharField(max_length=255, default="New Chat")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -96,7 +88,9 @@ class AgentRun(models.Model):
     agent_id = models.CharField(max_length=64)
     provider = models.CharField(max_length=64)
     model = models.CharField(max_length=255, blank=True, default="")
-    source = models.CharField(max_length=20, choices=ChatSession.SOURCE_CHOICES, default="web")
+    source = models.CharField(max_length=32, default="web")
+    quota_pool = models.CharField(max_length=20, default="user", db_index=True)
+    options = models.JSONField(default=dict, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_QUEUED, db_index=True)
     cancel_requested = models.BooleanField(default=False)
     exit_code = models.IntegerField(null=True, blank=True)

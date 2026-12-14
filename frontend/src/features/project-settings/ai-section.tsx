@@ -9,7 +9,6 @@ import {
   Field,
   FieldGroup,
   IconButton,
-  Input,
   Loading,
   MultiSelect,
   Panel,
@@ -25,15 +24,17 @@ import {
 } from '@tasknexus/plugin-sdk'
 import { agentIconClass } from '@/lib/provider-icons'
 import { aiApi, aiKeys, providerMap, useProviders, type ProviderMeta } from '@/service/ai'
-import { chatKeys, useChatProjects, type AgentInfo, type KnowledgeDatasetBrief } from '@/service/chat'
+import { chatKeys, type AgentInfo } from '@/service/chat'
+import { OptionField } from '@/features/settings/agent-editor-card'
 import {
   credentialFieldsProblem,
   emptyOverride,
   normalizeProjectConfig,
+  optionValue,
   projectConfigHints,
   providerCredentialFields,
   serializeProjectConfig,
-  workingDirProblem,
+  splitOptionFields,
   type AgentOverride,
   type AiProjectConfig,
 } from '@/features/settings/config'
@@ -45,11 +46,9 @@ const PLUGIN_ID = 'ai'
 function hasOverride(override: AgentOverride | undefined) {
   return Boolean(
     override &&
-      (override.working_dir.trim() ||
-        override.default_model.trim() ||
+      (override.default_model.trim() ||
         override.timeout_seconds > 0 ||
-        (override.knowledge_dataset_ids && override.knowledge_dataset_ids.length > 0) ||
-        (override.knowledge_retrieval_mode && override.knowledge_retrieval_mode !== 'auto') ||
+        Object.keys(override.default_options ?? {}).length > 0 ||
         Object.values(override.credentials).some((value) => value.trim().length > 0) ||
         Object.keys(override.secret_env).length > 0),
   )
@@ -61,9 +60,7 @@ function OverrideCard({
   override,
   savedSecretKeys,
   projectId,
-  workspaceRoot,
   maxTimeout,
-  knowledgeDatasets,
   onChange,
 }: {
   agent: AgentInfo
@@ -71,15 +68,11 @@ function OverrideCard({
   override: AgentOverride
   savedSecretKeys: string[]
   projectId: string
-  workspaceRoot: string
   maxTimeout: number
-  knowledgeDatasets: KnowledgeDatasetBrief[]
   onChange: (next: AgentOverride) => void
 }) {
   const { t } = useTranslation('aiSettings')
   const [open, setOpen] = useState(false)
-  const root = workspaceRoot.replace(/\/+$/, '')
-  const dirProblem = workingDirProblem(override.working_dir, root, projectId)
   const timeoutTooLong = override.timeout_seconds > maxTimeout
   const supportsModelOverride = agent.supports_model_override !== false
   const configuredModels = agent.available_models ?? []
@@ -105,6 +98,7 @@ function OverrideCard({
         : dynamicModelsQuery.data?.error || ''
       : ''
   const fields = providerCredentialFields(provider)
+  const { runtimeFields } = splitOptionFields(provider)
   const credentialsInvalid = Boolean(
     credentialFieldsProblem(fields, override.credentials, override.secret_env, savedSecretKeys, {
       requireSecretForUrl: true,
@@ -112,7 +106,7 @@ function OverrideCard({
   )
   const update = (patch: Partial<AgentOverride>) => onChange({ ...override, ...patch })
   const overridden = hasOverride(override)
-  const invalid = Boolean(dirProblem) || timeoutTooLong || modelInvalid || credentialsInvalid
+  const invalid = timeoutTooLong || modelInvalid || credentialsInvalid
 
   return (
     <div
@@ -155,19 +149,6 @@ function OverrideCard({
       {open && (
         <div className="flex flex-col gap-4 border-t-[0.5px] border-divider-regular p-4">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <Field
-              label={t('project.workingDir')}
-              hint={t('project.workingDirHint', { root, projectId })}
-              error={dirProblem ? t(`project.workingDirProblem.${dirProblem}`, { root, projectId }) : undefined}
-              className="md:col-span-2"
-            >
-              <Input
-                value={override.working_dir}
-                invalid={Boolean(dirProblem)}
-                placeholder={`${root}/${projectId}/repo`}
-                onChange={(event) => update({ working_dir: event.target.value })}
-              />
-            </Field>
             {supportsModelOverride && (
               <Field
                 label={t('project.defaultModel')}
@@ -213,35 +194,39 @@ function OverrideCard({
                 onChange={(timeout_seconds) => update({ timeout_seconds })}
               />
             </Field>
-            {knowledgeDatasets.length > 0 && (
-              <>
-                <Field label="默认绑定知识库" hint="新发起对话或自动化调用时默认挂载的知识库列表。">
-                  <MultiSelect
-                    value={override.knowledge_dataset_ids ?? []}
-                    placeholder="选择默认知识库"
-                    options={knowledgeDatasets.map((dataset) => ({
-                      value: dataset.id,
-                      label: dataset.is_shared ? `${dataset.name}（跨项目共享）` : dataset.name,
-                    }))}
-                    onChange={(knowledge_dataset_ids) => update({ knowledge_dataset_ids })}
-                  />
-                </Field>
-                <Field label="知识检索接入方式" hint="自动模式会在 Agent 支持动态 MCP 时挂载受限知识库 MCP，否则使用上下文预召回注入。">
-                  <Select
-                    value={override.knowledge_retrieval_mode ?? 'auto'}
-                    options={[
-                      { value: 'auto', label: '自动选择（推荐）' },
-                      { value: 'mcp', label: '受限知识库 MCP 自主检索' },
-                      { value: 'inject', label: 'RAG 上下文预召回注入（含引用卡片）' },
-                    ]}
+          </div>
+          {runtimeFields.length > 0 && (
+            <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-text-tertiary system-xs-medium-uppercase">
+                  {t('project.defaultOptions')}
+                </span>
+                <span className="text-text-tertiary system-xs-regular">
+                  {t('project.defaultOptionsHint')}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {runtimeFields.map((field) => (
+                  <OptionField
+                    key={field.key}
+                    field={field}
+                    value={optionValue(field, {
+                      ...(agent.default_options ?? {}),
+                      ...(override.default_options ?? {}),
+                    })}
                     onChange={(value) =>
-                      update({ knowledge_retrieval_mode: value as 'auto' | 'mcp' | 'inject' })
+                      update({
+                        default_options: {
+                          ...(override.default_options ?? {}),
+                          [field.key]: value,
+                        },
+                      })
                     }
                   />
-                </Field>
-              </>
-            )}
-          </div>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
             <div className="flex flex-col gap-0.5">
               <span className="text-text-tertiary system-xs-medium-uppercase">
@@ -301,11 +286,6 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
     enabled: Boolean(projectId),
   })
   const providersQuery = useProviders()
-  const chatProjectsQuery = useChatProjects()
-  const projectKnowledgeDatasets = useMemo(() => {
-    const matched = (chatProjectsQuery.data ?? []).find((item) => String(item.id) === String(projectId))
-    return matched?.knowledge_datasets ?? []
-  }, [chatProjectsQuery.data, projectId])
   const providersByKey = useMemo(() => providerMap(providersQuery.data), [providersQuery.data])
 
   const [form, setForm] = useState<AiProjectConfig>(() => normalizeProjectConfig({}))
@@ -348,6 +328,12 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
       .filter((field) => field.type !== 'secret')
       .map((field) => field.key)
   }
+  const runtimeOptionFieldsFor = (agentId: string) => {
+    const agent = allAgents.find((item) => item.id === agentId)
+    const provider = agent ? providersByKey.get(agent.provider) : undefined
+    if (!provider) return undefined
+    return splitOptionFields(provider).runtimeFields
+  }
 
   const saveMutation = useMutation({
     mutationFn: () =>
@@ -358,6 +344,7 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
           knownAgentIds: agentsQuery.isSuccess ? allAgents.map((agent) => agent.id) : undefined,
           secretKeysFor,
           credentialKeysFor,
+          runtimeOptionFieldsFor,
         }),
       ),
     onSuccess: (response) => {
@@ -381,7 +368,6 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
     )
   }
 
-  const root = hints.workspace_root.replace(/\/+$/, '')
   const save = () => {
     for (const agent of effectiveAgents) {
       const override = form.agent_overrides[agent.id]
@@ -397,7 +383,6 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
         { requireSecretForUrl: true },
       )
       if (
-        workingDirProblem(override.working_dir, root, projectId) ||
         override.timeout_seconds > hints.max_timeout_seconds ||
         (models.length > 0 && override.default_model && !models.includes(override.default_model)) ||
         credentialProblem
@@ -514,9 +499,7 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
                   override={form.agent_overrides[agent.id] ?? emptyOverride()}
                   savedSecretKeys={Object.keys(baseline.agent_overrides[agent.id]?.secret_env ?? {})}
                   projectId={projectId}
-                  workspaceRoot={root}
                   maxTimeout={hints.max_timeout_seconds}
-                  knowledgeDatasets={projectKnowledgeDatasets}
                   onChange={(next) => updateOverride(agent.id, next)}
                 />
               ))}

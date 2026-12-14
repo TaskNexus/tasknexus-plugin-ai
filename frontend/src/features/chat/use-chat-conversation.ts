@@ -22,7 +22,10 @@ export type SendTarget = {
   projectId: number
   agentId: string
   model: string
-  knowledgeDatasetIds?: string[]
+  executionMode?: string
+  reasoningEffort?: string
+  options?: Record<string, unknown>
+  contextAttachments?: Record<string, Record<string, unknown>>
 }
 
 export function useChatConversation() {
@@ -177,8 +180,11 @@ export function useChatConversation() {
         prompt,
         ...(currentSessionId !== null ? { session_id: currentSessionId } : {}),
         ...(target.model ? { model: target.model } : {}),
-        ...(target.knowledgeDatasetIds !== undefined
-          ? { knowledge_dataset_ids: target.knowledgeDatasetIds }
+        ...(target.executionMode ? { execution_mode: target.executionMode } : {}),
+        ...(target.reasoningEffort ? { reasoning_effort: target.reasoningEffort } : {}),
+        ...(target.options && Object.keys(target.options).length > 0 ? { options: target.options } : {}),
+        ...(target.contextAttachments !== undefined
+          ? { context_attachments: target.contextAttachments }
           : {}),
       })
       queryClient.setQueryData<ChatSession[]>(chatKeys.sessions(), (old) => [

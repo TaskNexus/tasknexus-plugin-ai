@@ -93,8 +93,9 @@ class AiPlugin(TaskNexusPlugin):
                 order=35,
                 markdown=(
                     "Components provided by the `ai` plugin:\n"
-                    "- `ai_agent_run`: Execute a project AI Agent with optional per-run platform MCP (`enable_platform_mcp`) "
-                    "or Android real-device MCP (`autotest_device_id`), returning `content`, `usage`, `native_session_id`, and `status`."
+                    "- `ai_agent_run`: Execute a project AI Agent with optional `execution_mode`, `reasoning_effort`, "
+                    "`options`, dynamic `mcp_servers`, `enable_platform_mcp`, or `autotest_device_id`, returning "
+                    "`content`, `usage`, `native_session_id`, and `status`."
                 ),
             )
         ]
@@ -116,9 +117,11 @@ class AiPlugin(TaskNexusPlugin):
             runtime_service.cancel_run(user=run.user, run_id=run.id)
 
     def get_services(self) -> dict[str, Any]:
+        from .components.collections.ai_agent import cleanup_pipeline_platform_token
         from .services import registry_service, runtime_service
 
         return {
             "ai.agents": registry_service,
             "ai.runtime": runtime_service,
+            "ai.run_cleanup.pipeline_platform_token": cleanup_pipeline_platform_token,
         }

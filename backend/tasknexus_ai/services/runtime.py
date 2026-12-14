@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any, Iterator
 
@@ -15,11 +16,11 @@ from config.permissions import check_platform_permission, check_project_permissi
 from plugin_system.crypto import encrypt_secret
 from plugin_system.sdk.services import get_service
 from projects.models import Project
-from users.models import PersonalAccessToken
 
 from ..config_schema import (
     AgentConfigError,
     ResolvedAgent,
+    build_session_sandbox_dir,
     get_execution_config,
     get_project_default_agent_id,
     list_global_agents_public,
@@ -38,9 +39,11 @@ from ..runners import MODE_REMOTE_RUNNER, TransportError, get_transport, resolve
 logger = logging.getLogger("django")
 
 MAX_PROMPT_CHARS = 200_000
-SOURCES = ("web", "api", "service", "pipeline", "autotest", "client_agent")
-AUTOMATION_SOURCES = frozenset({"pipeline", "autotest", "client_agent"})
-INTERNAL_MCP_SOURCES = frozenset({"service", "pipeline", "autotest", "client_agent"})
+SOURCE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+QUOTA_POOLS = ("user", "automation")
+LEGACY_AUTOMATION_SOURCES = frozenset({"pipeline", "autotest", "client_agent"})
+RUN_CLEANUP_SERVICE_PREFIX = "ai.run_cleanup."
+CONTEXT_PROVIDER_SERVICE_PREFIX = "ai.context_provider."
 
 
 class AgentRunError(Exception):
@@ -101,31 +104,86 @@ def _cancel_on_runner(run_id: int) -> None:
 def cleanup_run_resources(caller_meta: dict[str, Any] | None) -> None:
     if not isinstance(caller_meta, dict) or not caller_meta:
         return
-    lease_id = str(caller_meta.get("autotest_lease_id") or "").strip()
-    if lease_id:
+    handlers = caller_meta.get("_cleanup_handlers")
+    if not isinstance(handlers, list):
+        return
+    for entry in handlers:
+        if not isinstance(entry, dict):
+            continue
+        handler_key = str(entry.get("handler") or "").strip()
+        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        if not handler_key:
+            continue
         try:
-            service = get_service("autotest.device_mcp")
-            if service is not None:
-                service.revoke_lease(lease_id)
+            service = get_service(f"{RUN_CLEANUP_SERVICE_PREFIX}{handler_key}")
+            if service is None:
+                continue
+            cleanup_fn = getattr(service, "cleanup", None)
+            if callable(cleanup_fn):
+                cleanup_fn(payload)
+            elif callable(service):
+                service(payload)
         except Exception:
-            logger.warning("AI run autotest lease cleanup failed: %s", lease_id, exc_info=True)
-    kb_lease_id = str(caller_meta.get("knowledge_mcp_lease_id") or "").strip()
-    if kb_lease_id:
-        try:
-            kb_mcp = get_service("knowledge.mcp")
-            if isinstance(kb_mcp, dict) and callable(kb_mcp.get("revoke_lease")):
-                kb_mcp["revoke_lease"](kb_lease_id)
-        except Exception:
-            logger.warning("AI run knowledge lease cleanup failed: %s", kb_lease_id, exc_info=True)
-    platform_token_id = caller_meta.get("platform_token_id")
-    if platform_token_id:
-        try:
-            PersonalAccessToken.objects.filter(
-                id=int(platform_token_id),
-                name__startswith="tn-platform-mcp:task:",
-            ).delete()
-        except Exception:
-            logger.warning("AI run platform token cleanup failed: %s", platform_token_id, exc_info=True)
+            logger.warning("AI run cleanup handler failed: %s", handler_key, exc_info=True)
+
+
+def _normalize_cleanup_handlers(raw: Any) -> list[dict[str, Any]]:
+    if raw in (None, ""):
+        return []
+    if not isinstance(raw, list):
+        raise AgentRunError("cleanup_handlers 必须是列表。")
+    result: list[dict[str, Any]] = []
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise AgentRunError(f"cleanup_handlers[{index}] 必须是对象。")
+        handler = str(entry.get("handler") or "").strip()
+        if not handler or not SOURCE_PATTERN.match(handler):
+            raise AgentRunError(f"cleanup_handlers[{index}].handler 不合法。")
+        payload = entry.get("payload") if entry.get("payload") is not None else {}
+        if not isinstance(payload, dict):
+            raise AgentRunError(f"cleanup_handlers[{index}].payload 必须是对象。")
+        result.append({"handler": handler, "payload": dict(payload)})
+    return result
+
+
+def _normalize_context_attachments(
+    context_attachments: Any,
+    *,
+    knowledge_dataset_ids: list[str] | None = None,
+    knowledge_retrieval_mode: str = "",
+) -> dict[str, dict[str, Any]] | None:
+    has_explicit = context_attachments is not None
+    has_legacy_kb = knowledge_dataset_ids is not None or bool(str(knowledge_retrieval_mode or "").strip())
+    if not has_explicit and not has_legacy_kb:
+        return None
+    normalized: dict[str, dict[str, Any]] = {}
+    if has_explicit:
+        if not isinstance(context_attachments, dict):
+            raise AgentRunError("context_attachments 必须是对象。")
+        for raw_key, raw_value in context_attachments.items():
+            key = str(raw_key or "").strip()
+            if not key or not SOURCE_PATTERN.match(key):
+                raise AgentRunError(f"context_attachments 键名不合法：{key!r}。")
+            if raw_value in (None, {}):
+                continue
+            if not isinstance(raw_value, dict):
+                raise AgentRunError(f"context_attachments.{key} 必须是对象。")
+            normalized[key] = dict(raw_value)
+    if has_legacy_kb:
+        kb_entry = dict(normalized.get("knowledge") or {})
+        if knowledge_dataset_ids is not None:
+            if not isinstance(knowledge_dataset_ids, list):
+                raise AgentRunError("knowledge_dataset_ids 必须是列表。")
+            cleaned_ids = [str(item).strip() for item in knowledge_dataset_ids if str(item).strip()]
+            kb_entry["dataset_ids"] = list(dict.fromkeys(cleaned_ids))
+        mode = str(knowledge_retrieval_mode or "").strip()
+        if mode:
+            kb_entry["retrieval_mode"] = mode
+        if kb_entry.get("dataset_ids"):
+            normalized["knowledge"] = kb_entry
+        else:
+            normalized.pop("knowledge", None)
+    return normalized
 
 
 def finish_run(run_id: int, *, status: str, error: str = "", exit_code: int | None = None, only_active: bool = True) -> bool:
@@ -393,16 +451,35 @@ class AgentRuntimeService:
         external_session_key: str = "",
         native_session_id: str = "",
         model: str = "",
+        execution_mode: str = "",
+        reasoning_effort: str = "",
+        options: dict[str, Any] | None = None,
         source: str = "web",
+        quota_pool: str = "",
+        trusted_internal: bool = False,
         mcp_servers: list[dict[str, Any]] | None = None,
+        prompt_prefix: str = "",
+        context_attachments: dict[str, dict[str, Any]] | None = None,
+        cleanup_handlers: list[dict[str, Any]] | None = None,
         caller_meta: dict[str, Any] | None = None,
         timeout_seconds: int | None = None,
         bypass_user_limit: bool = False,
         knowledge_dataset_ids: list[str] | None = None,
         knowledge_retrieval_mode: str = "",
     ) -> tuple[AgentRun, ChatSession]:
-        if source not in SOURCES:
-            raise AgentRunError("无效的 source。")
+        clean_source = str(source or "web").strip()
+        if not SOURCE_PATTERN.match(clean_source):
+            raise AgentRunError("无效的 source（仅允许小写字母、数字、- 和 _，长度 1-32）。")
+        clean_quota_pool = str(quota_pool or "").strip()
+        if clean_quota_pool:
+            if clean_quota_pool not in QUOTA_POOLS:
+                raise AgentRunError("quota_pool 必须是 user 或 automation。")
+            if clean_quota_pool == "automation" and not trusted_internal:
+                raise AgentRunError("仅内部可信调用方可使用 automation 配额池。", code="forbidden", status=403)
+        else:
+            use_auto = trusted_internal and (bypass_user_limit or clean_source in LEGACY_AUTOMATION_SOURCES)
+            clean_quota_pool = "automation" if use_auto else "user"
+
         prompt = str(prompt or "")
         if not prompt.strip():
             raise AgentRunError("prompt 不能为空。")
@@ -415,16 +492,26 @@ class AgentRuntimeService:
             normalized_mcp_servers = validate_mcp_servers(mcp_servers)
         except AgentConfigError as exc:
             raise AgentRunError(str(exc))
-        if normalized_mcp_servers and source not in INTERNAL_MCP_SOURCES:
+        if normalized_mcp_servers and not trusted_internal:
             try:
                 check_platform_permission(user, "platform.plugin_manage")
             except PermissionDenied:
                 raise AgentRunError("动态挂载 MCP 需要内部服务调用或平台插件管理权限。", code="forbidden", status=403)
+        normalized_cleanup_handlers = _normalize_cleanup_handlers(cleanup_handlers) if trusted_internal else []
+        parsed_attachments = _normalize_context_attachments(
+            context_attachments,
+            knowledge_dataset_ids=knowledge_dataset_ids,
+            knowledge_retrieval_mode=knowledge_retrieval_mode,
+        )
         project = _get_project(project_id)
         _check_permission(user, project, "agent.run")
 
         execution = get_execution_config()
-        clean_caller_meta = dict(caller_meta) if isinstance(caller_meta, dict) else {}
+        clean_caller_meta = (
+            {key: value for key, value in caller_meta.items() if not str(key).startswith("_")}
+            if isinstance(caller_meta, dict)
+            else {}
+        )
         if timeout_seconds not in (None, ""):
             try:
                 parsed_timeout = int(timeout_seconds)
@@ -434,156 +521,177 @@ class AgentRuntimeService:
                 raise AgentRunError("timeout_seconds 必须是正整数。")
             clean_caller_meta["timeout_seconds"] = min(parsed_timeout, execution["max_timeout_seconds"])
 
-        with transaction.atomic():
-            session = self._resolve_session(
-                user=user,
-                project=project,
-                agent_id=str(agent_id or "").strip(),
-                session_id=session_id,
-                external_session_key=str(external_session_key or "").strip(),
-                native_session_id=str(native_session_id or "").strip(),
-                source=source,
-            )
-            try:
-                agent = resolve_project_agent(project.id, session.agent_id, include_secrets=False)
-            except AgentConfigError as exc:
-                raise AgentRunError(str(exc), code="provider_unavailable", status=503)
-            if not agent.available:
-                raise AgentRunError(agent.unavailable_reason, code="provider_unavailable", status=503)
-            run_target = _execution_target_for_runner(agent.runner)
-            if execution.get("mode") == MODE_REMOTE_RUNNER:
+        prepared_cleanup_handlers: list[dict[str, Any]] = []
+        try:
+            with transaction.atomic():
+                session = self._resolve_session(
+                    user=user,
+                    project=project,
+                    agent_id=str(agent_id or "").strip(),
+                    session_id=session_id,
+                    external_session_key=str(external_session_key or "").strip(),
+                    native_session_id=str(native_session_id or "").strip(),
+                    source=clean_source,
+                )
                 try:
-                    runner_cfg = resolve_runner_config(execution, run_target)
-                except TransportError as exc:
-                    raise AgentRunError(f"Runner 不可用：{exc}", code="runner_unavailable", status=503)
-                if runner_cfg.get("vpn"):
-                    vpn_service = get_service("vpn.egress")
-                    if vpn_service is not None and not vpn_service.is_ready():
-                        raise AgentRunError(
-                            "VPN 出口不可用，请在系统设置 → VPN 查看。",
-                            code="vpn_unavailable",
-                            status=503,
-                        )
-            if normalized_mcp_servers and not agent.metadata.get("supports_dynamic_mcp"):
-                raise AgentRunError(f"Agent {agent.name}（{agent.provider_key}）不支持按次动态挂载 MCP 服务。")
-            try:
-                resolved_model = agent.resolve_model(model or session.model or "")
-            except AgentConfigError as exc:
-                raise AgentRunError(str(exc))
+                    agent = resolve_project_agent(project.id, session.agent_id, include_secrets=False)
+                except AgentConfigError as exc:
+                    raise AgentRunError(str(exc), code="provider_unavailable", status=503)
+                if not agent.available:
+                    raise AgentRunError(agent.unavailable_reason, code="provider_unavailable", status=503)
+                run_target = _execution_target_for_runner(agent.runner)
+                if execution.get("mode") == MODE_REMOTE_RUNNER:
+                    try:
+                        runner_cfg = resolve_runner_config(execution, run_target)
+                    except TransportError as exc:
+                        raise AgentRunError(f"Runner 不可用：{exc}", code="runner_unavailable", status=503)
+                    if runner_cfg.get("vpn"):
+                        vpn_service = get_service("vpn.egress")
+                        if vpn_service is not None and not vpn_service.is_ready():
+                            raise AgentRunError(
+                                "VPN 出口不可用，请在系统设置 → VPN 查看。",
+                                code="vpn_unavailable",
+                                status=503,
+                            )
+                try:
+                    resolved_model = agent.resolve_model(model or session.model or "")
+                    resolved_options, ignored_presets = agent.resolve_runtime_options(
+                        execution_mode=execution_mode,
+                        reasoning_effort=reasoning_effort,
+                        options=options,
+                    )
+                except AgentConfigError as exc:
+                    raise AgentRunError(str(exc))
 
-            if AgentRun.objects.filter(session=session, status__in=AgentRun.ACTIVE_STATUSES).exists():
-                raise AgentRunError("该会话已有进行中的运行，请等待结束或先停止。", code="session_busy", status=409)
-            active = AgentRun.objects.filter(status__in=AgentRun.ACTIVE_STATUSES)
-            if active.count() >= execution["max_concurrency"]:
-                raise AgentRunError("AI Agent 并发已满，请稍后再试。", code="concurrency_limit", status=429)
-            use_automation_quota = source in AUTOMATION_SOURCES or (
-                bypass_user_limit and source in INTERNAL_MCP_SOURCES
-            )
-            if use_automation_quota:
-                project_auto_active = active.filter(project_id=project.id, source__in=AUTOMATION_SOURCES).count()
-                if project_auto_active >= execution["max_automation_concurrency"]:
+                if AgentRun.objects.filter(session=session, status__in=AgentRun.ACTIVE_STATUSES).exists():
+                    raise AgentRunError("该会话已有进行中的运行，请等待结束或先停止。", code="session_busy", status=409)
+                active = AgentRun.objects.filter(status__in=AgentRun.ACTIVE_STATUSES)
+                if active.count() >= execution["max_concurrency"]:
+                    raise AgentRunError("AI Agent 并发已满，请稍后再试。", code="concurrency_limit", status=429)
+                if clean_quota_pool == "automation":
+                    project_auto_active = active.filter(project_id=project.id, quota_pool="automation").count()
+                    if project_auto_active >= execution["max_automation_concurrency"]:
+                        raise AgentRunError(
+                            f"该项目自动化 AI 并发已满（最多 {execution['max_automation_concurrency']} 个），请稍后再试。",
+                            code="concurrency_limit",
+                            status=429,
+                        )
+                elif active.filter(user=user, quota_pool="user").count() >= execution["max_runs_per_user"]:
                     raise AgentRunError(
-                        f"该项目自动化 AI 并发已满（最多 {execution['max_automation_concurrency']} 个），请稍后再试。",
+                        f"每人最多同时运行 {execution['max_runs_per_user']} 个 Agent，请等待已有运行结束。",
                         code="concurrency_limit",
                         status=429,
                     )
-            elif active.filter(user=user).count() >= execution["max_runs_per_user"]:
-                raise AgentRunError(
-                    f"每人最多同时运行 {execution['max_runs_per_user']} 个 Agent，请等待已有运行结束。",
-                    code="concurrency_limit",
-                    status=429,
-                )
 
-            self._lock_session_environment(session, agent, resolved_model)
-            if knowledge_dataset_ids is not None:
-                cleaned_kb_ids = [str(item).strip() for item in knowledge_dataset_ids if str(item).strip()]
-                session.knowledge_dataset_ids = list(dict.fromkeys(cleaned_kb_ids))
-            elif not session.knowledge_dataset_ids and agent.knowledge_dataset_ids:
-                session.knowledge_dataset_ids = list(agent.knowledge_dataset_ids)
-            effective_kb_ids = list(session.knowledge_dataset_ids or [])
-            effective_kb_mode = str(knowledge_retrieval_mode or agent.knowledge_retrieval_mode or "auto").strip()
-            if effective_kb_ids:
-                use_mcp = effective_kb_mode == "mcp" or (
-                    effective_kb_mode == "auto" and bool(agent.metadata.get("supports_dynamic_mcp"))
-                )
-                if use_mcp:
-                    kb_mcp = get_service("knowledge.mcp")
-                    if isinstance(kb_mcp, dict) and callable(kb_mcp.get("create_lease")):
+                self._lock_session_environment(session, agent, resolved_model)
+                if parsed_attachments is not None:
+                    session.context_attachments = dict(parsed_attachments)
+                    kb_config = parsed_attachments.get("knowledge")
+                    session.knowledge_dataset_ids = (
+                        list(kb_config.get("dataset_ids") or []) if isinstance(kb_config, dict) else []
+                    )
+                effective_attachments = dict(session.context_attachments or {})
+                if "knowledge" not in effective_attachments and session.knowledge_dataset_ids:
+                    effective_attachments["knowledge"] = {"dataset_ids": list(session.knowledge_dataset_ids)}
+
+                prompt_prefixes: list[str] = []
+                clean_prompt_prefix = str(prompt_prefix or "").strip()
+                if clean_prompt_prefix:
+                    prompt_prefixes.append(clean_prompt_prefix)
+                citations: list[dict[str, Any]] = []
+                effective_timeout = int(clean_caller_meta.get("timeout_seconds") or agent.timeout_seconds)
+
+                for provider_key, attachment_config in effective_attachments.items():
+                    if not isinstance(attachment_config, dict) or not attachment_config:
+                        continue
+                    context_service = get_service(f"{CONTEXT_PROVIDER_SERVICE_PREFIX}{provider_key}")
+                    prepare_fn = getattr(context_service, "prepare_run", None) if context_service is not None else None
+                    if not callable(prepare_fn):
+                        continue
+                    try:
+                        prepared = prepare_fn(
+                            user=user,
+                            project_id=project.id,
+                            prompt=prompt,
+                            agent_meta=agent.metadata,
+                            config=attachment_config,
+                            timeout_seconds=effective_timeout,
+                        ) or {}
+                    except Exception as exc:
+                        logger.warning("AI run context provider %s prepare failed: %s", provider_key, exc)
+                        continue
+                    if not isinstance(prepared, dict):
+                        continue
+                    extra_cleanup = _normalize_cleanup_handlers(prepared.get("cleanup_handlers"))
+                    prepared_cleanup_handlers.extend(extra_cleanup)
+                    extra_mcp = prepared.get("mcp_servers")
+                    if extra_mcp:
                         try:
-                            lease = kb_mcp["create_lease"](
-                                user=user,
-                                project_id=project.id,
-                                dataset_ids=effective_kb_ids,
-                                ttl_seconds=int(clean_caller_meta.get("timeout_seconds") or agent.timeout_seconds) + 600,
-                            )
-                            normalized_mcp_servers.append(
-                                {
-                                    "name": "tasknexus-knowledge",
-                                    "transport": "http",
-                                    "url": lease["endpoint"],
-                                    "headers": {"Authorization": f"Bearer {lease['token']}"},
-                                }
-                            )
-                            clean_caller_meta["knowledge_mcp_lease_id"] = lease["lease_id"]
-                            clean_caller_meta["knowledge_dataset_ids"] = lease["dataset_ids"]
-                        except Exception as exc:
-                            logger.warning("AI run knowledge MCP lease failed: %s", exc)
-                else:
-                    kb_retrieval = get_service("knowledge.retrieval")
-                    if isinstance(kb_retrieval, dict) and callable(kb_retrieval.get("retrieve")):
-                        try:
-                            retrieval_res = kb_retrieval["retrieve"](
-                                user=user,
-                                dataset_ids=effective_kb_ids,
-                                query=prompt,
-                                top_k=5,
-                                source="ai_chat",
-                            )
-                            records = retrieval_res.get("records") or []
-                            if records:
-                                clean_caller_meta["knowledge_context"] = retrieval_res.get("context_text") or ""
-                                clean_caller_meta["knowledge_citations"] = [
-                                    {
-                                        "dataset_id": item.get("dataset_id", ""),
-                                        "dataset_name": item.get("dataset_name", ""),
-                                        "document_id": item.get("document_id", ""),
-                                        "document_name": item.get("document_name", ""),
-                                        "segment_id": item.get("segment_id", ""),
-                                        "position": item.get("position", 0),
-                                        "score": item.get("score", 0.0),
-                                        "content": str(item.get("content") or "")[:400],
-                                    }
-                                    for item in records
-                                ]
-                        except Exception as exc:
-                            logger.warning("AI run knowledge pre-retrieval failed: %s", exc)
+                            normalized_mcp_servers.extend(validate_mcp_servers(extra_mcp))
+                        except AgentConfigError as exc:
+                            raise AgentRunError(str(exc))
+                    prepared_prefix = str(prepared.get("prompt_prefix") or "").strip()
+                    if prepared_prefix:
+                        prompt_prefixes.append(prepared_prefix)
+                    prepared_citations = prepared.get("citations")
+                    if isinstance(prepared_citations, list) and prepared_citations:
+                        citations.extend(item for item in prepared_citations if isinstance(item, dict))
+                    prepared_meta = prepared.get("meta")
+                    if isinstance(prepared_meta, dict):
+                        for meta_key, meta_value in prepared_meta.items():
+                            if not str(meta_key).startswith("_"):
+                                clean_caller_meta[str(meta_key)] = meta_value
 
-            user_message = ChatMessage.objects.create(session=session, role="user", content=prompt)
-            runtime_secrets_encrypted = (
-                encrypt_secret(json.dumps({"mcp_servers": normalized_mcp_servers}, ensure_ascii=False))
-                if normalized_mcp_servers
-                else ""
-            )
-            run = AgentRun.objects.create(
-                session=session,
-                user=user,
-                project_id=project.id,
-                agent_id=agent.id,
-                provider=agent.provider_key,
-                model=resolved_model,
-                source=source,
-                user_message=user_message,
-                caller_meta=clean_caller_meta,
-                execution_target=run_target,
-                runtime_secrets_encrypted=runtime_secrets_encrypted,
-            )
-            if session.title in ("", "New Chat"):
-                session.title = _title_from_prompt(prompt)
-            session.save()
+                if normalized_mcp_servers:
+                    if not agent.metadata.get("supports_dynamic_mcp"):
+                        raise AgentRunError(f"Agent {agent.name}（{agent.provider_key}）不支持按次动态挂载 MCP 服务。")
+                    try:
+                        normalized_mcp_servers = validate_mcp_servers(normalized_mcp_servers)
+                    except AgentConfigError as exc:
+                        raise AgentRunError(str(exc))
 
-            run_id = run.id
-            transaction.on_commit(lambda: self._enqueue(run_id))
-        return run, session
+                if prompt_prefixes:
+                    clean_caller_meta["_prompt_prefix"] = "\n\n".join(prompt_prefixes)
+                if citations:
+                    clean_caller_meta["_citations"] = citations
+                if ignored_presets:
+                    clean_caller_meta["ignored_presets"] = ignored_presets
+                all_cleanup = normalized_cleanup_handlers + prepared_cleanup_handlers
+                if all_cleanup:
+                    clean_caller_meta["_cleanup_handlers"] = all_cleanup
+
+                user_message = ChatMessage.objects.create(session=session, role="user", content=prompt)
+                runtime_secrets_encrypted = (
+                    encrypt_secret(json.dumps({"mcp_servers": normalized_mcp_servers}, ensure_ascii=False))
+                    if normalized_mcp_servers
+                    else ""
+                )
+                run = AgentRun.objects.create(
+                    session=session,
+                    user=user,
+                    project_id=project.id,
+                    agent_id=agent.id,
+                    provider=agent.provider_key,
+                    model=resolved_model,
+                    source=clean_source,
+                    quota_pool=clean_quota_pool,
+                    options=resolved_options,
+                    user_message=user_message,
+                    caller_meta=clean_caller_meta,
+                    execution_target=run_target,
+                    runtime_secrets_encrypted=runtime_secrets_encrypted,
+                )
+                if session.title in ("", "New Chat"):
+                    session.title = _title_from_prompt(prompt)
+                session.save()
+
+                run_id = run.id
+                transaction.on_commit(lambda: self._enqueue(run_id))
+            return run, session
+        except Exception:
+            if prepared_cleanup_handlers:
+                cleanup_run_resources({"_cleanup_handlers": prepared_cleanup_handlers})
+            raise
 
     @staticmethod
     def _enqueue(run_id: int) -> None:
@@ -658,11 +766,10 @@ class AgentRuntimeService:
 
     @staticmethod
     def _lock_session_environment(session: ChatSession, agent: ResolvedAgent, model: str) -> None:
-        """首轮锁定 provider / working_dir / home_dir，之后续聊沿用，避免原生会话找不到。"""
         if not session.provider:
             session.provider = agent.provider_key
         if not session.working_dir:
-            session.working_dir = agent.working_dir
+            session.working_dir = build_session_sandbox_dir(session.project_id or 0, session.id)
         if not session.home_dir:
             session.home_dir = agent.home_dir
         session.model = model

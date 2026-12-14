@@ -372,13 +372,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
               />
             </Field>
           </div>
-          <Field label={t('execution.workspaceRoot')} hint={t('execution.workspaceRootHint')}>
-            <Input
-              value={execution.workspace_root}
-              placeholder="/data/workspaces"
-              onChange={(event) => updateExecution({ workspace_root: event.target.value })}
-            />
-          </Field>
         </FieldGroup>
       </Panel>
 

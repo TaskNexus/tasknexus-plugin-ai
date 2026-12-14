@@ -28,9 +28,20 @@ def get_active_run_id(session: ChatSession) -> int | None:
     )
 
 
+def _public_caller_meta(caller_meta: Any) -> dict[str, Any]:
+    if not isinstance(caller_meta, dict):
+        return {}
+    return {key: value for key, value in caller_meta.items() if not str(key).startswith("_")}
+
+
 def serialize_session(session: ChatSession, *, active_run_id: int | None | bool = False) -> dict[str, Any]:
     if active_run_id is False:
         active_run_id = get_active_run_id(session)
+    attachments = dict(session.context_attachments or {})
+    if "knowledge" not in attachments and session.knowledge_dataset_ids:
+        attachments["knowledge"] = {"dataset_ids": list(session.knowledge_dataset_ids)}
+    kb_entry = attachments.get("knowledge")
+    kb_ids = list(kb_entry.get("dataset_ids") or []) if isinstance(kb_entry, dict) else list(session.knowledge_dataset_ids or [])
     return {
         "id": session.id,
         "project_id": session.project_id,
@@ -40,11 +51,11 @@ def serialize_session(session: ChatSession, *, active_run_id: int | None | bool 
         "source": session.source,
         "model": session.model or "",
         "native_session_id": session.native_session_id,
-        "working_dir": session.working_dir,
         "legacy": session.is_legacy,
         "active_run_id": active_run_id,
         "external_session_key": session.external_session_key,
-        "knowledge_dataset_ids": list(session.knowledge_dataset_ids or []),
+        "context_attachments": attachments,
+        "knowledge_dataset_ids": kb_ids,
         "created_at": _dt(session.created_at),
         "updated_at": _dt(session.updated_at),
     }
@@ -69,6 +80,8 @@ def serialize_run(run: AgentRun) -> dict[str, Any]:
         "provider": run.provider,
         "model": run.model,
         "source": run.source,
+        "quota_pool": run.quota_pool,
+        "options": dict(run.options or {}),
         "status": run.status,
         "cancel_requested": run.cancel_requested,
         "exit_code": run.exit_code,
@@ -76,7 +89,7 @@ def serialize_run(run: AgentRun) -> dict[str, Any]:
         "usage": run.usage or {},
         "last_seq": run.last_seq,
         "assistant_message_id": run.assistant_message_id,
-        "caller_meta": run.caller_meta or {},
+        "caller_meta": _public_caller_meta(run.caller_meta),
         "created_at": _dt(run.created_at),
         "started_at": _dt(run.started_at),
         "finished_at": _dt(run.finished_at),

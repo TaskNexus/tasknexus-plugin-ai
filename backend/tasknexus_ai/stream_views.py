@@ -23,6 +23,7 @@ from .events import fetch_events_after, get_redis_url, run_channel
 from .models import AgentRun, ChatMessage
 from .serializers import serialize_message, serialize_run, serialize_session
 from .services import AgentRunError, runtime_service
+from .views import parse_start_run_payload
 
 logger = logging.getLogger("django")
 
@@ -212,15 +213,7 @@ async def public_invoke(request):
     wait_seconds = min(max(wait_seconds, 0.0), MAX_WAIT_SECONDS)
     try:
         run, session = await sync_to_async(runtime_service.start_run)(
-            user=user,
-            project_id=data.get("project_id"),
-            prompt=data.get("prompt") or "",
-            agent_id=str(data.get("agent_id") or ""),
-            session_id=data.get("session_id"),
-            external_session_key=str(data.get("external_session_key") or ""),
-            native_session_id=str(data.get("native_session_id") or ""),
-            model=str(data.get("model") or ""),
-            source="api",
+            **parse_start_run_payload(data, user=user, source="api"),
         )
     except AgentRunError as exc:
         return _error(exc)

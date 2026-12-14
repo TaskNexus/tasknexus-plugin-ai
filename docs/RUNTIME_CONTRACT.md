@@ -11,6 +11,7 @@
 class Provider:
     def get_metadata(self) -> dict: ...
     def create_parse_state(self) -> dict: ...
+    def resolve_presets(self, presets: dict) -> dict: ...
     def build_command(self, request: dict) -> dict: ...        # {"argv": [...], "stdin": str | None}
     def parse_stdout_line(self, line: str, state: dict) -> list[dict]: ...
     def finalize(self, return_code: int, stderr_text: str, state: dict) -> list[dict]: ...
@@ -32,6 +33,9 @@ class Provider:
   "supports_model_override": true,
   "supports_dynamic_mcp": true,
   "supports_dynamic_models": true,
+  "supported_presets": {
+    "execution_mode": ["read_only", "workspace_edit", "auto"]
+  },
   "suggested_models": ["sonnet", "opus"],
   "credential_fields": [
     {"key": "ANTHROPIC_API_KEY", "label": "API Key", "type": "secret", "placeholder": "sk-ant-...", "description": "..."},
@@ -43,18 +47,21 @@ class Provider:
       "key": "permission_mode",
       "label": "权限模式",
       "type": "select",
+      "scope": "runtime",
       "choices": [{"value": "default", "label": "默认"}, {"value": "bypassPermissions", "label": "跳过所有确认"}],
       "default": "default",
       "dangerous_values": ["bypassPermissions"],
       "description": "..."
     },
-    {"key": "full_auto", "label": "...", "type": "bool", "default": false, "dangerous": true}
+    {"key": "full_auto", "label": "...", "type": "bool", "scope": "runtime", "default": false, "dangerous": true}
   ]
 }
 ```
 
 - `type`：`bool` / `select` / `string`。
-- 危险判定：`dangerous: true` 表示该字段取非默认值即危险；`dangerous_values` 表示取这些值时危险。危险值只能出现在全局配置中，项目级无法设置任何 `options`。
+- `scope`：`agent`（通道级，仅允许在全局配置中修改，如模型提供方路由）或 `runtime`（默认，运行期可控，全局与项目配置仅作为默认值，所有具 `agent.run` 权限的调用方可按次覆写）。
+- `supported_presets`：声明厂商支持的跨厂商标准预设（`execution_mode`: `read_only` / `workspace_edit` / `auto`；`reasoning_effort`: `low` / `medium` / `high` / `max`），底座通过 `resolve_presets(presets)` 将标准预设映射为厂商原生 `runtime` 选项。
+- 危险判定：`dangerous: true` 表示该字段取非默认值即高权限；`dangerous_values` 表示取这些值时高权限。安全底线由 Runner Linux Landlock 会话沙箱隔离兜底，前端对高权限选项做视觉提醒但不阻断调用方选择。
 
 ### build_command(request)
 
@@ -67,7 +74,7 @@ class Provider:
 | `model` | 模型，可为空字符串 |
 | `native_session_id` | 续聊时的原生会话 ID，首轮为空字符串 |
 | `extra_args` | 全局配置的额外参数（list[str]），追加在厂商参数之后、prompt 之前 |
-| `options` | 全局配置的选项（dict） |
+| `options` | 合并后的运行选项（全局默认 < 项目 `default_options` < 标准预设 < 本次调用原生 `runtime` 选项） |
 | `mcp_servers` | 可选，本次运行动态挂载的 HTTP MCP 列表（`[{"name","transport":"http","url","headers"}]`） |
 | `runtime_dir` | 可选，Runner 临时运行时目录（`<cwd>/.tn_runtime/<run_id>`），供 `temp_files` 引用 |
 
@@ -194,15 +201,17 @@ Agent（有效配置，不含密钥）：
 ```json
 {"id": "claude-main", "name": "Claude", "provider": "claude", "provider_display_name": "Claude Code",
  "icon": "...", "available": true, "unavailable_reason": "", "default_model": "sonnet",
- "available_models": ["sonnet", "opus"], "supports_native_session": true, "supports_model_override": true}
+ "available_models": ["sonnet", "opus"], "supports_native_session": true, "supports_model_override": true,
+ "supports_dynamic_mcp": true, "supported_presets": {"execution_mode": ["read_only", "workspace_edit", "auto"]},
+ "runtime_option_fields": [...], "default_options": {"permission_mode": "default"}}
 ```
 
 Session：
 
 ```json
 {"id": 1, "project_id": 3, "agent_id": "claude-main", "provider": "claude", "title": "...", "source": "web",
- "model": "sonnet", "native_session_id": "uuid", "working_dir": "/data/workspaces/3", "legacy": false,
- "active_run_id": 9, "external_session_key": "", "created_at": "...", "updated_at": "..."}
+ "model": "sonnet", "native_session_id": "uuid", "legacy": false,
+ "active_run_id": 9, "external_session_key": "", "context_attachments": {}, "created_at": "...", "updated_at": "..."}
 ```
 
 `legacy=true` 表示 1.x 的旧会话（没有 `agent_id`），只读。
@@ -214,7 +223,8 @@ Run：
 
 ```json
 {"id": 9, "session_id": 1, "project_id": 3, "agent_id": "claude-main", "provider": "claude", "model": "sonnet",
- "source": "web", "status": "queued|running|succeeded|failed|cancelled|timeout", "cancel_requested": false,
+ "source": "web", "quota_pool": "user", "options": {"permission_mode": "plan"},
+ "status": "queued|running|succeeded|failed|cancelled|timeout", "cancel_requested": false,
  "exit_code": null, "error": "", "usage": {}, "last_seq": 12, "assistant_message_id": null,
  "created_at": "...", "started_at": null, "finished_at": null}
 ```
@@ -227,7 +237,7 @@ Run：
 | `GET /api/chat/sessions/?project_id=` | `[Session]`（仅含当前用户的 `source="web"` 对话会话） |
 | `GET /api/chat/<id>/messages/` | `[Message]`（仅限自己的 `source="web"` 会话） |
 | `PATCH /api/chat/<id>/session/` `{"title"}`、`DELETE` | 改名 / 删除（仅限自己的 `source="web"` 会话） |
-| `POST /api/chat/runs/` | `{"project_id","agent_id","prompt","session_id"?,"model"?}` → 201 `{"run": Run, "session": Session}` |
+| `POST /api/chat/runs/` | `{"project_id","agent_id","prompt","session_id"?,"model"?,"execution_mode"?,"reasoning_effort"?,"options"?,"timeout_seconds"?,"mcp_servers"?,"context_attachments"?}` → 201 `{"run": Run, "session": Session}` |
 | `GET /api/chat/runs/<id>/` | Run |
 | `POST /api/chat/runs/<id>/cancel/` | Run |
 | `GET /api/stream/ai/runs/<id>/events/?after=<seq>` | SSE，见下 |
@@ -259,7 +269,7 @@ data: {"run": Run}
 | 方法与路径 | 说明 |
 | :-- | :-- |
 | `GET /api/public/ai/agents/?project_id=<id>` | `[Agent]`（`project_id` 必填，缺失返回 400） |
-| `POST /api/public/ai/runs/` | `{"project_id","agent_id"?,"prompt","session_id"? \| "external_session_key"? \| "native_session_id"?,"model"?}` → 201 `{"run","session"}` |
+| `POST /api/public/ai/runs/` | `{"project_id","agent_id"?,"prompt","session_id"? \| "external_session_key"? \| "native_session_id"?,"model"?,"execution_mode"?,"reasoning_effort"?,"options"?,"timeout_seconds"?,"mcp_servers"?,"context_attachments"?}` → 201 `{"run","session"}` |
 | `GET /api/public/ai/runs/<id>/` | Run |
 | `POST /api/public/ai/runs/<id>/cancel/` | Run |
 | `GET /api/public/ai/sessions/?project_id=` | `[Session]` |
@@ -274,11 +284,11 @@ data: {"run": Run}
 ```json
 {
   "execution": {"mode": "remote_runner", "runner_url": "http://ai-agent-runner:8790", "runner_token": "***",
-                "default_timeout_seconds": 1800, "max_timeout_seconds": 7200, "max_concurrency": 4,
-                "max_runs_per_user": 2, "workspace_root": "/data/workspaces"},
-  "agents": [{"id": "claude-main", "name": "Claude", "provider": "claude", "enabled": true, "executable": "",
-              "default_model": "", "available_models": [], "working_dir": "/data/workspaces/{project_id}",
-              "home_dir": "", "timeout_seconds": 0, "extra_args": [], "env": {},
+                "runners": {}, "default_timeout_seconds": 1800, "max_timeout_seconds": 7200,
+                "max_concurrency": 4, "max_runs_per_user": 2, "max_automation_concurrency": 8},
+  "agents": [{"id": "claude-main", "name": "Claude", "provider": "claude", "enabled": true, "runner": "",
+              "executable": "", "default_model": "", "available_models": [], "home_dir": "",
+              "timeout_seconds": 0, "extra_args": [], "env": {},
               "credentials": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
               "secret_env": {"ANTHROPIC_API_KEY": "***"},
               "options": {}}]
@@ -286,22 +296,22 @@ data: {"run": Run}
 ```
 
 - `executable` 空 = 厂商默认；`home_dir` 空 = `/data/home/<agent_id>`；`timeout_seconds` 0 = 默认值。
-- `working_dir` 支持 `{project_id}` 占位符。
+- 底座不再提供工作区配置；Runner 内部自动为每个会话分配隔离沙箱目录 `<sandbox_root>/p_<project_id>/s_<session_id>`（由 Runner 挂载与 Landlock 隔离兜底）。
 
 项目：
 
 ```json
 {"inherit_global_agents": true, "bound_agent_ids": [], "default_agent_id": "",
- "agent_overrides": {"claude-main": {"working_dir": "/data/workspaces/3/repo", "default_model": "opus",
-                                       "timeout_seconds": 600,
+ "agent_overrides": {"claude-main": {"default_model": "opus", "timeout_seconds": 600,
+                                       "default_options": {"permission_mode": "acceptEdits"},
                                        "credentials": {"ANTHROPIC_BASE_URL": "https://proxy.example.com"},
                                        "secret_env": {"ANTHROPIC_API_KEY": "***"}}}}
 ```
 
-- 项目级 `working_dir` 必须位于 `<workspace_root>/<project_id>/` 下（`PurePosixPath` 词法校验，拒绝 `..`）。
 - `default_model` 必须在 `available_models` 内（`available_models` 为空时不限制，但一律拒绝 `-` 开头或含控制字符的模型名）。
 - `timeout_seconds` 不能超过 `max_timeout_seconds`。
+- `default_options` 仅允许 `scope="runtime"` 的运行期选项，不允许覆写 `scope="agent"` 的通道级选项。
 - `credentials`（明文 `url`/`text`/`select`）和 `secret_env`（加密 `secret`）的键必须在厂商 `credential_fields` 声明范围内。
 - **原子凭证包隔离**：项目级若配置任意 `url` 类型凭证（自定义 Base URL），必须同时配置至少一个项目级 `secret`（API Key）；只要项目配置了任意 `credentials` 或 `secret_env`，运行时整包替换该 Agent 的全局凭证（不继承全局密钥与全局 `credentials`），且配置自定义 Base URL 时自动将 `home_dir` 隔离为 `<agent_home_dir>/project_<project_id>`。
-- 提交 `executable`、`extra_args`、`env`、`options` 等字段返回 400。
+- 提交 `executable`、`extra_args`、`env`、`options` 等全局字段返回 400；历史遗留的 `working_dir`、`knowledge_dataset_ids`、`knowledge_retrieval_mode` 静默忽略。
 - 密钥字段提交 `***` 或 `__TN_SECRET_KEEP__` 表示保留原值，空字符串表示删除。厂商插件临时禁用时允许原样保留或删除既有凭证。
