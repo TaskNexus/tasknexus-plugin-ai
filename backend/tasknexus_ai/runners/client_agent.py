@@ -222,14 +222,41 @@ def configure_gemini_session_home(session_home):
         except (OSError, ValueError):
             data = {}
     general = data.get("general") if isinstance(data.get("general"), dict) else {}
-    general["disableAutoUpdate"] = True
-    general["disableUpdateNag"] = True
+    general["enableAutoUpdate"] = False
+    general["enableAutoUpdateNotification"] = False
     data["general"] = general
     telemetry = data.get("telemetry") if isinstance(data.get("telemetry"), dict) else {}
     telemetry["enabled"] = False
     data["telemetry"] = telemetry
+    security = data.get("security") if isinstance(data.get("security"), dict) else {}
+    auth = security.get("auth") if isinstance(security.get("auth"), dict) else {}
+    auth["selectedType"] = "gemini-api-key"
+    security["auth"] = auth
+    data["security"] = security
     with open(settings_path, "w", encoding="utf-8", newline="\n") as handle:
         json.dump(data, handle, ensure_ascii=False, indent=2)
+
+
+def configure_codex_session_home(session_home, base_url):
+    clean_url = str(base_url or "").strip()
+    if not clean_url:
+        return
+    codex_dir = os.path.join(session_home, ".codex")
+    os.makedirs(codex_dir, exist_ok=True)
+    config_path = os.path.join(codex_dir, "config.toml")
+    lines = [
+        'model_provider = "tasknexus"',
+        "",
+        "[model_providers.tasknexus]",
+        'name = "TaskNexus AI Gateway"',
+        f"base_url = {json.dumps(clean_url)}",
+        'env_key = "CODEX_API_KEY"',
+        'wire_api = "responses"',
+        "supports_websockets = false",
+        "",
+    ]
+    with open(config_path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join(lines))
 
 
 def main():
@@ -247,6 +274,9 @@ def main():
     prune_old_sessions(ws_sessions_root, session_dir_name)
     if CONFIG.get("provider_key") == "gemini":
         configure_gemini_session_home(session_home)
+    elif CONFIG.get("provider_key") == "codex":
+        child_env_cfg = CONFIG.get("child_env") or {}
+        configure_codex_session_home(session_home, child_env_cfg.get("OPENAI_BASE_URL", ""))
 
     secrets_env = {
         k: v

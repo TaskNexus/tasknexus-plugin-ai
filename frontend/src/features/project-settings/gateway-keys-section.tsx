@@ -78,14 +78,19 @@ export function buildCliGatewaySnippets(
       title: 'Codex CLI',
       unified: [
         `export OPENAI_BASE_URL="${base}/v1"`,
+        `export CODEX_API_KEY="${sampleKey}"`,
         `export OPENAI_API_KEY="${sampleKey}"`,
-        'codex exec "审查当前变更风险"',
+        `codex exec -c model_provider=tasknexus -c 'model_providers.tasknexus.name="TaskNexus"' -c 'model_providers.tasknexus.base_url="${base}/v1"' -c 'model_providers.tasknexus.env_key="CODEX_API_KEY"' -c 'model_providers.tasknexus.wire_api="responses"' -c 'model_providers.tasknexus.supports_websockets=false' "审查当前变更风险"`,
       ].join('\n'),
-      passthrough: [
-        `export OPENAI_BASE_URL="${findRelayUrl('codex', '<codex_agent_id>', '/v1')}"`,
-        `export OPENAI_API_KEY="${sampleKey}"`,
-        'codex exec "审查当前变更风险"',
-      ].join('\n'),
+      passthrough: (() => {
+        const relayUrl = findRelayUrl('codex', '<codex_agent_id>', '/v1')
+        return [
+          `export OPENAI_BASE_URL="${relayUrl}"`,
+          `export CODEX_API_KEY="${sampleKey}"`,
+          `export OPENAI_API_KEY="${sampleKey}"`,
+          `codex exec -c model_provider=tasknexus -c 'model_providers.tasknexus.name="TaskNexus"' -c 'model_providers.tasknexus.base_url="${relayUrl}"' -c 'model_providers.tasknexus.env_key="CODEX_API_KEY"' -c 'model_providers.tasknexus.wire_api="responses"' -c 'model_providers.tasknexus.supports_websockets=false' "审查当前变更风险"`,
+        ].join('\n')
+      })(),
     },
     gemini: {
       title: 'Gemini CLI',

@@ -223,6 +223,8 @@ def build_relay_child_env(
     if agent.provider_key == "claude":
         result.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         result.setdefault("DISABLE_AUTOUPDATER", "1")
+    elif agent.provider_key == "codex" and virtual_key:
+        result["CODEX_API_KEY"] = virtual_key
     return result
 
 

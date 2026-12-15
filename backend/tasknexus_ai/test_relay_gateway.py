@@ -580,12 +580,53 @@ class AiRelayGatewayTests(APITransactionTestCase):
             )
             self.assertTrue(os.path.isfile(gemini_home_settings))
             parsed_gemini_settings = json.loads(open(gemini_home_settings, encoding="utf-8").read())
-            self.assertTrue(parsed_gemini_settings["general"]["disableAutoUpdate"])
+            self.assertFalse(parsed_gemini_settings["general"]["enableAutoUpdate"])
+            self.assertFalse(parsed_gemini_settings["general"]["enableAutoUpdateNotification"])
             self.assertFalse(parsed_gemini_settings["telemetry"]["enabled"])
+            self.assertEqual(parsed_gemini_settings["security"]["auth"]["selectedType"], "gemini-api-key")
 
             raw_output = completed.stdout
             self.assertIn("sk-tn-supersecretkey12345", raw_output)
             self.assertIn("Bearer tnpat_secret_token_xyz", raw_output)
+
+            codex_code, codex_dispatch_env = build_client_agent_launcher(
+                run_id="43",
+                session_id="100",
+                workspace_name="android_1",
+                provider_key="codex",
+                argv=[sys.executable, "-c", "import os; print(os.environ.get('CODEX_API_KEY',''))"],
+                stdin=None,
+                env={
+                    "OPENAI_API_KEY": "sk-tn-codexsecret999",
+                    "CODEX_API_KEY": "sk-tn-codexsecret999",
+                    "OPENAI_BASE_URL": "http://wf.devops.gem.io/api/stream/ai/relay/projects/1/codex/v1",
+                },
+                temp_files=[],
+                timeout_seconds=60,
+            )
+            self.assertNotIn("sk-tn-codexsecret999", codex_code)
+            codex_env = dict(os.environ)
+            codex_env["HOME"] = fake_home
+            codex_env["USERPROFILE"] = fake_home
+            codex_env.update(codex_dispatch_env)
+            codex_proc = subprocess.run(
+                [sys.executable, "-c", codex_code],
+                cwd=fake_ws,
+                env=codex_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+            self.assertIn("sk-tn-codexsecret999", codex_proc.stdout)
+            codex_toml = os.path.join(
+                fake_home, ".tasknexus", "ai-sessions", "android_1", "s_100", ".codex", "config.toml"
+            )
+            self.assertTrue(os.path.isfile(codex_toml))
+            toml_text = open(codex_toml, encoding="utf-8").read()
+            self.assertIn('model_provider = "tasknexus"', toml_text)
+            self.assertIn("supports_websockets = false", toml_text)
+            self.assertIn("http://wf.devops.gem.io/api/stream/ai/relay/projects/1/codex/v1", toml_text)
 
         class SplitChunkTaskRunner:
             def dispatch_streaming_code_task(self, **kwargs):

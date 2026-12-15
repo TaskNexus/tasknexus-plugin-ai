@@ -18,7 +18,7 @@ PLUGIN_ID = "ai"
 class AiPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "AI Agent 底座"
-    version = "2.7.0"
+    version = "2.7.1"
     description = "调度各平台 CLI Agent（由厂商插件提供），提供 AI 中转站网关、构建机工作区本地 CLI 运行、Web 对话、外部 PAT 接口与跨插件服务。"
 
     def get_django_apps(self) -> list[str]:
