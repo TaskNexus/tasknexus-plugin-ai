@@ -931,6 +931,7 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
             executed = service.execute(data, parent_data)
         self.assertTrue(executed, getattr(data.outputs, "ex_data", ""))
         self.assertEqual(len(self.provider.requests[0]["mcp_servers"]), 2)
+        self.assertNotIn("X-TaskNexus-MCP-Tools", self.provider.requests[0]["mcp_servers"][0]["headers"])
         self.assertEqual(self.provider.requests[0]["options"], {"mode": "safe", "effort": "max"})
         self.assertTrue(service.schedule(data, parent_data))
         self.assertEqual(data.get_one_of_outputs("status"), AgentRun.STATUS_SUCCEEDED)
@@ -938,6 +939,46 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
         self.assertEqual(data.get_one_of_outputs("native_session_id"), "native-1")
         self.assertIn("lease-42", revoked_leases)
         self.assertFalse(PersonalAccessToken.objects.filter(name=f"tn-platform-mcp:task:{task.id}").exists())
+
+    def test_pipeline_component_passes_platform_mcp_tools_header(self):
+        from pipeline.core.data.base import DataObject
+        from tasks.models import TaskInstance
+        from workflows.models import WorkflowDefinition
+
+        from .components.collections.ai_agent import AiAgentRunService
+
+        workflow = WorkflowDefinition.objects.create(
+            project=self.project,
+            name="AI Scoped MCP Flow",
+            created_by=self.dev,
+            graph_data={"nodes": [], "edges": []},
+        )
+        task = TaskInstance.objects.create(
+            name="AI Scoped MCP Task",
+            workflow=workflow,
+            pipeline_id="pipe-ai-scoped-1",
+            created_by=self.dev,
+            status="RUNNING",
+        )
+        service = AiAgentRunService()
+        service.root_pipeline_id = task.pipeline_id
+        service.id = "node-ai-scoped"
+        data = DataObject(
+            inputs={
+                "agent_id": "fake-main",
+                "prompt": "仅查看性能报告",
+                "enable_platform_mcp": True,
+                "platform_mcp_tools": "autotest_perf_*",
+            },
+            outputs={},
+        )
+        parent_data = DataObject(inputs={}, outputs={})
+        with self.captureOnCommitCallbacks(execute=True):
+            executed = service.execute(data, parent_data)
+        self.assertTrue(executed, getattr(data.outputs, "ex_data", ""))
+        platform_server = self.provider.requests[0]["mcp_servers"][0]
+        self.assertEqual(platform_server["name"], "tasknexus")
+        self.assertEqual(platform_server["headers"]["X-TaskNexus-MCP-Tools"], "autotest_perf_*")
 
     def test_on_task_terminal_revoked_cancels_active_pipeline_runs(self):
         from types import SimpleNamespace

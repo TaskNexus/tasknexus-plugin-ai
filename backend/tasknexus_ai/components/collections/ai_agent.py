@@ -212,6 +212,15 @@ class AiAgentRunService(Service):
                 schema=BooleanItemSchema(description="开启后为本次运行临时签发任务令牌并挂载 TaskNexus 平台 MCP"),
             ),
             self.InputItem(
+                name="平台 MCP 工具白名单",
+                key="platform_mcp_tools",
+                type="string",
+                required=False,
+                schema=StringItemSchema(
+                    description="可选，逗号分隔的平台 MCP 工具名或 * 通配符（如 autotest_perf_*）；留空暴露全部工具"
+                ),
+            ),
+            self.InputItem(
                 name="在客户端工作区本地运行 CLI",
                 key="run_in_workspace",
                 type="boolean",
@@ -490,12 +499,16 @@ class AiAgentRunService(Service):
                     }
                 )
                 platform_mcp_url = f"{site_url}/mcp" if run_in_workspace else f"{_internal_backend_url()}/mcp"
+                platform_mcp_headers = {"Authorization": f"Bearer {raw_token}"}
+                platform_mcp_tools = _as_str(data.get_one_of_inputs("platform_mcp_tools"))
+                if platform_mcp_tools:
+                    platform_mcp_headers["X-TaskNexus-MCP-Tools"] = platform_mcp_tools
                 mcp_servers.append(
                     {
                         "name": "tasknexus",
                         "transport": "http",
                         "url": platform_mcp_url,
-                        "headers": {"Authorization": f"Bearer {raw_token}"},
+                        "headers": platform_mcp_headers,
                     }
                 )
                 capabilities.append("平台 MCP")

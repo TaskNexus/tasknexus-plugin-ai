@@ -77,6 +77,8 @@ export function AiAgentRunNodePanel({
   const promptValue = asString(inputs.prompt)
   const externalSessionKeyValue = asString(inputs.external_session_key)
   const autotestDeviceIdValue = asString(inputs.autotest_device_id)
+  const enablePlatformMcp = asBool(inputs.enable_platform_mcp, false)
+  const platformMcpToolsValue = asString(inputs.platform_mcp_tools)
 
   const [agentTemplateMode, setAgentTemplateMode] = useState(() => isTemplateValue(agentIdValue))
   const [modelTemplateMode, setModelTemplateMode] = useState(() => isTemplateValue(modelValue))
@@ -338,11 +340,24 @@ export function AiAgentRunNodePanel({
             </span>
           </div>
           <Switch
-            checked={asBool(inputs.enable_platform_mcp, false)}
+            checked={enablePlatformMcp}
             disabled={readOnly}
             onChange={(checked) => onInputChange('enable_platform_mcp', checked)}
           />
         </div>
+        {enablePlatformMcp && (
+          <Field
+            label="平台 MCP 工具白名单（可选）"
+            hint="逗号分隔的工具名或 * 通配符，留空挂载全部工具。"
+          >
+            <Input
+              value={platformMcpToolsValue}
+              disabled={readOnly}
+              placeholder="autotest_perf_*，留空挂载全部工具"
+              onChange={(event) => onInputChange('platform_mcp_tools', event.target.value)}
+            />
+          </Field>
+        )}
         <div className="flex items-center justify-between gap-3 border-t-[0.5px] border-divider-subtle pt-2.5">
           <div className="flex flex-col gap-0.5">
             <span className="text-text-primary system-sm-medium">在客户端工作区本地运行 CLI</span>
