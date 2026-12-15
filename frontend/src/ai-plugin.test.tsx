@@ -1,4 +1,7 @@
 import aiPlugin from '@/index'
+import { buildCliGatewaySnippets } from '@/features/project-settings/gateway-keys-section'
+import { normalizeProjectConfig } from '@/features/settings/config'
+import { aiWorkflowExtension } from '@/features/workflow/workflow-extension'
 
 describe('tasknexus-plugin-ai frontend plugin', () => {
   it('exposes the chat routes, workflow designer, task execution, and settings sections', () => {
@@ -31,5 +34,46 @@ describe('tasknexus-plugin-ai frontend plugin', () => {
     for (const namespace of Object.keys(zh)) {
       expect(keys(en[namespace]).sort()).toEqual(keys(zh[namespace]).sort())
     }
+  })
+
+  it('normalizes project workspace dangerous mode and builds CLI relay snippets', () => {
+    expect(normalizeProjectConfig({}).allow_workspace_dangerous_mode).toBe(false)
+    expect(normalizeProjectConfig({ allow_workspace_dangerous_mode: true }).allow_workspace_dangerous_mode).toBe(true)
+
+    const snippets = buildCliGatewaySnippets(
+      'http://wf.devops.gem.io/api/stream/ai/gateway',
+      [
+        {
+          id: 'autotest-local',
+          name: 'Ollama Claude',
+          provider: 'claude',
+          provider_display_name: 'Claude Code',
+          icon: '',
+          available: true,
+          unavailable_reason: '',
+          default_model: 'qwen3-coder',
+          available_models: ['qwen3-coder'],
+          supports_native_session: true,
+          supports_model_override: true,
+          relay_supported: true,
+          relay_protocol: 'anthropic',
+          relay_url: 'http://wf.devops.gem.io/api/stream/ai/relay/projects/1/autotest-local',
+        },
+      ],
+      'sk-tn-demo',
+    )
+    expect(snippets.claude.unified).toContain('ANTHROPIC_BASE_URL="http://wf.devops.gem.io/api/stream/ai/gateway"')
+    expect(snippets.claude.passthrough).toContain(
+      'ANTHROPIC_BASE_URL="http://wf.devops.gem.io/api/stream/ai/relay/projects/1/autotest-local"',
+    )
+    expect(snippets.codex.unified).toContain('OPENAI_BASE_URL="http://wf.devops.gem.io/api/stream/ai/gateway/v1"')
+
+    const summary = aiWorkflowExtension.stageNodeSummaries?.ai_agent_run({
+      agent_id: 'gemini',
+      run_in_workspace: true,
+      enable_platform_mcp: true,
+    })
+    expect(summary?.tags).toContain('工作区本地 CLI')
+    expect(summary?.tags).toContain('平台 MCP')
   })
 })

@@ -26,8 +26,13 @@ export const aiWorkflowExtension: PluginWorkflowDesignerExtension = {
       if (inputs.enable_platform_mcp === true || inputs.enable_platform_mcp === 'true') {
         tags.push('平台 MCP')
       }
-      if (inputs.enable_workspace_mcp === true || inputs.enable_workspace_mcp === 'true') {
-        tags.push('工作区源码 MCP')
+      if (
+        inputs.run_in_workspace === true ||
+        inputs.run_in_workspace === 'true' ||
+        inputs.enable_workspace_mcp === true ||
+        inputs.enable_workspace_mcp === 'true'
+      ) {
+        tags.push('工作区本地 CLI')
       }
       return {
         subtitle: '调用项目 AI Agent 执行分析或研发任务',

@@ -18,8 +18,8 @@ PLUGIN_ID = "ai"
 class AiPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "AI Agent 底座"
-    version = "2.0.0"
-    description = "调度各平台 CLI Agent（由厂商插件提供），提供 Web 对话、外部 PAT 接口与跨插件服务。"
+    version = "2.7.0"
+    description = "调度各平台 CLI Agent（由厂商插件提供），提供 AI 中转站网关、构建机工作区本地 CLI 运行、Web 对话、外部 PAT 接口与跨插件服务。"
 
     def get_django_apps(self) -> list[str]:
         return ["tasknexus_ai.apps.TaskNexusAiConfig"]
@@ -94,7 +94,9 @@ class AiPlugin(TaskNexusPlugin):
                 markdown=(
                     "Components provided by the `ai` plugin:\n"
                     "- `ai_agent_run`: Execute a project AI Agent with optional `agent_id`, `model`, `execution_mode`, "
-                    "`reasoning_effort`, `options`, dynamic `mcp_servers`, `enable_platform_mcp`, `enable_workspace_mcp`, "
+                    "`reasoning_effort`, `options`, dynamic `mcp_servers`, `enable_platform_mcp`, `run_in_workspace` "
+                    "(runs local CLI in the active client-agent workspace via the AI Relay Gateway; full CLI stream "
+                    "output is also visible in client-agent task logs and defaults to `read_only`), "
                     "`autotest_device_id`, `interactive_mode` (`auto` / `on_decision` / `always`), "
                     "`human_wait_timeout_seconds` (max 300), and `timeout_action` (`approve_current` / `reject`), "
                     "returning `run_id`, `session_id`, `chat_url`, `interaction_state`, `decision_comment`, "
@@ -127,10 +129,13 @@ class AiPlugin(TaskNexusPlugin):
         from .components.collections.ai_agent import cleanup_pipeline_platform_token
         from .services import registry_service, runtime_service
         from .services.pipeline_sessions import pipeline_session_service
+        from .services.relay_gateway import cleanup_relay_lease, virtual_key_service
 
         return {
             "ai.agents": registry_service,
             "ai.runtime": runtime_service,
             "ai.pipeline_sessions": pipeline_session_service,
+            "ai.gateway": virtual_key_service,
             "ai.run_cleanup.pipeline_platform_token": cleanup_pipeline_platform_token,
+            "ai.run_cleanup.ai_relay_lease": cleanup_relay_lease,
         }

@@ -15,12 +15,25 @@ from django.db import close_old_connections, connection
 from django.utils import timezone
 
 from plugin_system.crypto import decrypt_secret
+from plugin_system.sdk.tasks import get_site_url
 
-from ..config_schema import AgentConfigError, build_session_sandbox_dir, get_execution_config, resolve_project_agent
+from ..config_schema import (
+    AgentConfigError,
+    build_session_sandbox_dir,
+    get_execution_config,
+    project_allows_workspace_dangerous_mode,
+    resolve_project_agent,
+)
 from ..events import RunEventWriter, publish_run_update
 from ..models import AgentRun, ChatMessage, ChatSession
-from ..runners import TransportBusy, TransportError, get_transport
+from ..runners import CLIENT_AGENT_TARGET_PREFIX, TransportBusy, TransportError, get_transport
 from ..runners.base import RUNTIME_TEMP_DIR_NAME
+from .relay_specs import (
+    build_relay_child_env,
+    build_relay_client_url,
+    find_dangerous_workspace_mode_reason,
+    resolve_relay_spec,
+)
 
 logger = logging.getLogger("django")
 
@@ -171,15 +184,28 @@ def execute_agent_run(run_id: int) -> None:
         prompt_prefix = str(caller_meta.get("_prompt_prefix") or "").strip()
         if prompt_prefix:
             prompt = f"{prompt_prefix}\n\n{prompt}"
+        is_client_agent = str(run.execution_target or "").startswith(CLIENT_AGENT_TARGET_PREFIX)
         effective_cwd = session.working_dir or build_session_sandbox_dir(run.project_id, session.id)
-        runtime_dir = f"{effective_cwd.rstrip('/')}/{RUNTIME_TEMP_DIR_NAME}/{run.id}"
+        runtime_dir = (
+            "__TN_RUNTIME_DIR__"
+            if is_client_agent
+            else f"{effective_cwd.rstrip('/')}/{RUNTIME_TEMP_DIR_NAME}/{run.id}"
+        )
         mcp_servers: list[dict[str, Any]] = []
+        relay_virtual_key = ""
         if run.runtime_secrets_encrypted:
             runtime_payload = json.loads(decrypt_secret(run.runtime_secrets_encrypted))
             mcp_servers = list(runtime_payload.get("mcp_servers") or [])
+            relay_virtual_key = str(runtime_payload.get("relay_virtual_key") or "").strip()
         effective_options = dict(agent.options)
         if isinstance(run.options, dict) and run.options:
             effective_options.update(run.options)
+        if is_client_agent:
+            dangerous_reason = find_dangerous_workspace_mode_reason(agent.metadata, options=effective_options)
+            if dangerous_reason and not project_allows_workspace_dangerous_mode(run.project_id):
+                raise AgentConfigError(
+                    f"当前项目未开启「允许在构建机上使用高权限模式」，禁止在客户端工作区使用高权限选项（{dangerous_reason}）。"
+                )
         request = {
             "prompt": prompt,
             "executable": agent.executable,
@@ -198,7 +224,23 @@ def execute_agent_run(run_id: int) -> None:
         if not argv:
             raise AgentConfigError("厂商插件没有返回命令。")
         stdin = command.get("stdin")
-        run_env = dict(agent.env)
+        if is_client_agent:
+            if not relay_virtual_key:
+                raise AgentConfigError("缺少 AI 中转站短期虚拟密钥，无法在构建机工作区启动 CLI。")
+            try:
+                spec = resolve_relay_spec(agent)
+                relay_url = build_relay_client_url(get_site_url(), run.project_id, agent.id, spec)
+            except ValueError as exc:
+                raise AgentConfigError(str(exc)) from exc
+            run_env = build_relay_child_env(
+                agent.env,
+                agent,
+                spec,
+                relay_url=relay_url,
+                virtual_key=relay_virtual_key,
+            )
+        else:
+            run_env = dict(agent.env)
         extra_command_env = command.get("env") or {}
         if isinstance(extra_command_env, dict):
             run_env.update({str(key): str(value) for key, value in extra_command_env.items()})
@@ -212,7 +254,19 @@ def execute_agent_run(run_id: int) -> None:
             if override_timeout
             else agent.timeout_seconds
         )
-        transport = get_transport(execution, run.execution_target)
+        if is_client_agent:
+            transport = get_transport(
+                execution,
+                run.execution_target,
+                context={
+                    "workspace_id": caller_meta.get("workspace_id"),
+                    "pipeline_id": caller_meta.get("pipeline_id", ""),
+                    "session_id": session.id,
+                    "provider_key": agent.provider_key,
+                },
+            )
+        else:
+            transport = get_transport(execution, run.execution_target)
         heartbeat = _Heartbeat(run.id, transport)
         heartbeat.start()
         run_kwargs: dict[str, Any] = {

@@ -195,6 +195,107 @@ export type AgentModelsRequest = {
   options?: Record<string, unknown>
 }
 
+export type GatewayVirtualKeyUser = {
+  id: number
+  username: string
+  display_name: string
+}
+
+export type GatewayVirtualKey = {
+  id: number
+  name: string
+  key_prefix: string
+  key_type: 'user' | 'ephemeral'
+  project_id: number
+  agent_id: string
+  allowed_models: string[]
+  rpm_limit: number
+  max_total_tokens: number | null
+  used_total_tokens: number
+  expires_at: string | null
+  revoked_at: string | null
+  last_used_at: string | null
+  status: 'active' | 'revoked' | 'expired'
+  created_by: GatewayVirtualKeyUser | null
+  created_at: string
+  updated_at: string
+}
+
+export type GatewayKeysResponse = {
+  project_id: number
+  site_url: string
+  gateway_base_url: string
+  keys: GatewayVirtualKey[]
+  agents: AgentInfo[]
+}
+
+export type GatewayCreateKeyPayload = {
+  project_id: number | string
+  name: string
+  agent_id?: string
+  allowed_models?: string[]
+  rpm_limit?: number
+  max_total_tokens?: number | null
+  expires_days?: number | null
+}
+
+export type GatewayCreateKeyResponse = {
+  key: string
+  virtual_key: GatewayVirtualKey
+}
+
+export type GatewayUsageSummary = {
+  total_requests: number
+  success_requests: number
+  error_requests: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  total_tokens: number
+  avg_latency_ms: number
+}
+
+export type GatewayUsageModelItem = {
+  agent_id: string
+  provider: string
+  model: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  total_tokens: number
+  avg_latency_ms: number
+}
+
+export type GatewayUsageLogItem = {
+  id: number
+  virtual_key_name: string
+  virtual_key_prefix: string
+  auth_source: 'virtual_key' | 'pat'
+  user: GatewayVirtualKeyUser | null
+  agent_id: string
+  provider: string
+  model: string
+  endpoint_path: string
+  status_code: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  total_tokens: number
+  latency_ms: number
+  is_stream: boolean
+  error_message: string
+  created_at: string
+}
+
+export type GatewayUsageResponse = {
+  project_id: number
+  days: number
+  summary: GatewayUsageSummary
+  by_model: GatewayUsageModelItem[]
+  recent_logs: GatewayUsageLogItem[]
+}
+
 export const aiKeys = {
   all: ['ai-plugin-ai'] as const,
   providers: () => [...aiKeys.all, 'providers'] as const,
@@ -208,6 +309,10 @@ export const aiKeys = {
       projectId === undefined || projectId === null ? 'global' : String(projectId),
     ] as const,
   authStatus: (agentId: string) => [...aiKeys.all, 'auth-status', agentId] as const,
+  gatewayKeys: (projectId: string | number) =>
+    [...aiKeys.all, 'gateway-keys', String(projectId)] as const,
+  gatewayUsage: (projectId: string | number, days: number) =>
+    [...aiKeys.all, 'gateway-usage', String(projectId), days] as const,
 }
 
 export const aiApi = {
@@ -245,6 +350,26 @@ export const aiApi = {
   cancelAgentAuthLogin: (sessionId: string) =>
     http
       .post<{ cancelled: boolean }>(`/api/ai/agents/auth/login/${encodeURIComponent(sessionId)}/cancel/`, {})
+      .then((response) => response.data),
+  listGatewayKeys: (projectId: string | number) =>
+    http
+      .get<GatewayKeysResponse>('/api/ai/gateway/keys/', { params: { project_id: projectId } })
+      .then((response) => response.data),
+  createGatewayKey: (payload: GatewayCreateKeyPayload) =>
+    http
+      .post<GatewayCreateKeyResponse>('/api/ai/gateway/keys/', payload)
+      .then((response) => response.data),
+  revokeGatewayKey: (keyId: number, projectId: string | number) =>
+    http
+      .post<{ virtual_key: GatewayVirtualKey }>(`/api/ai/gateway/keys/${keyId}/revoke/`, {
+        project_id: projectId,
+      })
+      .then((response) => response.data),
+  getGatewayUsage: (projectId: string | number, days = 7, limit = 50) =>
+    http
+      .get<GatewayUsageResponse>('/api/ai/gateway/usage/', {
+        params: { project_id: projectId, days, limit },
+      })
       .then((response) => response.data),
 }
 

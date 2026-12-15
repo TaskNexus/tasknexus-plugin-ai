@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from .base import Transport, TransportBusy, TransportError
+from .client_agent import CLIENT_AGENT_TARGET_PREFIX, ClientAgentTransport, parse_client_agent_target
 from .local import LocalTransport
 from .remote_http import RemoteHttpTransport
 
@@ -13,14 +14,17 @@ MODE_REMOTE_RUNNER = "remote_runner"
 MODE_LOCAL = "local"
 
 __all__ = [
+    "CLIENT_AGENT_TARGET_PREFIX",
     "MODE_LOCAL",
     "MODE_REMOTE_RUNNER",
+    "ClientAgentTransport",
     "LocalTransport",
     "RemoteHttpTransport",
     "Transport",
     "TransportBusy",
     "TransportError",
     "get_transport",
+    "parse_client_agent_target",
     "resolve_runner_config",
     "resolve_runner_url",
 ]
@@ -53,8 +57,24 @@ def resolve_runner_url(execution_config: dict | None, target: str = "runner") ->
     return resolve_runner_config(execution_config, target)["url"]
 
 
-def get_transport(execution_config: dict | None, target: str = "runner") -> Transport:
-    """按 execution 配置与目标 Runner 创建 Transport。runner_token 必须是已解密的明文。"""
+def get_transport(
+    execution_config: dict | None,
+    target: str = "runner",
+    *,
+    context: dict | None = None,
+) -> Transport:
+    parsed_client_agent = parse_client_agent_target(target)
+    if parsed_client_agent is not None:
+        agent_id, workspace_name = parsed_client_agent
+        meta = context if isinstance(context, dict) else {}
+        return ClientAgentTransport(
+            agent_id,
+            workspace_name,
+            workspace_id=meta.get("workspace_id"),
+            pipeline_id=str(meta.get("pipeline_id") or ""),
+            session_id=str(meta.get("session_id") or ""),
+            provider_key=str(meta.get("provider_key") or ""),
+        )
     config = execution_config or {}
     mode = str(config.get("mode") or MODE_REMOTE_RUNNER).strip()
     if mode == MODE_REMOTE_RUNNER:

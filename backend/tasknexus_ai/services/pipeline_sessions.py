@@ -269,6 +269,7 @@ class PipelineSessionService:
             "capabilities": list(node_session.capabilities or []),
             "execution_mode": node_session.execution_mode,
             "reasoning_effort": node_session.reasoning_effort,
+            "execution_target": node_session.current_run.execution_target if node_session.current_run else "",
             "agent": agent_info,
             "session": serialize_session(
                 node_session.session,
@@ -297,6 +298,7 @@ class PipelineSessionService:
         model: str = "",
         reasoning_effort: str = "",
         agent_id: str = "",
+        execution_target: str = "",
     ) -> dict[str, Any]:
         clean_prompt = str(prompt or "").strip()
         if not clean_prompt:
@@ -329,9 +331,32 @@ class PipelineSessionService:
                 )
 
             mcp_servers: list[dict[str, Any]] = []
+            pinned_target = ""
+            relay_virtual_key = ""
+            workspace_id = None
             if node_session.node_runtime_encrypted:
                 runtime_payload = json.loads(decrypt_secret(node_session.node_runtime_encrypted))
                 mcp_servers = list(runtime_payload.get("mcp_servers") or [])
+                pinned_target = str(runtime_payload.get("execution_target") or "").strip()
+                relay_virtual_key = str(runtime_payload.get("relay_virtual_key") or "").strip()
+                workspace_id = runtime_payload.get("workspace_id")
+
+            requested_target = str(execution_target or "").strip()
+            if requested_target and pinned_target and requested_target != pinned_target:
+                raise AgentRunError(
+                    "当前节点会话已绑定固定执行目标，运行期多轮对话不允许切换执行目标。",
+                    code="execution_target_switch_forbidden",
+                    status=400,
+                )
+
+            followup_caller_meta: dict[str, Any] = {
+                "pipeline_id": node_session.root_pipeline_id,
+                "task_id": node_session.task_id,
+                "node_id": node_session.backend_node_id,
+                "pipeline_node_session_id": node_session.id,
+            }
+            if workspace_id not in (None, ""):
+                followup_caller_meta["workspace_id"] = int(workspace_id)
 
             commenter = _user_display(user)
             run, _ = runtime_service.start_run(
@@ -346,15 +371,12 @@ class PipelineSessionService:
                 quota_pool="automation",
                 trusted_internal=True,
                 mcp_servers=mcp_servers or None,
-                caller_meta={
-                    "pipeline_id": node_session.root_pipeline_id,
-                    "task_id": node_session.task_id,
-                    "node_id": node_session.backend_node_id,
-                    "pipeline_node_session_id": node_session.id,
-                },
+                caller_meta=followup_caller_meta,
                 timeout_seconds=node_session.timeout_seconds,
                 user_message_metadata={"commented_by": commenter} if commenter else None,
                 defer_cleanup=True,
+                execution_target=pinned_target,
+                relay_virtual_key=relay_virtual_key,
             )
             node_session.state = PipelineNodeSession.STATE_RUNNING
             node_session.current_run = run

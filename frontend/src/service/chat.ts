@@ -59,6 +59,11 @@ export type AgentInfo = {
   supported_presets?: ProviderSupportedPresets
   runtime_option_fields?: ProviderOptionField[]
   default_options?: Record<string, unknown>
+  relay_supported?: boolean
+  relay_protocol?: string
+  relay_base_url_env_key?: string
+  relay_key_env_key?: string
+  relay_url?: string
 }
 
 export type ChatProject = {
@@ -197,6 +202,7 @@ export type PipelineSessionDetail = {
   capabilities: string[]
   execution_mode: string
   reasoning_effort: string
+  execution_target?: string
   agent: AgentInfo | null
   session: ChatSession
   current_run: AgentRun | null

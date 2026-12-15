@@ -18,4 +18,7 @@ urlpatterns = [
     path("pipeline-sessions/<int:session_id>/messages/", views.PipelineSessionMessageView.as_view(), name="ai-pipeline-session-messages"),
     path("pipeline-sessions/<int:session_id>/decide/", views.PipelineSessionDecideView.as_view(), name="ai-pipeline-session-decide"),
     path("pipeline-sessions/runs/<int:run_id>/cancel/", views.PipelineSessionRunCancelView.as_view(), name="ai-pipeline-session-run-cancel"),
+    path("gateway/keys/", views.GatewayVirtualKeysView.as_view(), name="ai-gateway-keys"),
+    path("gateway/keys/<int:key_id>/revoke/", views.GatewayVirtualKeyRevokeView.as_view(), name="ai-gateway-key-revoke"),
+    path("gateway/usage/", views.GatewayUsageView.as_view(), name="ai-gateway-usage"),
 ]

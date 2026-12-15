@@ -102,6 +102,19 @@ class FakeProvider:
     def create_parse_state(self):
         return {}
 
+    def get_relay_spec(self, env):
+        return {
+            "protocol": "openai",
+            "upstream_base_url": str(env.get("FAKE_BASE_URL") or "https://fake.upstream.example"),
+            "upstream_headers": {"Authorization": f"Bearer {env['FAKE_API_KEY']}"} if env.get("FAKE_API_KEY") else {},
+            "base_url_env_key": "FAKE_BASE_URL",
+            "client_key_env_key": "FAKE_API_KEY",
+            "clear_env_keys": (),
+            "relay_path_suffix": "",
+            "strip_auth_headers": ("authorization", "x-api-key"),
+            "strip_query_keys": (),
+        }
+
     def build_command(self, request):
         self.requests.append(dict(request))
         argv = [request["executable"], "--json"]
@@ -1650,34 +1663,57 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         from projects.models import ProjectMember
 
         from .components.collections.ai_agent import AiAgentRunService
-        from .models import PipelineNodeSession
+        from .models import AiVirtualKey, PipelineNodeSession
+        from .runners import get_transport as real_get_transport
+        from .services.relay_gateway import cleanup_relay_lease
 
         reviewer = User.objects.create_user(username="reviewer_dev", password="pw")
         ProjectMember.objects.create(project=self.project, user=reviewer, role="DEVELOPER")
 
         task = self._create_task("pipe-hitl-1", workspace_id=77)
-        revoked_ws: list[str] = []
         hooks_called: list[tuple] = []
+        dispatched_tasks: list[dict] = []
 
-        class FakeWorkspaceMcp:
-            def issue_lease(self, workspace_id, **kwargs):
+        class FakeTaskRunner:
+            def resolve_workspace_for_pipeline(self, root_task, scope_pipeline_id, root_pipeline_id):
                 return {
-                    "lease_id": "ws-lease-77",
-                    "token": "tnwsmcp_secret",
-                    "mcp_url": f"http://backend:8000/api/client-agents/workspaces/{workspace_id}/mcp/",
-                    "workspace_id": workspace_id,
-                    "workspace_name": "ws_android",
                     "agent_id": 1,
                     "agent_name": "android-1",
+                    "agent_status": "ONLINE",
+                    "platform": "darwin",
+                    "workspace_id": 77,
+                    "workspace_name": "ws_android",
+                    "resource_type": "workspace",
                 }
 
-        register_service("client_agent.workspace_mcp", FakeWorkspaceMcp())
-        register_service(
-            "ai.run_cleanup.client_agent_workspace",
-            lambda payload: revoked_ws.append(str(payload.get("lease_id") or "")),
-        )
-        self.addCleanup(unregister_service, "client_agent.workspace_mcp")
-        self.addCleanup(unregister_service, "ai.run_cleanup.client_agent_workspace")
+            def dispatch_streaming_code_task(self, **kwargs):
+                dispatched_tasks.append(kwargs)
+                return {
+                    "task_id": 900 + len(dispatched_tasks),
+                    "agent_id": kwargs["agent_id"],
+                    "agent_name": "android-1",
+                    "workspace_id": kwargs.get("workspace_id"),
+                    "workspace_name": kwargs["workspace_name"],
+                    "platform": "darwin",
+                }
+
+            def iter_task_stream(self, task_id, *, timeout_seconds):
+                yield {"type": "chunk", "text": '[2026-12-15T10:00:00.001] __TN_AI_EVT__ {"type":"started","pid":123}\n'}
+                yield {"type": "chunk", "text": '[2026-12-15T10:00:00.010] __TN_AI_EVT__ {"type":"stdout","line":"session:ns-ws-1"}\n'}
+                yield {"type": "chunk", "text": '[2026-12-15T10:00:00.020] __TN_AI_EVT__ {"type":"stdout","line":"delta:工作区分析完成"}\n'}
+                yield {
+                    "type": "chunk",
+                    "text": '[2026-12-15T10:00:00.030] __TN_AI_EVT__ {"type":"exit","return_code":0,"timed_out":false,"cancelled":false,"stderr_tail":""}\n',
+                }
+                yield {"type": "eof", "status": "COMPLETED", "exit_code": 0, "error": ""}
+
+            def cancel_task(self, task_id):
+                return True
+
+        register_service("client_agent.task_runner", FakeTaskRunner())
+        register_service("ai.run_cleanup.ai_relay_lease", cleanup_relay_lease)
+        self.addCleanup(unregister_service, "client_agent.task_runner")
+        self.addCleanup(unregister_service, "ai.run_cleanup.ai_relay_lease")
 
         service = AiAgentRunService()
         service.root_pipeline_id = task.pipeline_id
@@ -1686,7 +1722,8 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
             inputs={
                 "agent_id": "fake-main",
                 "prompt": "请分析性能报告",
-                "enable_workspace_mcp": True,
+                "run_in_workspace": True,
+                "enable_platform_mcp": True,
                 "interactive_mode": "always",
                 "human_wait_timeout_seconds": 300,
                 "timeout_action": "approve_current",
@@ -1696,6 +1733,9 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         parent_data = DataObject(inputs={}, outputs={})
 
         with (
+            patch("tasknexus_ai.services.executor.get_transport", side_effect=real_get_transport),
+            patch("tasknexus_ai.components.collections.ai_agent.get_site_url", return_value="http://wf.devops.gem.io"),
+            patch("tasknexus_ai.services.executor.get_site_url", return_value="http://wf.devops.gem.io"),
             patch(
                 "tasknexus_ai.components.collections.ai_agent.dispatch_task_waiting_interaction_hooks",
                 side_effect=lambda *args: hooks_called.append(args),
@@ -1714,7 +1754,15 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         self.assertEqual(data.get_one_of_outputs("interaction_state"), "waiting_human")
         self.assertEqual(data.get_one_of_outputs("chat_url"), f"/ai/sessions/{session_id}")
         self.assertEqual(len(hooks_called), 1)
-        self.assertEqual(revoked_ws, [])
+        self.assertEqual(len(dispatched_tasks), 1)
+        self.assertNotIn("sk-tn-", dispatched_tasks[0]["code_content"])
+        self.assertNotIn("tnpat_", dispatched_tasks[0]["code_content"])
+        self.assertNotIn("Bearer ", dispatched_tasks[0]["code_content"])
+        self.assertIn("TASKNEXUS_AI_RELAY_TOKEN", dispatched_tasks[0]["environment"])
+
+        ephemeral_keys = list(AiVirtualKey.objects.filter(project_id=self.project.id, key_type="ephemeral"))
+        self.assertEqual(len(ephemeral_keys), 1)
+        self.assertIsNone(ephemeral_keys[0].revoked_at)
 
         detail_resp = self.client.get(
             f"/api/ai/pipeline-sessions/{session_id}/",
@@ -1722,6 +1770,7 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         )
         self.assertEqual(detail_resp.status_code, 200)
         self.assertEqual(detail_resp.json()["state"], "WAITING_HUMAN")
+        self.assertEqual(detail_resp.json()["execution_target"], "client_agent:1:ws_android")
         self.assertTrue(detail_resp.json()["can_interact"])
 
         switch_resp = self.client.post(
@@ -1733,7 +1782,20 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         self.assertEqual(switch_resp.status_code, 400)
         self.assertEqual(switch_resp.json()["code"], "agent_switch_forbidden")
 
-        with self.captureOnCommitCallbacks(execute=True):
+        switch_target_resp = self.client.post(
+            f"/api/ai/pipeline-sessions/{session_id}/messages/",
+            {"prompt": "尝试切换执行目标", "execution_target": "runner"},
+            format="json",
+            **self._jwt_headers(reviewer),
+        )
+        self.assertEqual(switch_target_resp.status_code, 400)
+        self.assertEqual(switch_target_resp.json()["code"], "execution_target_switch_forbidden")
+
+        with (
+            patch("tasknexus_ai.services.executor.get_transport", side_effect=real_get_transport),
+            patch("tasknexus_ai.services.executor.get_site_url", return_value="http://wf.devops.gem.io"),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             followup_resp = self.client.post(
                 f"/api/ai/pipeline-sessions/{session_id}/messages/",
                 {"prompt": "请补充检查内存池", "model": "m2"},
@@ -1744,7 +1806,8 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         self.assertEqual(len(self.provider.requests), 2)
         self.assertEqual(self.provider.requests[1]["model"], "m2")
         self.assertEqual(len(self.provider.requests[1]["mcp_servers"]), 1)
-        self.assertEqual(self.provider.requests[1]["mcp_servers"][0]["name"], "workspace")
+        self.assertEqual(self.provider.requests[1]["mcp_servers"][0]["url"], "http://wf.devops.gem.io/mcp")
+        self.assertEqual(len(dispatched_tasks), 2)
 
         user_messages = list(ChatMessage.objects.filter(session_id=session_id, role="user").order_by("id"))
         self.assertEqual(len(user_messages), 2)
@@ -1754,7 +1817,6 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         node_session = PipelineNodeSession.objects.get(session_id=session_id)
         self.assertEqual(node_session.state, PipelineNodeSession.STATE_WAITING_HUMAN)
         self.assertEqual(node_session.turn_count, 2)
-        self.assertEqual(revoked_ws, [])
 
         approve_resp = self.client.post(
             f"/api/ai/pipeline-sessions/{session_id}/decide/",
@@ -1769,7 +1831,8 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         self.assertEqual(data.get_one_of_outputs("interaction_state"), "approved")
         self.assertEqual(data.get_one_of_outputs("decision_source"), "human")
         self.assertEqual(data.get_one_of_outputs("decision_comment"), "确认按此方案执行")
-        self.assertEqual(revoked_ws, ["ws-lease-77"])
+        ephemeral_keys[0].refresh_from_db()
+        self.assertIsNotNone(ephemeral_keys[0].revoked_at)
 
     def test_on_decision_invalid_json_enters_waiting_and_timeout_auto_approves(self):
         from datetime import timedelta

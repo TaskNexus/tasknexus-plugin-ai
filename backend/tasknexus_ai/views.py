@@ -428,6 +428,7 @@ class PipelineSessionMessageView(APIView):
             model=str(payload.get("model") or ""),
             reasoning_effort=str(payload.get("reasoning_effort") or ""),
             agent_id=str(payload.get("agent_id") or ""),
+            execution_target=str(payload.get("execution_target") or ""),
         )
         return Response(detail, status=status.HTTP_201_CREATED)
 
@@ -458,3 +459,92 @@ class PipelineSessionRunCancelView(APIView):
 
         detail = pipeline_session_service.cancel_run(request.user, run_id)
         return Response(detail)
+
+
+class GatewayVirtualKeysView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def get(self, request):
+        from .services.relay_gateway import virtual_key_service
+
+        project_id = request.query_params.get("project_id")
+        if project_id in (None, ""):
+            raise AgentRunError("缺少必填参数 project_id。")
+        include_ephemeral = str(request.query_params.get("include_ephemeral") or "").lower() in {"1", "true", "yes"}
+        return Response(
+            virtual_key_service.list_project_keys(
+                request.user,
+                project_id,
+                include_ephemeral=include_ephemeral,
+            )
+        )
+
+    @handle_errors
+    def post(self, request):
+        from .services.relay_gateway import serialize_virtual_key, virtual_key_service
+
+        payload = request.data if isinstance(request.data, dict) else {}
+        project_id = payload.get("project_id")
+        if project_id in (None, ""):
+            raise AgentRunError("缺少必填参数 project_id。")
+        raw_key, instance = virtual_key_service.issue_virtual_key(
+            user=request.user,
+            project_id=project_id,
+            name=str(payload.get("name") or ""),
+            agent_id=str(payload.get("agent_id") or ""),
+            allowed_models=payload.get("allowed_models"),
+            rpm_limit=payload.get("rpm_limit", 60),
+            max_total_tokens=payload.get("max_total_tokens"),
+            expires_days=payload.get("expires_days"),
+        )
+        return Response(
+            {"key": raw_key, "virtual_key": serialize_virtual_key(instance)},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class GatewayVirtualKeyRevokeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request, key_id: int):
+        from .services.relay_gateway import serialize_virtual_key, virtual_key_service
+
+        payload = request.data if isinstance(request.data, dict) else {}
+        raw_project_id = payload.get("project_id") or request.query_params.get("project_id")
+        project_id = _parse_optional_project_id(raw_project_id)
+        instance = virtual_key_service.revoke_virtual_key(
+            request.user,
+            key_id,
+            project_id=project_id,
+        )
+        return Response({"virtual_key": serialize_virtual_key(instance)})
+
+
+class GatewayUsageView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def get(self, request):
+        from .services.relay_gateway import virtual_key_service
+
+        project_id = request.query_params.get("project_id")
+        if project_id in (None, ""):
+            raise AgentRunError("缺少必填参数 project_id。")
+        raw_days = request.query_params.get("days") or "7"
+        raw_limit = request.query_params.get("limit") or "50"
+        try:
+            days = int(raw_days)
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            raise AgentRunError("days 和 limit 必须是整数。")
+        return Response(
+            virtual_key_service.get_project_usage(
+                request.user,
+                project_id,
+                days=days,
+                agent_id=str(request.query_params.get("agent_id") or ""),
+                limit=limit,
+            )
+        )

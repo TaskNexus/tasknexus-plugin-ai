@@ -309,6 +309,9 @@ export const aiSettingsLocale = {
       defaultAgentHint: '对话页和接口未指定 Agent 时使用',
       defaultAgentAuto: '自动（第一个可用的 Agent）',
       defaultAgentMissing: '默认 Agent 不在该项目可用的 Agent 中',
+      allowWorkspaceDangerousMode: '允许在构建机上使用高权限模式',
+      allowWorkspaceDangerousModeHint:
+        '关闭时（推荐），在客户端工作区运行本地 CLI 仅允许只读或工作区编辑模式，禁止 auto 或跳过权限确认参数。',
       overridesTitle: '项目级覆写',
       overridesDescription:
         '项目可覆写默认模型、超时、默认运行选项和独立凭证；可执行文件、额外参数、环境变量与通道级选项仅在全局中转站设置。',
@@ -671,6 +674,9 @@ export const aiSettingsLocale = {
       defaultAgentHint: 'Used when chat or the API does not name an agent',
       defaultAgentAuto: 'Automatic (first available agent)',
       defaultAgentMissing: 'The default agent is not available in this project',
+      allowWorkspaceDangerousMode: 'Allow elevated permission modes on build hosts',
+      allowWorkspaceDangerousModeHint:
+        'When off (recommended), running local CLIs in client workspaces blocks auto and skip-permission flags.',
       overridesTitle: 'Project overrides',
       overridesDescription:
         'Projects can override the default model, timeout, default runtime options, and isolated credentials. Executables, extra arguments, environment variables, and channel options are global only.',

@@ -21,7 +21,7 @@ from pipeline.core.flow.io import (
 )
 from plugin_system.crypto import encrypt_secret
 from plugin_system.sdk.services import get_service
-from plugin_system.sdk.tasks import dispatch_task_waiting_interaction_hooks
+from plugin_system.sdk.tasks import dispatch_task_waiting_interaction_hooks, get_site_url
 from tasks.models import TaskInstance
 from time_utils.utils import now
 from users.models import PersonalAccessToken
@@ -106,27 +106,6 @@ def _issue_task_platform_token(user, task_id: int, timeout_seconds: int) -> tupl
         expires_at=now() + timedelta(seconds=int(timeout_seconds) + 600),
     )
     return raw_token, instance.id
-
-
-def _resolve_active_workspace_id(
-    root_task: TaskInstance,
-    scope_pipeline_id: str,
-    root_pipeline_id: str,
-    workspace_mcp_service: Any,
-) -> int | None:
-    execution_data = root_task.execution_data if isinstance(root_task.execution_data, dict) else {}
-    workspace_runtime = execution_data.get("workspace_runtime")
-    if isinstance(workspace_runtime, dict):
-        pipelines = workspace_runtime.get("pipelines")
-        if isinstance(pipelines, dict):
-            for candidate_key in (scope_pipeline_id, root_pipeline_id):
-                scope = pipelines.get(candidate_key)
-                if isinstance(scope, dict) and scope.get("workspace_id") and scope.get("phase") != "released":
-                    return int(scope["workspace_id"])
-            for scope in pipelines.values():
-                if isinstance(scope, dict) and scope.get("workspace_id") and scope.get("phase") != "released":
-                    return int(scope["workspace_id"])
-    return workspace_mcp_service.resolve_workspace_for_pipeline(str(root_pipeline_id))
 
 
 def _resolve_frontend_node_meta(root_task: TaskInstance, backend_node_id: str) -> tuple[str, str]:
@@ -233,11 +212,13 @@ class AiAgentRunService(Service):
                 schema=BooleanItemSchema(description="开启后为本次运行临时签发任务令牌并挂载 TaskNexus 平台 MCP"),
             ),
             self.InputItem(
-                name="挂载工作区源码 MCP",
-                key="enable_workspace_mcp",
+                name="在客户端工作区本地运行 CLI",
+                key="run_in_workspace",
                 type="boolean",
                 required=False,
-                schema=BooleanItemSchema(description="开启后为当前客户端工作区签发短期只读 MCP，供 AI 检索本地源码"),
+                schema=BooleanItemSchema(
+                    description="开启后直接在当前客户端工作区目录运行本地官方 CLI，模型请求经后端 AI 中转站网关转发"
+                ),
             ),
             self.InputItem(
                 name="自动化测试真机 ID",
@@ -360,8 +341,11 @@ class AiAgentRunService(Service):
         ]
 
     def execute(self, data: DataObject, parent_data: DataObject) -> bool:
-        from tasknexus_ai.models import PipelineNodeSession
+        from tasknexus_ai.config_schema import AgentConfigError, resolve_project_agent
+        from tasknexus_ai.models import AiVirtualKey, PipelineNodeSession
         from tasknexus_ai.services import AgentRunError, runtime_service
+        from tasknexus_ai.services.relay_gateway import virtual_key_service
+        from tasknexus_ai.services.relay_specs import resolve_relay_spec
         from tasknexus_ai.services.runtime import cleanup_run_resources
 
         root_task = (
@@ -417,7 +401,85 @@ class AiAgentRunService(Service):
             "node_id": str(getattr(self, "id", "") or ""),
         }
 
+        run_in_workspace = _as_bool(data.get_one_of_inputs("run_in_workspace"), default=False) or _as_bool(
+            data.get_one_of_inputs("enable_workspace_mcp"),
+            default=False,
+        )
+        execution_target = ""
+        raw_relay_key = ""
+        workspace_id: int | None = None
+        site_url = get_site_url() if run_in_workspace else ""
+        backend_node_id = str(getattr(self, "id", "") or "")
+        requested_agent_id = _as_str(data.get_one_of_inputs("agent_id"))
+
         try:
+            if run_in_workspace:
+                if not site_url:
+                    raise AgentRunError(
+                        "未配置平台对外站点地址（site_url），无法为构建机生成 AI 中转站和平台 MCP 地址。",
+                        code="site_url_missing",
+                        status=400,
+                    )
+                task_runner_service = get_service("client_agent.task_runner")
+                if task_runner_service is None:
+                    raise AgentRunError("客户端代理任务调度服务未就绪。", code="provider_unavailable", status=503)
+                scope_pipeline_id = str(getattr(self, "top_pipeline_id", "") or self.root_pipeline_id or "")
+                workspace_target = task_runner_service.resolve_workspace_for_pipeline(
+                    root_task,
+                    scope_pipeline_id,
+                    str(self.root_pipeline_id or ""),
+                )
+                if workspace_target is None:
+                    raise AgentRunError(
+                        "当前任务未持有活跃的客户端工作区，无法在客户端工作区本地运行 CLI。",
+                        code="workspace_missing",
+                        status=400,
+                    )
+                if workspace_target.get("agent_status") != "ONLINE":
+                    raise AgentRunError(
+                        f"客户端代理 {workspace_target.get('agent_name') or workspace_target.get('agent_id')} 当前离线，无法执行本地 CLI 任务。",
+                        code="agent_offline",
+                        status=503,
+                    )
+                try:
+                    resolved_agent = resolve_project_agent(project.id, requested_agent_id, include_secrets=True)
+                    resolve_relay_spec(resolved_agent)
+                except (AgentConfigError, ValueError) as exc:
+                    raise AgentRunError(str(exc), code="relay_unsupported", status=400) from exc
+
+                raw_relay_key, vk_instance = virtual_key_service.issue_virtual_key(
+                    user=user,
+                    project_id=project.id,
+                    name=f"pipeline-task-{root_task.id}-node-{backend_node_id}"[:128],
+                    key_type=AiVirtualKey.KEY_TYPE_EPHEMERAL,
+                    agent_id=resolved_agent.id,
+                    rpm_limit=120,
+                    ttl_seconds=effective_ttl + 600,
+                    metadata={
+                        "task_id": root_task.id,
+                        "pipeline_id": str(self.root_pipeline_id or ""),
+                        "node_id": backend_node_id,
+                    },
+                    skip_permission_check=True,
+                )
+                cleanup_handlers.append(
+                    {
+                        "handler": "ai_relay_lease",
+                        "payload": {"virtual_key_id": vk_instance.id},
+                    }
+                )
+                workspace_id = workspace_target.get("workspace_id")
+                execution_target = f"client_agent:{workspace_target['agent_id']}:{workspace_target['workspace_name']}"
+                caller_meta["workspace_agent_id"] = workspace_target["agent_id"]
+                caller_meta["workspace_agent_name"] = workspace_target["agent_name"]
+                caller_meta["workspace_name"] = workspace_target["workspace_name"]
+                if workspace_id is not None:
+                    caller_meta["workspace_id"] = workspace_id
+                caller_meta["relay_virtual_key_id"] = vk_instance.id
+                capabilities.append(
+                    f"客户端工作区 CLI ({workspace_target['agent_name']}/{workspace_target['workspace_name']})"
+                )
+
             if _as_bool(data.get_one_of_inputs("enable_platform_mcp"), default=False):
                 raw_token, token_id = _issue_task_platform_token(user, root_task.id, effective_ttl)
                 caller_meta["platform_token_id"] = token_id
@@ -427,55 +489,16 @@ class AiAgentRunService(Service):
                         "payload": {"platform_token_id": token_id},
                     }
                 )
+                platform_mcp_url = f"{site_url}/mcp" if run_in_workspace else f"{_internal_backend_url()}/mcp"
                 mcp_servers.append(
                     {
                         "name": "tasknexus",
                         "transport": "http",
-                        "url": f"{_internal_backend_url()}/mcp",
+                        "url": platform_mcp_url,
                         "headers": {"Authorization": f"Bearer {raw_token}"},
                     }
                 )
                 capabilities.append("平台 MCP")
-
-            if _as_bool(data.get_one_of_inputs("enable_workspace_mcp"), default=False):
-                workspace_mcp_service = get_service("client_agent.workspace_mcp")
-                if workspace_mcp_service is None:
-                    raise AgentRunError("工作区代码检索 MCP 服务未就绪。", code="provider_unavailable", status=503)
-                scope_pipeline_id = str(getattr(self, "top_pipeline_id", "") or self.root_pipeline_id or "")
-                workspace_id = _resolve_active_workspace_id(
-                    root_task,
-                    scope_pipeline_id,
-                    str(self.root_pipeline_id or ""),
-                    workspace_mcp_service,
-                )
-                if workspace_id is None:
-                    raise AgentRunError(
-                        "当前任务未持有活跃的客户端工作区，无法启用工作区源码 MCP。",
-                        code="workspace_missing",
-                        status=400,
-                    )
-                lease = workspace_mcp_service.issue_lease(
-                    workspace_id,
-                    pipeline_id=str(self.root_pipeline_id or ""),
-                    ttl_seconds=effective_ttl + 600,
-                )
-                caller_meta["workspace_id"] = workspace_id
-                caller_meta["workspace_lease_id"] = lease["lease_id"]
-                cleanup_handlers.append(
-                    {
-                        "handler": "client_agent_workspace",
-                        "payload": {"lease_id": lease["lease_id"]},
-                    }
-                )
-                mcp_servers.append(
-                    {
-                        "name": "workspace",
-                        "transport": "http",
-                        "url": lease["mcp_url"],
-                        "headers": {"Authorization": f"Bearer {lease['token']}"},
-                    }
-                )
-                capabilities.append(f"工作区源码 MCP ({lease['agent_name']}/{lease['workspace_name']})")
 
             if autotest_device_id is not None:
                 device_mcp_service = get_service("autotest.device_mcp")
@@ -505,13 +528,15 @@ class AiAgentRunService(Service):
                 capabilities.append(f"真机 MCP #{autotest_device_id}")
 
             execution_mode = _as_str(data.get_one_of_inputs("execution_mode"))
+            if run_in_workspace and not execution_mode:
+                execution_mode = "read_only"
             reasoning_effort = _as_str(data.get_one_of_inputs("reasoning_effort"))
 
             run, session = runtime_service.start_run(
                 user=user,
                 project_id=project.id,
                 prompt=prompt,
-                agent_id=_as_str(data.get_one_of_inputs("agent_id")),
+                agent_id=requested_agent_id,
                 model=_as_str(data.get_one_of_inputs("model")),
                 execution_mode=execution_mode,
                 reasoning_effort=reasoning_effort,
@@ -525,13 +550,23 @@ class AiAgentRunService(Service):
                 caller_meta=caller_meta,
                 timeout_seconds=timeout_seconds,
                 defer_cleanup=True,
+                execution_target=execution_target,
+                relay_virtual_key=raw_relay_key,
             )
 
-            backend_node_id = str(getattr(self, "id", "") or "")
             frontend_node_id, node_name = _resolve_frontend_node_meta(root_task, backend_node_id)
+            node_runtime_payload: dict[str, Any] = {}
+            if mcp_servers:
+                node_runtime_payload["mcp_servers"] = mcp_servers
+            if execution_target:
+                node_runtime_payload["execution_target"] = execution_target
+            if raw_relay_key:
+                node_runtime_payload["relay_virtual_key"] = raw_relay_key
+            if workspace_id is not None:
+                node_runtime_payload["workspace_id"] = workspace_id
             node_runtime_encrypted = (
-                encrypt_secret(json.dumps({"mcp_servers": mcp_servers}, ensure_ascii=False))
-                if mcp_servers
+                encrypt_secret(json.dumps(node_runtime_payload, ensure_ascii=False))
+                if node_runtime_payload
                 else ""
             )
             PipelineNodeSession.objects.update_or_create(
@@ -831,5 +866,5 @@ class AiAgentRunComponent(Component):
     category = "AI"
     bound_service = AiAgentRunService
     version = "1.0"
-    description = "在工作流中调用项目配置的 AI Agent，支持模型选择、工作区源码 MCP 挂载与运行期人工多轮对话确认。"
+    description = "在工作流中调用项目配置的 AI Agent，支持模型选择、客户端工作区本地 CLI 运行（经 AI 中转站转发）与运行期人工多轮对话确认。"
     icon = "icon-[ri--sparkling-2-line]"

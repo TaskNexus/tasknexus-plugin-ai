@@ -344,16 +344,30 @@ export function AiAgentRunNodePanel({
           />
         </div>
         <div className="flex items-center justify-between gap-3 border-t-[0.5px] border-divider-subtle pt-2.5">
-          <div className="flex flex-col">
-            <span className="text-text-primary system-sm-medium">挂载工作区源码 MCP（只读）</span>
+          <div className="flex flex-col gap-0.5">
+            <span className="text-text-primary system-sm-medium">在客户端工作区本地运行 CLI</span>
             <span className="text-text-tertiary system-xs-regular">
-              让 AI 通过 client-agent 只读检索本地签出的项目源码
+              直接在当前 client-agent 工作区目录运行本地官方 CLI 检索源码，模型流量自动经后端 AI 中转站转发
             </span>
+            {(asBool(inputs.run_in_workspace, false) || asBool(inputs.enable_workspace_mcp, false)) &&
+              selectedAgent &&
+              selectedAgent.relay_supported === false && (
+                <span className="text-text-warning system-xs-regular">
+                  当前所选 Agent 未配置服务端 API Key 或自定义 Base URL，不支持经中转站转发。
+                </span>
+              )}
           </div>
           <Switch
-            checked={asBool(inputs.enable_workspace_mcp, false)}
+            checked={
+              asBool(inputs.run_in_workspace, false) || asBool(inputs.enable_workspace_mcp, false)
+            }
             disabled={readOnly}
-            onChange={(checked) => onInputChange('enable_workspace_mcp', checked)}
+            onChange={(checked) => {
+              onInputChange('run_in_workspace', checked)
+              if (inputs.enable_workspace_mcp !== undefined) {
+                onInputChange('enable_workspace_mcp', false)
+              }
+            }}
           />
         </div>
         <div className="flex items-center justify-between gap-3 border-t-[0.5px] border-divider-subtle pt-2.5">

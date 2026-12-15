@@ -38,6 +38,7 @@ import {
   type AiProjectConfig,
 } from '@/features/settings/config'
 import { CredentialFieldsEditor, NumberInput, OptionField } from '@/features/settings/form-controls'
+import { GatewayKeysSection } from './gateway-keys-section'
 import { PatExamples } from './pat-examples'
 
 const PLUGIN_ID = 'ai'
@@ -472,6 +473,29 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
               }
             />
           </Field>
+          <div className="flex items-center justify-between gap-4 border-t-[0.5px] border-divider-subtle pt-3">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <div className="flex items-center gap-1.5">
+                <span className="text-text-primary system-sm-medium">
+                  {t('project.allowWorkspaceDangerousMode')}
+                </span>
+                {form.allow_workspace_dangerous_mode && (
+                  <Badge tone="orange" icon="icon-[ri--shield-flash-line]">
+                    高权限
+                  </Badge>
+                )}
+              </div>
+              <span className="text-text-tertiary system-xs-regular">
+                {t('project.allowWorkspaceDangerousModeHint')}
+              </span>
+            </div>
+            <Switch
+              checked={form.allow_workspace_dangerous_mode}
+              onChange={(allow_workspace_dangerous_mode) =>
+                setForm((current) => ({ ...current, allow_workspace_dangerous_mode }))
+              }
+            />
+          </div>
         </FieldGroup>
       </Panel>
 
@@ -506,6 +530,8 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
           )}
         </FieldGroup>
       </Panel>
+
+      <GatewayKeysSection projectId={projectId} />
 
       <PatExamples
         projectId={projectId}

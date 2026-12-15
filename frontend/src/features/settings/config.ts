@@ -55,6 +55,7 @@ export type AiProjectConfig = {
   bound_agent_ids: string[]
   default_agent_id: string
   agent_overrides: Record<string, AgentOverride>
+  allow_workspace_dangerous_mode: boolean
 }
 
 export type ProjectConfigHints = { max_timeout_seconds: number }
@@ -513,6 +514,7 @@ export function normalizeProjectConfig(raw: unknown): AiProjectConfig {
     bound_agent_ids: cleanList(stringList(config.bound_agent_ids)),
     default_agent_id: text(config.default_agent_id),
     agent_overrides: overrides,
+    allow_workspace_dangerous_mode: config.allow_workspace_dangerous_mode === true,
   }
 }
 
@@ -564,5 +566,6 @@ export function serializeProjectConfig(
     bound_agent_ids: cleanList(config.bound_agent_ids),
     default_agent_id: config.default_agent_id,
     agent_overrides: overrides,
+    allow_workspace_dangerous_mode: Boolean(config.allow_workspace_dangerous_mode),
   }
 }

@@ -283,6 +283,7 @@ describe('serialization', () => {
       inherit_global_agents: false,
       bound_agent_ids: ['claude-main'],
       default_agent_id: 'claude-main',
+      allow_workspace_dangerous_mode: false,
       agent_overrides: {
         'claude-main': {
           default_model: 'opus',

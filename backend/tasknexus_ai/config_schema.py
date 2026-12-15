@@ -71,7 +71,15 @@ FORBIDDEN_ENV_KEYS = frozenset(
     }
 )
 FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_")
-PROJECT_TOP_LEVEL_KEYS = frozenset({"inherit_global_agents", "bound_agent_ids", "default_agent_id", "agent_overrides"})
+PROJECT_TOP_LEVEL_KEYS = frozenset(
+    {
+        "inherit_global_agents",
+        "bound_agent_ids",
+        "default_agent_id",
+        "agent_overrides",
+        "allow_workspace_dangerous_mode",
+    }
+)
 PROJECT_READONLY_KEYS = frozenset({"workspace_root", "max_timeout_seconds"})
 PROJECT_OVERRIDE_KEYS = frozenset({"default_model", "timeout_seconds", "credentials", "secret_env", "default_options"})
 PROJECT_LEGACY_IGNORED_OVERRIDE_KEYS = frozenset({"working_dir", "knowledge_dataset_ids", "knowledge_retrieval_mode"})
@@ -736,6 +744,7 @@ def normalize_project_config(
         "bound_agent_ids": bound,
         "default_agent_id": default_agent_id,
         "agent_overrides": overrides,
+        "allow_workspace_dangerous_mode": bool(raw.get("allow_workspace_dangerous_mode", False)),
     }
     return config, secrets
 
@@ -767,6 +776,7 @@ def serialize_project_config(config: dict[str, Any], secrets: dict[str, Any]) ->
         "bound_agent_ids": list(config.get("bound_agent_ids") or []),
         "default_agent_id": str(config.get("default_agent_id") or ""),
         "agent_overrides": overrides,
+        "allow_workspace_dangerous_mode": bool(config.get("allow_workspace_dangerous_mode", False)),
         "max_timeout_seconds": execution["max_timeout_seconds"],
     }
 
@@ -775,7 +785,13 @@ class AiProjectConfigHandler(ProjectPluginConfigHandler):
     plugin_id = PLUGIN_ID
 
     def get_default_config(self) -> dict[str, Any]:
-        return {"inherit_global_agents": True, "bound_agent_ids": [], "default_agent_id": "", "agent_overrides": {}}
+        return {
+            "inherit_global_agents": True,
+            "bound_agent_ids": [],
+            "default_agent_id": "",
+            "agent_overrides": {},
+            "allow_workspace_dangerous_mode": False,
+        }
 
     def serialize_for_project(self, project: Any, config: dict[str, Any]) -> dict[str, Any]:
         return serialize_project_config(config, {})
@@ -813,6 +829,11 @@ def load_project_record(project_id: int) -> tuple[dict[str, Any], dict[str, Any]
     return config, secrets
 
 
+def project_allows_workspace_dangerous_mode(project_id: int) -> bool:
+    config, _ = load_project_record(int(project_id))
+    return bool(config.get("allow_workspace_dangerous_mode", False))
+
+
 # ---------------------------------------------------------------------------
 # 有效 Agent 解析
 # ---------------------------------------------------------------------------
@@ -836,6 +857,10 @@ class ResolvedAgent:
     options: dict[str, Any]
     env: dict[str, str] = field(default_factory=dict, repr=False)
     runner: str = ""
+    relay_supported: bool = False
+    relay_protocol: str = ""
+    relay_base_url_env_key: str = ""
+    relay_key_env_key: str = ""
 
     def runtime_default_options(self) -> dict[str, Any]:
         _, runtime_fields = split_option_fields(self.metadata)
@@ -885,6 +910,10 @@ class ResolvedAgent:
             "supported_presets": copy.deepcopy(self.metadata.get("supported_presets") or {}),
             "runtime_option_fields": copy.deepcopy(runtime_fields),
             "default_options": self.runtime_default_options(),
+            "relay_supported": bool(self.relay_supported),
+            "relay_protocol": self.relay_protocol,
+            "relay_base_url_env_key": self.relay_base_url_env_key,
+            "relay_key_env_key": self.relay_key_env_key,
         }
 
     def resolve_model(self, requested: str) -> str:
@@ -951,6 +980,21 @@ def _resolve(
     timeout = override.get("timeout_seconds") or agent.get("timeout_seconds") or execution["default_timeout_seconds"]
     timeout = min(int(timeout), execution["max_timeout_seconds"])
 
+    global_secret_map = _collect_agent_secrets(global_secrets, agent_id)
+    configured_env_keys: set[str] = set()
+    if has_project_bundle:
+        configured_env_keys.update(
+            key
+            for key, value in (agent.get("env") or {}).items()
+            if key not in credential_keys and _as_str(value)
+        )
+        configured_env_keys.update(key for key, value in project_credentials.items() if _as_str(value))
+        configured_env_keys.update(project_secret_map.keys())
+    else:
+        configured_env_keys.update(key for key, value in (agent.get("env") or {}).items() if _as_str(value))
+        configured_env_keys.update(key for key, value in global_credentials.items() if _as_str(value))
+        configured_env_keys.update(global_secret_map.keys())
+
     env: dict[str, str] = {}
     if include_secrets:
         if has_project_bundle:
@@ -960,7 +1004,11 @@ def _resolve(
         else:
             env.update(agent.get("env") or {})
             env.update(global_credentials)
-            env.update(_decrypt_map(_collect_agent_secrets(global_secrets, agent_id)))
+            env.update(_decrypt_map(global_secret_map))
+
+    from .services.relay_specs import describe_provider_relay
+
+    relay_info = describe_provider_relay(provider_key, configured_env_keys, provider)
 
     merged_options = dict(agent.get("options") or {})
     project_default_options = override.get("default_options")
@@ -989,6 +1037,10 @@ def _resolve(
         options=merged_options,
         env=env,
         runner=_as_str(agent.get("runner")),
+        relay_supported=bool(relay_info["relay_supported"]) and available,
+        relay_protocol=str(relay_info["relay_protocol"] or ""),
+        relay_base_url_env_key=str(relay_info["relay_base_url_env_key"] or ""),
+        relay_key_env_key=str(relay_info["relay_key_env_key"] or ""),
     )
 
 
@@ -1053,8 +1105,7 @@ def resolve_project_agent(project_id: int, agent_id: str, *, include_secrets: bo
 
 
 def list_global_agents_public() -> list[ResolvedAgent]:
-    """全部全局 Agent（不解密密钥），供项目设置页选择绑定。"""
-    global_config, _ = load_global_record()
+    global_config, global_secrets = load_global_record()
     execution = get_execution_config()
     return [
         _resolve(
@@ -1062,7 +1113,7 @@ def list_global_agents_public() -> list[ResolvedAgent]:
             project_id=0,
             project_config={},
             project_secrets={},
-            global_secrets={},
+            global_secrets=global_secrets,
             execution=execution,
             include_secrets=False,
         )
