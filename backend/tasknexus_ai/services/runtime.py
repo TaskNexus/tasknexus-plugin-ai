@@ -101,8 +101,10 @@ def _cancel_on_runner(run_id: int) -> None:
         logger.exception("AI run %s cancel on runner failed", run_id)
 
 
-def cleanup_run_resources(caller_meta: dict[str, Any] | None) -> None:
+def cleanup_run_resources(caller_meta: dict[str, Any] | None, *, force: bool = False) -> None:
     if not isinstance(caller_meta, dict) or not caller_meta:
+        return
+    if not force and caller_meta.get("_defer_cleanup"):
         return
     handlers = caller_meta.get("_cleanup_handlers")
     if not isinstance(handlers, list):
@@ -470,6 +472,8 @@ class AgentRuntimeService:
         bypass_user_limit: bool = False,
         knowledge_dataset_ids: list[str] | None = None,
         knowledge_retrieval_mode: str = "",
+        user_message_metadata: dict[str, Any] | None = None,
+        defer_cleanup: bool = False,
     ) -> tuple[AgentRun, ChatSession]:
         clean_source = str(source or "web").strip()
         if not SOURCE_PATTERN.match(clean_source):
@@ -663,8 +667,20 @@ class AgentRuntimeService:
                 all_cleanup = normalized_cleanup_handlers + prepared_cleanup_handlers
                 if all_cleanup:
                     clean_caller_meta["_cleanup_handlers"] = all_cleanup
+                if trusted_internal and defer_cleanup:
+                    clean_caller_meta["_defer_cleanup"] = True
 
-                user_message = ChatMessage.objects.create(session=session, role="user", content=prompt)
+                message_metadata = (
+                    dict(user_message_metadata)
+                    if trusted_internal and isinstance(user_message_metadata, dict)
+                    else {}
+                )
+                user_message = ChatMessage.objects.create(
+                    session=session,
+                    role="user",
+                    content=prompt,
+                    metadata=message_metadata,
+                )
                 runtime_secrets_encrypted = (
                     encrypt_secret(json.dumps({"mcp_servers": normalized_mcp_servers}, ensure_ascii=False))
                     if normalized_mcp_servers

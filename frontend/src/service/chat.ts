@@ -159,11 +159,89 @@ export type CreateRunPayload = {
 
 export type CreateRunResponse = { run: AgentRun; session: ChatSession }
 
+export type PipelineSessionUserBrief = {
+  id: number
+  username: string
+  display_name: string
+}
+
+export type PipelineSessionDetail = {
+  id: number
+  session_id: number
+  project_id: number
+  project_name: string
+  task: {
+    id: number
+    name: string
+    status: string
+    workflow_id: number | null
+    workflow_name: string
+  }
+  node: {
+    backend_node_id: string
+    frontend_node_id: string
+    name: string
+  }
+  state: 'RUNNING' | 'WAITING_HUMAN' | 'APPROVED' | 'REJECTED' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
+  interactive_mode: 'auto' | 'on_decision' | 'always'
+  turn_count: number
+  human_wait_timeout_seconds: number
+  wait_deadline: string | null
+  remaining_seconds: number | null
+  timeout_action: 'approve_current' | 'reject'
+  decision_summary: string
+  decision_comment: string
+  decision_source: string
+  decided_by: PipelineSessionUserBrief | null
+  decided_at: string | null
+  capabilities: string[]
+  execution_mode: string
+  reasoning_effort: string
+  agent: AgentInfo | null
+  session: ChatSession
+  current_run: AgentRun | null
+  messages: ChatHistoryMessage[]
+  can_interact: boolean
+  can_cancel: boolean
+  can_run: boolean
+  read_only: boolean
+  created_at: string
+  updated_at: string
+  run?: AgentRun
+}
+
 export const chatKeys = {
   all: ['ai-plugin-chat'] as const,
   sessions: () => [...chatKeys.all, 'sessions'] as const,
   messages: (sessionId: number) => [...chatKeys.all, 'messages', sessionId] as const,
   projects: () => [...chatKeys.all, 'projects'] as const,
+  pipelineSession: (sessionId: number | string) =>
+    [...chatKeys.all, 'pipeline-session', String(sessionId)] as const,
+}
+
+export const pipelineSessionApi = {
+  get: (sessionId: number | string) =>
+    http
+      .get<PipelineSessionDetail>(`/api/ai/pipeline-sessions/${sessionId}/`)
+      .then((response) => response.data),
+  sendMessage: (
+    sessionId: number | string,
+    payload: { prompt: string; model?: string; reasoning_effort?: string },
+  ) =>
+    http
+      .post<PipelineSessionDetail>(`/api/ai/pipeline-sessions/${sessionId}/messages/`, payload)
+      .then((response) => response.data),
+  decide: (
+    sessionId: number | string,
+    payload: { action: 'approve' | 'reject'; comment?: string },
+  ) =>
+    http
+      .post<PipelineSessionDetail>(`/api/ai/pipeline-sessions/${sessionId}/decide/`, payload)
+      .then((response) => response.data),
+  cancelRun: (runId: number) =>
+    http
+      .post<PipelineSessionDetail>(`/api/ai/pipeline-sessions/runs/${runId}/cancel/`)
+      .then((response) => response.data),
 }
 
 export const chatApi = {

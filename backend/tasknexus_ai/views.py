@@ -401,3 +401,60 @@ class PublicSessionDetailView(PublicView):
 
     def delete(self, request, pk):
         return _delete_session(request.user, pk)
+
+
+class PipelineSessionDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def get(self, request, session_id: int):
+        from .services.pipeline_sessions import pipeline_session_service
+
+        return Response(pipeline_session_service.get_detail(request.user, session_id))
+
+
+class PipelineSessionMessageView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request, session_id: int):
+        from .services.pipeline_sessions import pipeline_session_service
+
+        payload = request.data if isinstance(request.data, dict) else {}
+        detail = pipeline_session_service.send_message(
+            request.user,
+            session_id,
+            prompt=str(payload.get("prompt") or ""),
+            model=str(payload.get("model") or ""),
+            reasoning_effort=str(payload.get("reasoning_effort") or ""),
+            agent_id=str(payload.get("agent_id") or ""),
+        )
+        return Response(detail, status=status.HTTP_201_CREATED)
+
+
+class PipelineSessionDecideView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request, session_id: int):
+        from .services.pipeline_sessions import pipeline_session_service
+
+        payload = request.data if isinstance(request.data, dict) else {}
+        detail = pipeline_session_service.decide(
+            request.user,
+            session_id,
+            action=str(payload.get("action") or ""),
+            comment=str(payload.get("comment") or ""),
+        )
+        return Response(detail)
+
+
+class PipelineSessionRunCancelView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request, run_id: int):
+        from .services.pipeline_sessions import pipeline_session_service
+
+        detail = pipeline_session_service.cancel_run(request.user, run_id)
+        return Response(detail)

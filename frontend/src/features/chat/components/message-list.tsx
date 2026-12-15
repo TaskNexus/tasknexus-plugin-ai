@@ -30,7 +30,11 @@ export function MessageList({
           {banner}
           {items.map((item, index) =>
             item.kind === 'user' ? (
-              <UserMessage key={item.key} content={item.content} />
+              <UserMessage
+                key={item.key}
+                content={item.content}
+                commentedBy={item.commentedBy}
+              />
             ) : item.kind === 'assistant' ? (
               <AssistantTurnMessage
                 key={item.key}

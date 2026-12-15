@@ -93,19 +93,26 @@ class AiPlugin(TaskNexusPlugin):
                 order=35,
                 markdown=(
                     "Components provided by the `ai` plugin:\n"
-                    "- `ai_agent_run`: Execute a project AI Agent with optional `execution_mode`, `reasoning_effort`, "
-                    "`options`, dynamic `mcp_servers`, `enable_platform_mcp`, or `autotest_device_id`, returning "
-                    "`content`, `usage`, `native_session_id`, and `status`."
+                    "- `ai_agent_run`: Execute a project AI Agent with optional `agent_id`, `model`, `execution_mode`, "
+                    "`reasoning_effort`, `options`, dynamic `mcp_servers`, `enable_platform_mcp`, `enable_workspace_mcp`, "
+                    "`autotest_device_id`, `interactive_mode` (`auto` / `on_decision` / `always`), "
+                    "`human_wait_timeout_seconds` (max 300), and `timeout_action` (`approve_current` / `reject`), "
+                    "returning `run_id`, `session_id`, `chat_url`, `interaction_state`, `decision_comment`, "
+                    "`decision_source`, `turn_count`, `content`, `usage`, `native_session_id`, and `status`."
                 ),
             )
         ]
 
     def on_task_terminal(self, task, final_status: str) -> None:
-        if final_status != "REVOKED" or not getattr(task, "pipeline_id", ""):
+        if final_status not in {"REVOKED", "FAILED"} or not getattr(task, "pipeline_id", ""):
             return
         from .models import AgentRun
+        from .services.pipeline_sessions import pipeline_session_service
         from .services.runtime import runtime_service
 
+        pipeline_session_service.cancel_for_pipeline(str(task.pipeline_id))
+        if final_status != "REVOKED":
+            return
         active_runs = list(
             AgentRun.objects.select_related("user").filter(
                 source="pipeline",
@@ -119,9 +126,11 @@ class AiPlugin(TaskNexusPlugin):
     def get_services(self) -> dict[str, Any]:
         from .components.collections.ai_agent import cleanup_pipeline_platform_token
         from .services import registry_service, runtime_service
+        from .services.pipeline_sessions import pipeline_session_service
 
         return {
             "ai.agents": registry_service,
             "ai.runtime": runtime_service,
+            "ai.pipeline_sessions": pipeline_session_service,
             "ai.run_cleanup.pipeline_platform_token": cleanup_pipeline_platform_token,
         }

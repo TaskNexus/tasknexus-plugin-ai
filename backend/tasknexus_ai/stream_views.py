@@ -176,6 +176,27 @@ async def web_run_events(request, pk: int):
     return await _events_view(request, pk, api_settings.DEFAULT_AUTHENTICATION_CLASSES)
 
 
+async def pipeline_session_run_events(request, run_id: int):
+    from .services.pipeline_sessions import pipeline_session_service
+
+    if request.method != "GET":
+        return JsonResponse({"error": "只支持 GET。", "code": "invalid"}, status=405)
+    user = await sync_to_async(_authenticate)(request, api_settings.DEFAULT_AUTHENTICATION_CLASSES)
+    if user is None:
+        return _unauthorized()
+    try:
+        run = await sync_to_async(pipeline_session_service.authorize_run_stream)(user, run_id)
+    except AgentRunError as exc:
+        return _error(exc)
+    response = StreamingHttpResponse(
+        stream_run_events(run.id, _parse_after(request)),
+        content_type="text/event-stream",
+    )
+    response["Cache-Control"] = "no-cache"
+    response["X-Accel-Buffering"] = "no"
+    return response
+
+
 async def public_run_events(request, pk: int):
     return await _events_view(request, pk, [PersonalAccessTokenAuthentication])
 
@@ -237,5 +258,5 @@ async def public_invoke(request):
 
 # Django 4.2 的 csrf_exempt 装饰器会把 async 视图包成 sync，这里直接设置属性。
 # 这些接口只接受 Authorization 头里的 JWT / PAT，不依赖 Cookie。
-for _view in (web_run_events, public_run_events, public_invoke):
+for _view in (web_run_events, pipeline_session_run_events, public_run_events, public_invoke):
     _view.csrf_exempt = True

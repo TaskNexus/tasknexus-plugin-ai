@@ -25,9 +25,21 @@ function Chevron({ open }: { open: boolean }) {
   )
 }
 
-export function UserMessage({ content }: { content: string }) {
+export function UserMessage({
+  content,
+  commentedBy,
+}: {
+  content: string
+  commentedBy?: string
+}) {
   return (
-    <div className="flex justify-end">
+    <div className="flex flex-col items-end gap-1">
+      {commentedBy && (
+        <span className="inline-flex items-center gap-1 px-1 text-text-tertiary system-2xs-medium">
+          <span className="icon-[ri--user-3-line] size-3" />
+          {commentedBy}
+        </span>
+      )}
       <div className="max-w-[85%] rounded-2xl bg-state-accent-hover px-4 py-2.5 text-text-primary body-md-regular">
         <Markdown content={content} />
       </div>

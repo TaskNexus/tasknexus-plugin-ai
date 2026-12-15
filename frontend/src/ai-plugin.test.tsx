@@ -1,10 +1,13 @@
 import aiPlugin from '@/index'
 
 describe('tasknexus-plugin-ai frontend plugin', () => {
-  it('exposes the chat route, one global and one project settings section', () => {
+  it('exposes the chat routes, workflow designer, task execution, and settings sections', () => {
     expect(aiPlugin.id).toBe('ai')
-    expect(aiPlugin.routes?.map((route) => route.path)).toEqual(['chat'])
+    expect(aiPlugin.routes?.map((route) => route.path)).toEqual(['chat', 'ai/sessions/:sessionId'])
     expect(aiPlugin.routes?.[0].handle).toEqual({ name: 'chat' })
+    expect(aiPlugin.routes?.[1].handle).toEqual({ name: 'ai-pipeline-session', detail: true })
+    expect(aiPlugin.workflowDesigner?.nodeConfigPanels?.ai_agent_run).toBeDefined()
+    expect(aiPlugin.taskExecution?.renderNodePanelActions).toBeTypeOf('function')
     expect(aiPlugin.settings?.general?.map((section) => section.key)).toEqual(['agents'])
     expect(aiPlugin.settings?.project?.map((section) => section.key)).toEqual(['ai'])
   })

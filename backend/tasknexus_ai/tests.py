@@ -1607,3 +1607,248 @@ class RelayCallerControlAndDecouplingTests(AiTestMixin, APITestCase):
             )
             self.assertEqual(logout_resp.status_code, 200)
             self.assertTrue(logout_resp.json()["ok"])
+
+
+class PipelineNodeSessionTests(AiTestMixin, APITestCase):
+    def _jwt_headers(self, user: User) -> dict[str, str]:
+        token = str(RefreshToken.for_user(user).access_token)
+        return {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+
+    def _create_task(self, pipeline_id: str, workspace_id: int | None = None):
+        from tasks.models import TaskInstance
+        from workflows.models import WorkflowDefinition
+
+        workflow = WorkflowDefinition.objects.create(
+            project=self.project,
+            name="AI HITL Flow",
+            created_by=self.dev,
+            graph_data={"nodes": [], "edges": []},
+        )
+        execution_data = {"id_map": {"front-ai-1": "node-ai-hitl"}}
+        if workspace_id is not None:
+            execution_data["workspace_runtime"] = {
+                "pipelines": {
+                    pipeline_id: {
+                        "workspace_id": workspace_id,
+                        "workspace_name": "ws_android",
+                        "agent_name": "android-1",
+                        "phase": "running",
+                    }
+                }
+            }
+        return TaskInstance.objects.create(
+            name="AI HITL Task",
+            workflow=workflow,
+            pipeline_id=pipeline_id,
+            created_by=self.dev,
+            status="RUNNING",
+            execution_data=execution_data,
+        )
+
+    def test_always_mode_followup_commenter_mcp_reuse_and_approve(self):
+        from pipeline.core.data.base import DataObject
+        from projects.models import ProjectMember
+
+        from .components.collections.ai_agent import AiAgentRunService
+        from .models import PipelineNodeSession
+
+        reviewer = User.objects.create_user(username="reviewer_dev", password="pw")
+        ProjectMember.objects.create(project=self.project, user=reviewer, role="DEVELOPER")
+
+        task = self._create_task("pipe-hitl-1", workspace_id=77)
+        revoked_ws: list[str] = []
+        hooks_called: list[tuple] = []
+
+        class FakeWorkspaceMcp:
+            def issue_lease(self, workspace_id, **kwargs):
+                return {
+                    "lease_id": "ws-lease-77",
+                    "token": "tnwsmcp_secret",
+                    "mcp_url": f"http://backend:8000/api/client-agents/workspaces/{workspace_id}/mcp/",
+                    "workspace_id": workspace_id,
+                    "workspace_name": "ws_android",
+                    "agent_id": 1,
+                    "agent_name": "android-1",
+                }
+
+        register_service("client_agent.workspace_mcp", FakeWorkspaceMcp())
+        register_service(
+            "ai.run_cleanup.client_agent_workspace",
+            lambda payload: revoked_ws.append(str(payload.get("lease_id") or "")),
+        )
+        self.addCleanup(unregister_service, "client_agent.workspace_mcp")
+        self.addCleanup(unregister_service, "ai.run_cleanup.client_agent_workspace")
+
+        service = AiAgentRunService()
+        service.root_pipeline_id = task.pipeline_id
+        service.id = "node-ai-hitl"
+        data = DataObject(
+            inputs={
+                "agent_id": "fake-main",
+                "prompt": "请分析性能报告",
+                "enable_workspace_mcp": True,
+                "interactive_mode": "always",
+                "human_wait_timeout_seconds": 300,
+                "timeout_action": "approve_current",
+            },
+            outputs={},
+        )
+        parent_data = DataObject(inputs={}, outputs={})
+
+        with (
+            patch(
+                "tasknexus_ai.components.collections.ai_agent.dispatch_task_waiting_interaction_hooks",
+                side_effect=lambda *args: hooks_called.append(args),
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.assertTrue(service.execute(data, parent_data))
+
+        with patch(
+            "tasknexus_ai.components.collections.ai_agent.dispatch_task_waiting_interaction_hooks",
+            side_effect=lambda *args: hooks_called.append(args),
+        ):
+            self.assertTrue(service.schedule(data, parent_data))
+
+        session_id = data.get_one_of_outputs("session_id")
+        self.assertEqual(data.get_one_of_outputs("interaction_state"), "waiting_human")
+        self.assertEqual(data.get_one_of_outputs("chat_url"), f"/ai/sessions/{session_id}")
+        self.assertEqual(len(hooks_called), 1)
+        self.assertEqual(revoked_ws, [])
+
+        detail_resp = self.client.get(
+            f"/api/ai/pipeline-sessions/{session_id}/",
+            **self._jwt_headers(reviewer),
+        )
+        self.assertEqual(detail_resp.status_code, 200)
+        self.assertEqual(detail_resp.json()["state"], "WAITING_HUMAN")
+        self.assertTrue(detail_resp.json()["can_interact"])
+
+        switch_resp = self.client.post(
+            f"/api/ai/pipeline-sessions/{session_id}/messages/",
+            {"prompt": "尝试切换", "agent_id": "another-agent"},
+            format="json",
+            **self._jwt_headers(reviewer),
+        )
+        self.assertEqual(switch_resp.status_code, 400)
+        self.assertEqual(switch_resp.json()["code"], "agent_switch_forbidden")
+
+        with self.captureOnCommitCallbacks(execute=True):
+            followup_resp = self.client.post(
+                f"/api/ai/pipeline-sessions/{session_id}/messages/",
+                {"prompt": "请补充检查内存池", "model": "m2"},
+                format="json",
+                **self._jwt_headers(reviewer),
+            )
+        self.assertEqual(followup_resp.status_code, 201, followup_resp.json())
+        self.assertEqual(len(self.provider.requests), 2)
+        self.assertEqual(self.provider.requests[1]["model"], "m2")
+        self.assertEqual(len(self.provider.requests[1]["mcp_servers"]), 1)
+        self.assertEqual(self.provider.requests[1]["mcp_servers"][0]["name"], "workspace")
+
+        user_messages = list(ChatMessage.objects.filter(session_id=session_id, role="user").order_by("id"))
+        self.assertEqual(len(user_messages), 2)
+        self.assertEqual(user_messages[1].metadata["commented_by"]["username"], "reviewer_dev")
+
+        self.assertTrue(service.schedule(data, parent_data))
+        node_session = PipelineNodeSession.objects.get(session_id=session_id)
+        self.assertEqual(node_session.state, PipelineNodeSession.STATE_WAITING_HUMAN)
+        self.assertEqual(node_session.turn_count, 2)
+        self.assertEqual(revoked_ws, [])
+
+        approve_resp = self.client.post(
+            f"/api/ai/pipeline-sessions/{session_id}/decide/",
+            {"action": "approve", "comment": "确认按此方案执行"},
+            format="json",
+            **self._jwt_headers(reviewer),
+        )
+        self.assertEqual(approve_resp.status_code, 200)
+        self.assertEqual(approve_resp.json()["state"], "APPROVED")
+
+        self.assertTrue(service.schedule(data, parent_data))
+        self.assertEqual(data.get_one_of_outputs("interaction_state"), "approved")
+        self.assertEqual(data.get_one_of_outputs("decision_source"), "human")
+        self.assertEqual(data.get_one_of_outputs("decision_comment"), "确认按此方案执行")
+        self.assertEqual(revoked_ws, ["ws-lease-77"])
+
+    def test_on_decision_invalid_json_enters_waiting_and_timeout_auto_approves(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from pipeline.core.data.base import DataObject
+
+        from .components.collections.ai_agent import AiAgentRunService
+        from .models import PipelineNodeSession
+
+        task = self._create_task("pipe-hitl-timeout")
+        service = AiAgentRunService()
+        service.root_pipeline_id = task.pipeline_id
+        service.id = "node-ai-hitl"
+        data = DataObject(
+            inputs={
+                "agent_id": "fake-main",
+                "prompt": "非 JSON 回复测试",
+                "interactive_mode": "on_decision",
+                "human_wait_timeout_seconds": 300,
+                "timeout_action": "approve_current",
+            },
+            outputs={},
+        )
+        parent_data = DataObject(inputs={}, outputs={})
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertTrue(service.execute(data, parent_data))
+
+        with patch("tasknexus_ai.components.collections.ai_agent.dispatch_task_waiting_interaction_hooks"):
+            self.assertTrue(service.schedule(data, parent_data))
+
+        session_id = data.get_one_of_outputs("session_id")
+        node_session = PipelineNodeSession.objects.get(session_id=session_id)
+        self.assertEqual(node_session.state, PipelineNodeSession.STATE_WAITING_HUMAN)
+        self.assertIn("未能解析为标准 JSON", node_session.decision_summary)
+
+        PipelineNodeSession.objects.filter(id=node_session.id).update(
+            wait_deadline=timezone.now() - timedelta(seconds=5)
+        )
+        self.assertTrue(service.schedule(data, parent_data))
+        self.assertEqual(data.get_one_of_outputs("interaction_state"), "approved")
+        self.assertEqual(data.get_one_of_outputs("decision_source"), "timeout")
+
+    def test_reject_and_task_revoked_cleanup(self):
+        from types import SimpleNamespace
+        from pipeline.core.data.base import DataObject
+
+        from .components.collections.ai_agent import AiAgentRunService
+        from .models import PipelineNodeSession
+        from .plugin import AiPlugin
+
+        task = self._create_task("pipe-hitl-revoke")
+        revoked: list[str] = []
+        register_service("ai.run_cleanup.dummy_test", lambda payload: revoked.append(str(payload.get("id"))))
+        self.addCleanup(unregister_service, "ai.run_cleanup.dummy_test")
+
+        service = AiAgentRunService()
+        service.root_pipeline_id = task.pipeline_id
+        service.id = "node-ai-hitl"
+        data = DataObject(
+            inputs={
+                "agent_id": "fake-main",
+                "prompt": "等待驳回",
+                "interactive_mode": "always",
+            },
+            outputs={},
+        )
+        parent_data = DataObject(inputs={}, outputs={})
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertTrue(service.execute(data, parent_data))
+
+        with patch("tasknexus_ai.components.collections.ai_agent.dispatch_task_waiting_interaction_hooks"):
+            self.assertTrue(service.schedule(data, parent_data))
+
+        session_id = data.get_one_of_outputs("session_id")
+        PipelineNodeSession.objects.filter(session_id=session_id).update(
+            cleanup_handlers=[{"handler": "dummy_test", "payload": {"id": "c-1"}}]
+        )
+        AiPlugin().on_task_terminal(SimpleNamespace(pipeline_id=task.pipeline_id), "REVOKED")
+        node_session = PipelineNodeSession.objects.get(session_id=session_id)
+        self.assertEqual(node_session.state, PipelineNodeSession.STATE_CANCELLED)
+        self.assertEqual(revoked, ["c-1"])

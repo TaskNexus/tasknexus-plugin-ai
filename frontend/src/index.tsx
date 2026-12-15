@@ -1,9 +1,12 @@
 import { definePlugin } from '@tasknexus/plugin-sdk'
 import { chatLocale } from '@/features/chat/locales'
 import ChatPage from '@/features/chat/pages/chat'
+import PipelineSessionChatPage from '@/features/chat/pages/pipeline-session-chat'
 import { ProjectAiSection } from '@/features/project-settings/ai-section'
 import { GeneralAiSection } from '@/features/settings/general-ai-section'
 import { aiSettingsLocale } from '@/features/settings/locales'
+import { aiTaskExecutionExtension } from '@/features/task-execution/ai-node-panel-actions'
+import { aiWorkflowExtension } from '@/features/workflow/workflow-extension'
 import './style.css'
 
 const aiPlugin = definePlugin({
@@ -14,6 +17,11 @@ const aiPlugin = definePlugin({
       path: 'chat',
       handle: { name: 'chat' },
       element: <ChatPage />,
+    },
+    {
+      path: 'ai/sessions/:sessionId',
+      handle: { name: 'ai-pipeline-session', detail: true },
+      element: <PipelineSessionChatPage />,
     },
   ],
   navigation: [
@@ -85,6 +93,8 @@ const aiPlugin = definePlugin({
       ],
     },
   ],
+  workflowDesigner: aiWorkflowExtension,
+  taskExecution: aiTaskExecutionExtension,
   locales: {
     zh: { chat: chatLocale.zh, aiSettings: aiSettingsLocale.zh },
     en: { chat: chatLocale.en, aiSettings: aiSettingsLocale.en },

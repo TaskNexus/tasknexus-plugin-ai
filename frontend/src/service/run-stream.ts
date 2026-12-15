@@ -31,12 +31,17 @@ export type RunStreamOptions = {
   /** Refreshes the access token after a 401. Defaults to an axios call whose interceptor refreshes. */
   refreshAuth?: () => Promise<unknown>
   baseUrl?: string
+  eventsPath?: (runId: number, after: number) => string
 }
 
 const defaultRetryDelay = (attempt: number) => Math.min(1000 * 2 ** (attempt - 1), 10_000)
 
 export function runEventsPath(runId: number, after: number) {
   return `/api/stream/ai/runs/${runId}/events/?after=${after}`
+}
+
+export function pipelineSessionRunEventsPath(runId: number, after: number) {
+  return `/api/stream/ai/pipeline-sessions/runs/${runId}/events/?after=${after}`
 }
 
 function sleep(ms: number, signal: AbortSignal) {
@@ -99,6 +104,7 @@ export async function streamRunEvents(runId: number, options: RunStreamOptions) 
     fetchImpl = (input, init) => fetch(input, init),
     refreshAuth = () => http.get(`/api/chat/runs/${runId}/`),
     baseUrl = http.defaults?.baseURL ?? '',
+    eventsPath = runEventsPath,
   } = options
   let lastSeq = options.after ?? 0
   let failures = 0
@@ -130,7 +136,7 @@ export async function streamRunEvents(runId: number, options: RunStreamOptions) 
         Authorization: `Bearer ${tokenStorage.access ?? ''}`,
       }
       if (lastSeq > 0) headers['Last-Event-ID'] = String(lastSeq)
-      const response = await fetchImpl(`${baseUrl}${runEventsPath(runId, lastSeq)}`, {
+      const response = await fetchImpl(`${baseUrl}${eventsPath(runId, lastSeq)}`, {
         method: 'GET',
         headers,
         signal: attemptController.signal,

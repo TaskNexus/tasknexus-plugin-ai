@@ -38,7 +38,7 @@ export type AssistantTurn = {
 }
 
 export type ChatItem =
-  | { kind: 'user'; key: string; content: string }
+  | { kind: 'user'; key: string; content: string; commentedBy?: string }
   | { kind: 'assistant'; key: string; turn: AssistantTurn }
   | { kind: 'notice'; key: string; tone: 'error' | 'info'; content: string }
 
@@ -276,8 +276,24 @@ export function itemsFromHistory(messages: ChatHistoryMessage[]): ChatItem[] {
   return messages.flatMap<ChatItem>((message) => {
     const key = `message-${message.id}`
     switch (message.role) {
-      case 'user':
-        return message.content.trim() ? [{ kind: 'user', key, content: message.content }] : []
+      case 'user': {
+        if (!message.content.trim()) return []
+        const metadata = (message.metadata ?? {}) as Record<string, unknown>
+        const rawCommenter = metadata.commented_by as
+          | { display_name?: string; username?: string }
+          | undefined
+        const commentedBy = rawCommenter
+          ? String(rawCommenter.display_name || rawCommenter.username || '').trim()
+          : ''
+        return [
+          {
+            kind: 'user',
+            key,
+            content: message.content,
+            ...(commentedBy ? { commentedBy } : {}),
+          },
+        ]
+      }
       case 'assistant': {
         const turn = turnFromMessage(message)
         return turn.parts.length > 0 ? [{ kind: 'assistant', key, turn }] : []

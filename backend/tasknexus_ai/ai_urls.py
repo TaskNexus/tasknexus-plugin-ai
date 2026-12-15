@@ -14,4 +14,8 @@ urlpatterns = [
     path("agents/auth/login/<str:session_id>/", views.AgentAuthLoginPollView.as_view(), name="ai-agents-auth-login-poll"),
     path("agents/auth/login/<str:session_id>/input/", views.AgentAuthLoginInputView.as_view(), name="ai-agents-auth-login-input"),
     path("agents/auth/login/<str:session_id>/cancel/", views.AgentAuthLoginCancelView.as_view(), name="ai-agents-auth-login-cancel"),
+    path("pipeline-sessions/<int:session_id>/", views.PipelineSessionDetailView.as_view(), name="ai-pipeline-session-detail"),
+    path("pipeline-sessions/<int:session_id>/messages/", views.PipelineSessionMessageView.as_view(), name="ai-pipeline-session-messages"),
+    path("pipeline-sessions/<int:session_id>/decide/", views.PipelineSessionDecideView.as_view(), name="ai-pipeline-session-decide"),
+    path("pipeline-sessions/runs/<int:run_id>/cancel/", views.PipelineSessionRunCancelView.as_view(), name="ai-pipeline-session-run-cancel"),
 ]
