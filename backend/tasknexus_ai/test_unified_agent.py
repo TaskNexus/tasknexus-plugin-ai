@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from django.apps import apps
 from django.test import TestCase
+from plugin_system.models import PluginGlobalConfig
 from plugin_system.sdk.services import register_service, unregister_service
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -419,11 +420,33 @@ class LauncherAndProviderTests(AiTestMixin, TestCase):
 
         catalog = provider.get_module_catalog()
         self.assertEqual(set(catalog[0]["urls_by_platform"].keys()), {"windows-x64", "linux-x64", "darwin-arm64"})
+        self.assertEqual(catalog[0]["default_version"], "24.11.0")
+        self.assertEqual(catalog[0]["configured_version"], "")
 
         self.modules.agents[2] = {"id": 2, "name": "offline", "status": "OFFLINE", "features": ["ai"]}
         self.modules.synced.clear()
         AiGlobalConfigHandler().after_save({})
         self.assertEqual(self.modules.synced, [1])
+
+        self.save_global({"execution": {"node_version": "", "default_timeout_seconds": 180}, "agents": []})
+        before = PluginGlobalConfig.objects.get(plugin_id="ai").config
+        self.modules.synced.clear()
+        saved = provider.set_module_version("runtime.node", "24.11.0")
+        self.assertEqual(saved, "24.11.0")
+        after = PluginGlobalConfig.objects.get(plugin_id="ai").config
+        self.assertEqual(after["execution"]["node_version"], "24.11.0")
+        self.assertEqual(after["execution"]["default_timeout_seconds"], before["execution"]["default_timeout_seconds"])
+        self.assertEqual(self.modules.synced, [1])
+        self.assertEqual(provider.get_module_catalog()[0]["configured_version"], "24.11.0")
+
+        self.modules.synced.clear()
+        cleared = provider.set_module_version("runtime.node", "")
+        self.assertEqual(cleared, "")
+        self.assertEqual(PluginGlobalConfig.objects.get(plugin_id="ai").config["execution"]["node_version"], "")
+        self.assertEqual(self.modules.synced, [1])
+
+        with self.assertRaises(ValueError):
+            provider.set_module_version("runtime.python", "3.12.0")
 
     def test_migration_0011_marks_legacy_sessions_and_pins_client_agent(self):
         migration = importlib.import_module("tasknexus_ai.migrations.0011_machine_accounts_and_drop_relay")

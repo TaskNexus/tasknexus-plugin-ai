@@ -3,9 +3,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import i18next from 'i18next'
 import { I18nextProvider, initReactI18next } from 'react-i18next'
+import { MemoryRouter } from 'react-router'
 import { http, pluginsApi } from '@tasknexus/plugin-sdk'
 import { aiSettingsLocale } from './locales'
 import { GeneralAiSection } from './general-ai-section'
+import { MachineAccountsSettingsPanel } from './machine-accounts-section'
 
 const i18n = i18next.createInstance()
 void i18n.use(initReactI18next).init({
@@ -14,16 +16,16 @@ void i18n.use(initReactI18next).init({
   interpolation: { prefix: '{', suffix: '}' },
 })
 
-function renderSection() {
+function renderWithProviders(element: React.ReactElement) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   return render(
-    <I18nextProvider i18n={i18n}>
-      <QueryClientProvider client={client}>
-        <GeneralAiSection onDirtyChange={vi.fn()} />
-      </QueryClientProvider>
-    </I18nextProvider>,
+    <MemoryRouter>
+      <I18nextProvider i18n={i18n}>
+        <QueryClientProvider client={client}>{element}</QueryClientProvider>
+      </I18nextProvider>
+    </MemoryRouter>,
   )
 }
 
@@ -178,12 +180,16 @@ describe('GeneralAiSection unified agent UI & remote machine login', () => {
     })
   })
 
-  it('switches between Agents, Machine Accounts, and Runtime & Quotas tabs', async () => {
-    renderSection()
+  it('switches between Agents and Runtime & Quotas tabs with read-only node version', async () => {
+    renderWithProviders(<GeneralAiSection onDirtyChange={vi.fn()} />)
     await waitFor(() => expect(screen.getByText('Antigravity')).toBeInTheDocument())
+    expect(screen.queryByRole('tab', { name: /构建机账号/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /管理构建机账号/ })).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('tab', { name: /运行时与限流/ }))
     expect(screen.getByText('Node.js 运行时模块')).toBeInTheDocument()
+    expect(screen.getByText('24.11.0')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '前往 TaskNexus Agent 配置' })).toBeInTheDocument()
     expect(screen.getByText('超时与并发配额')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('tab', { name: /Agent 管理/ }))
@@ -191,12 +197,24 @@ describe('GeneralAiSection unified agent UI & remote machine login', () => {
     await waitFor(() => expect(screen.getByTestId('drawer')).toBeInTheDocument())
   })
 
-  it('starts remote browser login for a machine account and submits auth code', async () => {
-    renderSection()
-    await waitFor(() => expect(screen.getByText('Antigravity')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByRole('tab', { name: /构建机账号/ }))
+  it('starts remote browser login for a machine account in standalone and single-agent panels', async () => {
+    renderWithProviders(
+      <MachineAccountsSettingsPanel
+        agent={{
+          id: 11,
+          name: 'win-build-01',
+          status: 'ONLINE',
+          platform: 'windows',
+          arch: 'x64',
+          features: ['ai'],
+          is_enrolled: true,
+          is_revoked: false,
+        }}
+        onDirtyChange={vi.fn()}
+      />,
+    )
     await waitFor(() => expect(screen.getByText('1.0.0 · installed')).toBeInTheDocument())
+    expect(screen.queryByText('全部构建机')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /浏览器登录/ }))
     await waitFor(() =>

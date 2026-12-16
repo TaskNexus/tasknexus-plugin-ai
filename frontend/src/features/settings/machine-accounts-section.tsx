@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Alert,
@@ -16,17 +16,20 @@ import {
   confirm,
   errorMessage,
   toast,
+  type PluginClientAgentSummary,
 } from '@tasknexus/plugin-sdk'
 import {
   aiApi,
   aiKeys,
+  providerMap,
+  useProviders,
   type AiClientAgent,
   type AiMachineAccount,
   type AiMachineAccountEgress,
   type ProviderAuthMode,
   type ProviderMeta,
 } from '@/service/ai'
-import type { AuthLoginTarget } from './auth-login-dialog'
+import { AuthLoginDialog, type AuthLoginTarget } from './auth-login-dialog'
 import {
   SECRET_MASK,
   credentialsPayload,
@@ -50,6 +53,8 @@ type AccountDraft = {
 export type MachineAccountsSectionProps = {
   providers: ProviderMeta[]
   clientAgents: AiClientAgent[]
+  agentId?: number
+  agentName?: string
   onOpenLogin: (target: AuthLoginTarget) => void
 }
 
@@ -60,6 +65,8 @@ function defaultAuthMode(provider: ProviderMeta | undefined): ProviderAuthMode {
 export function MachineAccountsSection({
   providers,
   clientAgents,
+  agentId,
+  agentName,
   onOpenLogin,
 }: MachineAccountsSectionProps) {
   const { t } = useTranslation('aiSettings')
@@ -167,7 +174,7 @@ export function MachineAccountsSection({
     const firstProvider = providers[0]
     setDraft({
       id: null,
-      client_agent_id: firstAgent ? String(firstAgent.id) : '',
+      client_agent_id: agentId !== undefined ? String(agentId) : firstAgent ? String(firstAgent.id) : '',
       provider_key: firstProvider ? firstProvider.provider : '',
       auth_mode: defaultAuthMode(firstProvider),
       egress: 'direct',
@@ -209,6 +216,21 @@ export function MachineAccountsSection({
     deleteMutation.mutate(account.id)
   }
 
+  const isSingleAgent = agentId !== undefined
+  const agentSelectOptions = useMemo(() => {
+    const options = clientAgents.map((item) => ({
+      value: String(item.id),
+      label: `${item.name} (${item.status})`,
+    }))
+    if (isSingleAgent && !options.some((item) => item.value === String(agentId))) {
+      options.unshift({
+        value: String(agentId),
+        label: agentName || `Agent #${agentId}`,
+      })
+    }
+    return options
+  }, [agentId, agentName, clientAgents, isSingleAgent])
+
   if (accountsQuery.isPending) return <Loading className="py-12" />
   if (accountsQuery.isError) {
     return (
@@ -220,7 +242,8 @@ export function MachineAccountsSection({
 
   const accounts = accountsQuery.data ?? []
   const filtered = accounts.filter((account) => {
-    if (filterAgentId && String(account.client_agent_id) !== filterAgentId) return false
+    if (isSingleAgent && account.client_agent_id !== agentId) return false
+    if (!isSingleAgent && filterAgentId && String(account.client_agent_id) !== filterAgentId) return false
     if (filterProvider && account.provider_key !== filterProvider) return false
     return true
   })
@@ -237,17 +260,19 @@ export function MachineAccountsSection({
           <span className="text-text-tertiary system-xs-regular">{t('accounts.description')}</span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="w-44">
-            <Select
-              size="small"
-              value={filterAgentId}
-              options={[
-                { value: '', label: t('accounts.allAgents') },
-                ...clientAgents.map((item) => ({ value: String(item.id), label: item.name })),
-              ]}
-              onChange={setFilterAgentId}
-            />
-          </div>
+          {!isSingleAgent && (
+            <div className="w-44">
+              <Select
+                size="small"
+                value={filterAgentId}
+                options={[
+                  { value: '', label: t('accounts.allAgents') },
+                  ...clientAgents.map((item) => ({ value: String(item.id), label: item.name })),
+                ]}
+                onChange={setFilterAgentId}
+              />
+            </div>
+          )}
           <div className="w-40">
             <Select
               size="small"
@@ -265,7 +290,7 @@ export function MachineAccountsSection({
           <Button
             variant="primary"
             size="small"
-            disabled={clientAgents.length === 0 || providers.length === 0}
+            disabled={(!isSingleAgent && clientAgents.length === 0) || providers.length === 0}
             onClick={openCreate}
           >
             <span className="icon-[ri--add-line] size-4" />
@@ -274,7 +299,7 @@ export function MachineAccountsSection({
         </div>
       </Panel>
 
-      {clientAgents.length === 0 && (
+      {!isSingleAgent && clientAgents.length === 0 && (
         <Alert tone="warning" title={t('accounts.noAgentsTitle')}>
           {t('accounts.noAgentsHint')}
         </Alert>
@@ -416,11 +441,8 @@ export function MachineAccountsSection({
               <Field label={t('accounts.agentLabel')} required>
                 <Select
                   value={draft.client_agent_id}
-                  disabled={draft.id !== null}
-                  options={clientAgents.map((item) => ({
-                    value: String(item.id),
-                    label: `${item.name} (${item.status})`,
-                  }))}
+                  disabled={draft.id !== null || isSingleAgent}
+                  options={agentSelectOptions}
                   onChange={(client_agent_id) => setDraft({ ...draft, client_agent_id })}
                 />
               </Field>
@@ -492,5 +514,55 @@ export function MachineAccountsSection({
         )}
       </Dialog>
     </div>
+  )
+}
+
+export function MachineAccountsSettingsPanel({
+  agent,
+  onDirtyChange,
+}: {
+  agent?: PluginClientAgentSummary
+  onDirtyChange: (dirty: boolean) => void
+}) {
+  const queryClient = useQueryClient()
+  const providersQuery = useProviders()
+  const clientAgentsQuery = useQuery({
+    queryKey: aiKeys.machineAccountAgents(null),
+    queryFn: () => aiApi.machineAccountAgents(null),
+  })
+  const [loginTarget, setLoginTarget] = useState<AuthLoginTarget | null>(null)
+
+  useEffect(() => {
+    onDirtyChange(false)
+  }, [onDirtyChange])
+
+  const providers = useMemo(
+    () => (providersQuery.data ?? []).filter((item) => item.enabled !== false),
+    [providersQuery.data],
+  )
+  const providersByKey = useMemo(() => providerMap(providersQuery.data), [providersQuery.data])
+  const loginProvider = loginTarget ? providersByKey.get(loginTarget.providerKey) : undefined
+
+  return (
+    <>
+      <MachineAccountsSection
+        providers={providers}
+        clientAgents={clientAgentsQuery.data ?? []}
+        agentId={agent?.id}
+        agentName={agent?.name}
+        onOpenLogin={setLoginTarget}
+      />
+      <AuthLoginDialog
+        open={Boolean(loginTarget)}
+        target={loginTarget}
+        provider={loginProvider}
+        onOpenChange={(open) => {
+          if (!open) setLoginTarget(null)
+        }}
+        onCompleted={() => {
+          void queryClient.invalidateQueries({ queryKey: aiKeys.machineAccounts() })
+        }}
+      />
+    </>
   )
 }

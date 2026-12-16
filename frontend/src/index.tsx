@@ -5,6 +5,7 @@ import PipelineSessionChatPage from '@/features/chat/pages/pipeline-session-chat
 import { ProjectAiSection } from '@/features/project-settings/ai-section'
 import { GeneralAiSection } from '@/features/settings/general-ai-section'
 import { aiSettingsLocale } from '@/features/settings/locales'
+import { MachineAccountsSettingsPanel } from '@/features/settings/machine-accounts-section'
 import { aiTaskExecutionExtension } from '@/features/task-execution/ai-node-panel-actions'
 import { aiWorkflowExtension } from '@/features/workflow/workflow-extension'
 import './style.css'
@@ -69,6 +70,34 @@ const aiPlugin = definePlugin({
         icon: 'icon-[ri--robot-2-line]',
         wide: true,
         component: ProjectAiSection,
+      },
+    ],
+    clientAgents: [
+      {
+        key: 'machine-accounts',
+        labelKey: 'nav.machineAccounts',
+        titleKey: 'machineAccountsTitle',
+        descriptionKey: 'machineAccountsDescription',
+        namespace: 'aiSettings',
+        icon: 'icon-[ri--shield-keyhole-line]',
+        activeIcon: 'icon-[ri--shield-keyhole-fill]',
+        order: 10,
+        wide: true,
+        component: MachineAccountsSettingsPanel,
+      },
+    ],
+    clientAgentDetail: [
+      {
+        key: 'machine-accounts',
+        labelKey: 'nav.machineAccounts',
+        titleKey: 'machineAccountsTitle',
+        descriptionKey: 'machineAccountsDescription',
+        namespace: 'aiSettings',
+        icon: 'icon-[ri--shield-keyhole-line]',
+        activeIcon: 'icon-[ri--shield-keyhole-fill]',
+        feature: 'ai',
+        order: 10,
+        component: MachineAccountsSettingsPanel,
       },
     ],
   },

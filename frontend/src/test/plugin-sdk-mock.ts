@@ -123,8 +123,15 @@ export const EmptyState = ({
 }) => React.createElement('div', null, title, description, action)
 export const Field = ({ label, children, error }: { label?: React.ReactNode; children?: React.ReactNode; error?: React.ReactNode }) =>
   React.createElement('div', null, label, children, error)
-export const FieldGroup = ({ title, children }: { title?: React.ReactNode; children?: React.ReactNode }) =>
-  React.createElement('div', null, title, children)
+export const FieldGroup = ({
+  title,
+  action,
+  children,
+}: {
+  title?: React.ReactNode
+  action?: React.ReactNode
+  children?: React.ReactNode
+}) => React.createElement('div', null, title, action, children)
 export const IconButton = ({ label, onClick, disabled }: { label?: string; onClick?: () => void; disabled?: boolean }) =>
   React.createElement('button', { type: 'button', 'aria-label': label, onClick, disabled })
 export const Input = ({ invalid: _invalid, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean }) =>

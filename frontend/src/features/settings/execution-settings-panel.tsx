@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next'
-import { Field, FieldGroup, Input, Panel } from '@tasknexus/plugin-sdk'
+import { useNavigate } from 'react-router'
+import { Badge, Button, Field, FieldGroup, Panel } from '@tasknexus/plugin-sdk'
 import type { ExecutionConfig } from './config'
 import { NumberInput } from './form-controls'
 
@@ -13,20 +14,32 @@ export function ExecutionSettingsPanel({
   onUpdateExecution,
 }: ExecutionSettingsPanelProps) {
   const { t } = useTranslation('aiSettings')
+  const navigate = useNavigate()
+  const nodeVersion = execution.node_version.trim()
 
   return (
     <div className="flex flex-col gap-5">
       <Panel className="p-5">
-        <FieldGroup title={t('execution.runtimeTitle')} description={t('execution.runtimeDescription')}>
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <Field label={t('execution.nodeVersion')} hint={t('execution.nodeVersionHint')}>
-              <Input
-                value={execution.node_version}
-                placeholder="24.11.0"
-                onChange={(event) => onUpdateExecution({ node_version: event.target.value })}
-              />
-            </Field>
+        <FieldGroup
+          title={t('execution.runtimeTitle')}
+          description={t('execution.runtimeDescription')}
+          action={
+            <Button
+              size="small"
+              variant="secondary"
+              onClick={() => void navigate('/client-agents?tab=modules')}
+            >
+              {t('execution.manageInAgents')}
+            </Button>
+          }
+        >
+          <div className="flex flex-wrap items-center gap-2 text-text-secondary system-sm-regular">
+            <span>{t('execution.nodeVersion')}：</span>
+            <Badge tone={nodeVersion ? 'blue' : 'gray'}>
+              <span className="tabular-nums">{nodeVersion || t('execution.nodeVersionUnset')}</span>
+            </Badge>
           </div>
+          <p className="text-text-tertiary system-xs-regular">{t('execution.nodeVersionHint')}</p>
         </FieldGroup>
       </Panel>
 

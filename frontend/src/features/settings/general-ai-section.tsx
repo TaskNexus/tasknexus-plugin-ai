@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useNavigate } from 'react-router'
 import {
   Alert,
   Badge,
@@ -24,7 +25,6 @@ import { chatKeys } from '@/service/chat'
 import { AddAgentDialog } from './add-agent-dialog'
 import { AgentCard } from './agent-card'
 import { AgentEditorDrawer, type AgentDrawerTab } from './agent-editor-drawer'
-import { AuthLoginDialog, type AuthLoginTarget } from './auth-login-dialog'
 import {
   normalizeGlobalConfig,
   serializeGlobalConfig,
@@ -34,17 +34,17 @@ import {
   type GlobalAgentConfig,
 } from './config'
 import { ExecutionSettingsPanel } from './execution-settings-panel'
-import { MachineAccountsSection } from './machine-accounts-section'
 
 const PLUGIN_ID = 'ai'
 
-type SettingsTab = 'agents' | 'accounts' | 'execution'
+type SettingsTab = 'agents' | 'execution'
 
 let agentKeyCounter = 0
 const nextAgentKey = () => `agent-${++agentKeyCounter}`
 
 export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSectionProps) {
   const { t } = useTranslation('aiSettings')
+  const navigate = useNavigate()
   const queryClient = useQueryClient()
   const configQuery = useQuery({
     queryKey: pluginKeys.globalConfig(PLUGIN_ID),
@@ -74,7 +74,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
   const [addDialogOpen, setAddDialogOpen] = useState(false)
   const [editingKey, setEditingKey] = useState<string | null>(null)
   const [drawerInitialTab, setDrawerInitialTab] = useState<AgentDrawerTab>('basic')
-  const [loginTarget, setLoginTarget] = useState<AuthLoginTarget | null>(null)
 
   const load = (raw: unknown, preserveKeyOrder?: { previousIds: string[]; previousKeys: string[] }) => {
     const next = normalizeGlobalConfig(raw)
@@ -215,8 +214,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
   const editingSaved =
     editingKey && persisted[editingKey] ? savedAgents.get(persisted[editingKey]) : undefined
 
-  const loginProvider = loginTarget ? providersByKey.get(loginTarget.providerKey) : undefined
-
   const providerFilterOptions = [
     { value: '', label: t('overview.filterProvider') },
     ...providers.map((item) => ({
@@ -240,18 +237,20 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
               badge: <Badge tone="gray">{form.agents.length}</Badge>,
             },
             {
-              value: 'accounts',
-              label: t('tabs.accounts'),
-              icon: 'icon-[ri--shield-keyhole-line]',
-              badge: clientAgents.length > 0 ? <Badge tone="blue">{clientAgents.length}</Badge> : undefined,
-            },
-            {
               value: 'execution',
               label: t('tabs.execution'),
               icon: 'icon-[ri--server-line]',
             },
           ]}
         />
+        <Button
+          size="small"
+          variant="secondary"
+          onClick={() => void navigate('/client-agents?tab=settings&section=plugin:ai:machine-accounts')}
+        >
+          <span className="icon-[ri--shield-keyhole-line] size-3.5" />
+          {t('accounts.manageInAgents')}
+        </Button>
       </div>
 
       {activeTab === 'agents' && (
@@ -366,14 +365,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
         </div>
       )}
 
-      {activeTab === 'accounts' && (
-        <MachineAccountsSection
-          providers={providers}
-          clientAgents={clientAgents}
-          onOpenLogin={setLoginTarget}
-        />
-      )}
-
       {activeTab === 'execution' && (
         <ExecutionSettingsPanel
           execution={execution}
@@ -406,18 +397,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
           if (editingIndex >= 0) updateAgent(editingIndex, next)
         }}
         onSave={save}
-      />
-
-      <AuthLoginDialog
-        open={Boolean(loginTarget)}
-        target={loginTarget}
-        provider={loginProvider}
-        onOpenChange={(open) => {
-          if (!open) setLoginTarget(null)
-        }}
-        onCompleted={() => {
-          void queryClient.invalidateQueries({ queryKey: aiKeys.machineAccounts() })
-        }}
       />
 
       <SaveBar dirty={dirty} loading={saveMutation.isPending} label={t('save')} onSave={save} />

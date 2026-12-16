@@ -18,7 +18,7 @@ PLUGIN_ID = "ai"
 class AiPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "TaskNexus AI"
-    version = "3.0.0"
+    version = "3.1.0"
     description = "通过 TaskNexus Agent 调度各平台 CLI Agent（由厂商插件提供），支持构建机账号管理、Agent 池调度、Web 对话、外部 PAT 接口与跨插件服务。"
 
     def get_django_apps(self) -> list[str]:
@@ -179,6 +179,7 @@ class AiRuntimeModuleProvider:
                 "kind": "tool",
                 "source_type": "url",
                 "default_version": version or self.DEFAULT_NODE_VERSION,
+                "configured_version": version,
                 "strip_components": 1,
                 "urls_by_platform": {
                     "windows-x64": "https://nodejs.org/dist/v{version}/node-v{version}-win-x64.zip",
@@ -189,3 +190,28 @@ class AiRuntimeModuleProvider:
                 "check": ["node", "--version"],
             }
         ]
+
+    def set_module_version(self, module_id: str, version: str) -> str:
+        if module_id != "runtime.node":
+            raise ValueError(f"不支持更新模块：{module_id}")
+        from django.db import transaction
+        from plugin_system.models import PluginGlobalConfig
+
+        from .config_schema import AiGlobalConfigHandler
+
+        handler = AiGlobalConfigHandler()
+        with transaction.atomic():
+            record = PluginGlobalConfig.objects.select_for_update().filter(plugin_id=PLUGIN_ID).first()
+            existing_config = dict(record.config) if record is not None else {}
+            existing_secrets = dict(record.secrets) if record is not None else {}
+            next_raw = dict(existing_config)
+            execution = dict(next_raw.get("execution") or {})
+            execution["node_version"] = version
+            next_raw["execution"] = execution
+            normalized, next_secrets = handler.validate_and_split(next_raw, existing_config, existing_secrets)
+            record, _ = PluginGlobalConfig.objects.update_or_create(
+                plugin_id=PLUGIN_ID,
+                defaults={"config": normalized, "secrets": next_secrets},
+            )
+        handler.after_save(record.config)
+        return record.config["execution"]["node_version"]

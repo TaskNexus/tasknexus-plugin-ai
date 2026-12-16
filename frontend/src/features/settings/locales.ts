@@ -2,10 +2,13 @@
 // are passed in as values so i18next does not swallow them.
 export const aiSettingsLocale = {
   zh: {
-    nav: { general: 'AI Agent', project: 'AI Agent' },
+    nav: { general: 'AI Agent', project: 'AI Agent', machineAccounts: 'AI 构建机账号' },
     generalTitle: 'AI Agent 全局配置',
     generalDescription:
-      '通过 TaskNexus Agent 调度各厂商 CLI。在此管理 Agent 定义、构建机厂商账号、Node 运行时版本与并发配额。',
+      '通过 TaskNexus Agent 调度各厂商 CLI。在此管理 Agent 定义与超时并发配额；构建机厂商账号与模块版本已统一收拢至「TaskNexus Agent」。',
+    machineAccountsTitle: 'AI 构建机账号',
+    machineAccountsDescription:
+      '按「构建机 × 厂商」管理 AI 账号。API Key 加密保存并仅注入进程环境，OAuth 登录态保留在构建机本机目录。',
     projectTitle: 'AI Agent',
     projectDescription: '配置该项目的 AI 执行 Agent 池、可用 Agent、默认 Agent，并按需覆写默认模型、超时与默认运行选项。',
     save: '保存配置',
@@ -178,7 +181,9 @@ export const aiSettingsLocale = {
       runtimeTitle: 'Node.js 运行时模块',
       runtimeDescription: '为启用 AI 功能的 TaskNexus Agent 下发 runtime.node 模块，供 npm 发布的 CLI 使用。',
       nodeVersion: 'Node.js 锁定版本',
-      nodeVersionHint: '例如 24.11.0；需先在「系统设置 → 模块制品库」同步或上传对应平台制品，留空不下发',
+      nodeVersionUnset: '未锁定（不下发）',
+      nodeVersionHint: 'Node.js 与各厂商 CLI 模块的锁定版本已收拢至「TaskNexus Agent → 模块制品」统一维护。',
+      manageInAgents: '前往 TaskNexus Agent 配置',
       quotasTitle: '超时与并发配额',
       quotasDescription: '限制单次 Agent 运行时长与并发总数，防止资源过载。',
       defaultTimeout: '默认超时（秒）',
@@ -280,8 +285,9 @@ export const aiSettingsLocale = {
       add: '添加账号',
       addTitle: '添加构建机 AI 账号',
       editTitle: '编辑构建机 AI 账号',
+      manageInAgents: '管理构建机账号',
       noAgentsTitle: '暂无已启用 AI 功能的构建机',
-      noAgentsHint: '请先在「系统设置 → 客户端代理」中注册构建机并勾选 AI 功能。',
+      noAgentsHint: '请先在「TaskNexus Agent → Agent 实例」中注册构建机并勾选 AI 功能。',
       empty: '尚未配置构建机账号',
       emptyHint: '点击右上角添加账号，为在线构建机绑定 API Key 或发起远程终端登录。',
       moduleMissing: '模块未安装',
@@ -373,10 +379,13 @@ export const aiSettingsLocale = {
     },
   },
   en: {
-    nav: { general: 'AI Agents', project: 'AI Agents' },
+    nav: { general: 'AI Agents', project: 'AI Agents', machineAccounts: 'AI Machine Accounts' },
     generalTitle: 'AI Agents',
     generalDescription:
-      'Schedule vendor CLIs on TaskNexus Agents. Manage agent definitions, per-machine accounts, Node runtime version, and concurrency quotas here.',
+      'Schedule vendor CLIs on TaskNexus Agents. Manage agent definitions and concurrency quotas here; machine accounts and module versions are managed under TaskNexus Agent.',
+    machineAccountsTitle: 'AI Machine Accounts',
+    machineAccountsDescription:
+      'Manage accounts per build agent and provider. API keys are encrypted and injected only into process env; OAuth state stays local on the agent.',
     projectTitle: 'AI Agents',
     projectDescription:
       'Configure the AI execution agent pool, enabled agents, default agent, and optional overrides for default model, timeout, and runtime options.',
@@ -550,7 +559,9 @@ export const aiSettingsLocale = {
       runtimeTitle: 'Node.js runtime module',
       runtimeDescription: 'Distribute runtime.node to AI-enabled TaskNexus Agents for npm-based CLIs.',
       nodeVersion: 'Pinned Node.js version',
-      nodeVersionHint: 'e.g. 24.11.0; sync or upload artifacts in Agent Modules first. Leave empty to skip.',
+      nodeVersionUnset: 'Not pinned',
+      nodeVersionHint: 'Node.js and vendor CLI module versions are managed in TaskNexus Agent -> Modules.',
+      manageInAgents: 'Configure in TaskNexus Agent',
       quotasTitle: 'Timeouts & concurrency quotas',
       quotasDescription: 'Limit per-run timeout and concurrent agent executions.',
       defaultTimeout: 'Default timeout (s)',
@@ -657,8 +668,9 @@ export const aiSettingsLocale = {
       add: 'Add account',
       addTitle: 'Add Machine AI Account',
       editTitle: 'Edit Machine AI Account',
+      manageInAgents: 'Manage machine accounts',
       noAgentsTitle: 'No AI-enabled build agents',
-      noAgentsHint: 'Enroll a TaskNexus Agent with the AI feature enabled in Settings -> Client Agents first.',
+      noAgentsHint: 'Enroll a TaskNexus Agent with the AI feature enabled in TaskNexus Agent -> Instances first.',
       empty: 'No machine accounts yet',
       emptyHint: 'Add an account to bind an API key or start a remote terminal OAuth login on a build agent.',
       moduleMissing: 'Module missing',
