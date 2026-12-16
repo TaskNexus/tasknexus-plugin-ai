@@ -19,19 +19,12 @@ import {
   toast,
   type PluginGeneralSettingsSectionProps,
 } from '@tasknexus/plugin-sdk'
-import {
-  aiApi,
-  aiKeys,
-  providerMap,
-  useProviders,
-  type AgentAuthStatusResult,
-  type AgentCheckResult,
-} from '@/service/ai'
+import { aiApi, aiKeys, providerMap, useProviders } from '@/service/ai'
 import { chatKeys } from '@/service/chat'
 import { AddAgentDialog } from './add-agent-dialog'
 import { AgentCard } from './agent-card'
 import { AgentEditorDrawer, type AgentDrawerTab } from './agent-editor-drawer'
-import { AuthLoginDialog } from './auth-login-dialog'
+import { AuthLoginDialog, type AuthLoginTarget } from './auth-login-dialog'
 import {
   normalizeGlobalConfig,
   serializeGlobalConfig,
@@ -41,10 +34,11 @@ import {
   type GlobalAgentConfig,
 } from './config'
 import { ExecutionSettingsPanel } from './execution-settings-panel'
+import { MachineAccountsSection } from './machine-accounts-section'
 
 const PLUGIN_ID = 'ai'
 
-type SettingsTab = 'agents' | 'execution'
+type SettingsTab = 'agents' | 'accounts' | 'execution'
 
 let agentKeyCounter = 0
 const nextAgentKey = () => `agent-${++agentKeyCounter}`
@@ -57,18 +51,22 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
     queryFn: () => pluginsApi.getGlobalConfig(PLUGIN_ID),
   })
   const providersQuery = useProviders()
+  const clientAgentsQuery = useQuery({
+    queryKey: aiKeys.machineAccountAgents(null),
+    queryFn: () => aiApi.machineAccountAgents(null),
+  })
   const providers = useMemo(
     () => (providersQuery.data ?? []).filter((item) => item.enabled !== false),
     [providersQuery.data],
   )
   const providersByKey = useMemo(() => providerMap(providersQuery.data), [providersQuery.data])
+  const clientAgents = clientAgentsQuery.data ?? []
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('agents')
   const [form, setForm] = useState<AiGlobalConfig>(() => normalizeGlobalConfig({}))
   const [baseline, setBaseline] = useState<AiGlobalConfig>(() => normalizeGlobalConfig({}))
   const [agentKeys, setAgentKeys] = useState<string[]>([])
   const [persisted, setPersisted] = useState<Record<string, string>>({})
-  const [runnerToken, setRunnerToken] = useState('')
   const [initialized, setInitialized] = useState(false)
 
   const [searchQuery, setSearchQuery] = useState('')
@@ -76,11 +74,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
   const [addDialogOpen, setAddDialogOpen] = useState(false)
   const [editingKey, setEditingKey] = useState<string | null>(null)
   const [drawerInitialTab, setDrawerInitialTab] = useState<AgentDrawerTab>('basic')
-  const [loginAgentId, setLoginAgentId] = useState<string | null>(null)
-
-  const [authStatusByAgentId, setAuthStatusByAgentId] = useState<Record<string, AgentAuthStatusResult>>({})
-  const [checkResultByAgentId, setCheckResultByAgentId] = useState<Record<string, AgentCheckResult>>({})
-  const [checkingAgentId, setCheckingAgentId] = useState<string | null>(null)
+  const [loginTarget, setLoginTarget] = useState<AuthLoginTarget | null>(null)
 
   const load = (raw: unknown, preserveKeyOrder?: { previousIds: string[]; previousKeys: string[] }) => {
     const next = normalizeGlobalConfig(raw)
@@ -97,7 +91,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
     })
     setAgentKeys(keys)
     setPersisted(Object.fromEntries(keys.map((key, index) => [key, next.agents[index].id])))
-    setRunnerToken('')
   }
 
   useEffect(() => {
@@ -106,9 +99,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
     setInitialized(true)
   }, [configQuery.data, initialized])
 
-  const dirty =
-    initialized &&
-    (JSON.stringify(form) !== JSON.stringify(baseline) || runnerToken.trim().length > 0)
+  const dirty = initialized && JSON.stringify(form) !== JSON.stringify(baseline)
 
   useEffect(() => {
     onDirtyChange(dirty)
@@ -117,10 +108,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
 
   const saveMutation = useMutation({
     mutationFn: () =>
-      pluginsApi.updateGlobalConfig(
-        PLUGIN_ID,
-        serializeGlobalConfig(form, baseline, providersByKey, runnerToken),
-      ),
+      pluginsApi.updateGlobalConfig(PLUGIN_ID, serializeGlobalConfig(form, providersByKey)),
     onSuccess: (response) => {
       const previousIds = form.agents.map((agent) => agent.id)
       const previousKeys = [...agentKeys]
@@ -133,26 +121,8 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
     onError: (error) => toast.error(errorMessage(error, t('saveFailed'))),
   })
 
-  const checkMutation = useMutation({
-    mutationFn: (agentId: string) => aiApi.checkAgent({ agent_id: agentId }),
-    onMutate: (agentId) => setCheckingAgentId(agentId),
-    onSuccess: (result, agentId) => {
-      setCheckResultByAgentId((previous) => ({ ...previous, [agentId]: result }))
-      if (result.auth_status) {
-        setAuthStatusByAgentId((previous) => ({ ...previous, [agentId]: result.auth_status! }))
-      }
-    },
-    onError: (error, agentId) => {
-      setCheckResultByAgentId((previous) => ({
-        ...previous,
-        [agentId]: { ok: false, version: '', error: errorMessage(error) },
-      }))
-    },
-    onSettled: () => setCheckingAgentId(null),
-  })
-
   const validateAndReport = () => {
-    const problem = validateGlobalConfig(form, providersByKey)
+    const problem = validateGlobalConfig(form)
     if (!problem) return true
     if (problem.agentIndex === null) {
       setActiveTab('execution')
@@ -163,13 +133,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
     const key = agentKeys[problem.agentIndex]
     setActiveTab('agents')
     setEditingKey(key)
-    setDrawerInitialTab(
-      problem.code.startsWith('credentials')
-        ? 'auth'
-        : problem.code.startsWith('env')
-          ? 'advanced'
-          : 'basic',
-    )
+    setDrawerInitialTab(problem.code.startsWith('env') ? 'advanced' : 'basic')
     toast.error(
       t('validation.agentPrefix', { name: agent.name || agent.id || '#' + (problem.agentIndex + 1) }),
       t(`validation.${problem.code}`),
@@ -180,26 +144,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
   const save = () => {
     if (!validateAndReport()) return
     saveMutation.mutate()
-  }
-
-  const saveThenOpenBrowserLogin = async (agent: GlobalAgentConfig, isSaved: boolean) => {
-    if (!isSaved || dirty) {
-      if (!validateAndReport()) return
-      try {
-        await saveMutation.mutateAsync()
-      } catch {
-        return
-      }
-    }
-    setLoginAgentId(agent.id)
-  }
-
-  const checkAgent = (agent: GlobalAgentConfig, isSaved: boolean) => {
-    if (!isSaved || dirty) {
-      toast.warning(t('agent.checkSaveFirst'))
-      return
-    }
-    checkMutation.mutate(agent.id)
   }
 
   if (configQuery.isPending) return <Loading className="py-12" />
@@ -221,11 +165,11 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
       agents: current.agents.map((item, position) => (position === index ? next : item)),
     }))
 
-  const handleCreateAgent = (agent: GlobalAgentConfig, initialTab: 'basic' | 'auth') => {
+  const handleCreateAgent = (agent: GlobalAgentConfig) => {
     const key = nextAgentKey()
     setForm((current) => ({ ...current, agents: [...current.agents, agent] }))
     setAgentKeys((current) => [...current, key])
-    setDrawerInitialTab(initialTab)
+    setDrawerInitialTab('basic')
     setEditingKey(key)
   }
 
@@ -249,9 +193,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
 
   const savedAgents = new Map(baseline.agents.map((agent) => [agent.id, agent]))
   const allIds = form.agents.map((agent) => agent.id)
-  const savedToken = baseline.execution.runner_token
   const enabledCount = form.agents.filter((agent) => agent.enabled).length
-  const extraRunnerCount = Object.keys(execution.runners).length
 
   const normalizedQuery = searchQuery.trim().toLowerCase()
   const filteredAgents = form.agents
@@ -273,8 +215,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
   const editingSaved =
     editingKey && persisted[editingKey] ? savedAgents.get(persisted[editingKey]) : undefined
 
-  const loginAgent = loginAgentId ? form.agents.find((item) => item.id === loginAgentId) ?? null : null
-  const loginProvider = loginAgent ? providersByKey.get(loginAgent.provider) : undefined
+  const loginProvider = loginTarget ? providersByKey.get(loginTarget.providerKey) : undefined
 
   const providerFilterOptions = [
     { value: '', label: t('overview.filterProvider') },
@@ -299,13 +240,15 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
               badge: <Badge tone="gray">{form.agents.length}</Badge>,
             },
             {
+              value: 'accounts',
+              label: t('tabs.accounts'),
+              icon: 'icon-[ri--shield-keyhole-line]',
+              badge: clientAgents.length > 0 ? <Badge tone="blue">{clientAgents.length}</Badge> : undefined,
+            },
+            {
               value: 'execution',
               label: t('tabs.execution'),
               icon: 'icon-[ri--server-line]',
-              badge:
-                extraRunnerCount > 0 ? (
-                  <Badge tone="blue">{extraRunnerCount + 1}</Badge>
-                ) : undefined,
             },
           ]}
         />
@@ -322,13 +265,7 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
                 </span>
               </div>
               <Badge tone="gray">
-                {t('overview.runnerSummary', {
-                  mode:
-                    execution.mode === 'remote_runner'
-                      ? t('execution.modeRemote')
-                      : t('execution.modeLocal'),
-                  extraCount: extraRunnerCount,
-                })}
+                {t('overview.agentPoolSummary', { count: clientAgents.length })}
               </Badge>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -411,42 +348,35 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
             </Panel>
           ) : (
             <div className="flex flex-col gap-3">
-              {filteredAgents.map(({ agent, index, key }) => {
-                const saved = persisted[key] ? savedAgents.get(persisted[key]) : undefined
-                return (
-                  <AgentCard
-                    key={key}
-                    agent={agent}
-                    saved={saved}
-                    provider={providersByKey.get(agent.provider)}
-                    runners={execution.runners}
-                    authStatus={authStatusByAgentId[agent.id]}
-                    checkResult={checkResultByAgentId[agent.id]}
-                    checking={checkingAgentId === agent.id}
-                    onToggleEnabled={(enabled) => updateAgent(index, { ...agent, enabled })}
-                    onConfigure={() => {
-                      setDrawerInitialTab('basic')
-                      setEditingKey(key)
-                    }}
-                    onOpenBrowserLogin={() => void saveThenOpenBrowserLogin(agent, Boolean(saved))}
-                    onCheck={() => checkAgent(agent, Boolean(saved))}
-                    onRemove={() => void removeAgent(index)}
-                  />
-                )
-              })}
+              {filteredAgents.map(({ agent, index, key }) => (
+                <AgentCard
+                  key={key}
+                  agent={agent}
+                  provider={providersByKey.get(agent.provider)}
+                  onToggleEnabled={(enabled) => updateAgent(index, { ...agent, enabled })}
+                  onConfigure={() => {
+                    setDrawerInitialTab('basic')
+                    setEditingKey(key)
+                  }}
+                  onRemove={() => void removeAgent(index)}
+                />
+              ))}
             </div>
           )}
         </div>
       )}
 
+      {activeTab === 'accounts' && (
+        <MachineAccountsSection
+          providers={providers}
+          clientAgents={clientAgents}
+          onOpenLogin={setLoginTarget}
+        />
+      )}
+
       {activeTab === 'execution' && (
         <ExecutionSettingsPanel
           execution={execution}
-          savedToken={savedToken}
-          runnerToken={runnerToken}
-          agents={form.agents}
-          unsaved={dirty}
-          onRunnerTokenChange={setRunnerToken}
           onUpdateExecution={updateExecution}
         />
       )}
@@ -455,7 +385,6 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
         open={addDialogOpen}
         providers={providers}
         existingIds={allIds}
-        runners={execution.runners}
         onOpenChange={setAddDialogOpen}
         onCreate={handleCreateAgent}
       />
@@ -466,13 +395,10 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
         agent={editingAgent}
         saved={editingSaved}
         providers={providers}
-        runners={execution.runners}
+        clientAgents={clientAgents}
         allIds={allIds}
         unsaved={dirty}
         saving={saveMutation.isPending}
-        authStatus={editingAgent ? authStatusByAgentId[editingAgent.id] : undefined}
-        checkResult={editingAgent ? checkResultByAgentId[editingAgent.id] : undefined}
-        checking={Boolean(editingAgent && checkingAgentId === editingAgent.id)}
         onOpenChange={(open) => {
           if (!open) setEditingKey(null)
         }}
@@ -480,30 +406,17 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
           if (editingIndex >= 0) updateAgent(editingIndex, next)
         }}
         onSave={save}
-        onSaveAndLogin={() => {
-          if (editingAgent) void saveThenOpenBrowserLogin(editingAgent, Boolean(editingSaved))
-        }}
-        onCheck={() => {
-          if (editingAgent) checkAgent(editingAgent, Boolean(editingSaved))
-        }}
-        onAuthStatusUpdated={(agentId, result) =>
-          setAuthStatusByAgentId((previous) => ({ ...previous, [agentId]: result }))
-        }
       />
 
       <AuthLoginDialog
-        open={Boolean(loginAgent)}
-        agent={loginAgent}
+        open={Boolean(loginTarget)}
+        target={loginTarget}
         provider={loginProvider}
         onOpenChange={(open) => {
-          if (!open) setLoginAgentId(null)
+          if (!open) setLoginTarget(null)
         }}
-        onCompleted={(agentId, authStatus) => {
-          if (authStatus) {
-            setAuthStatusByAgentId((previous) => ({ ...previous, [agentId]: authStatus }))
-          }
-          void queryClient.invalidateQueries({ queryKey: aiKeys.models(agentId, null) })
-          void queryClient.invalidateQueries({ queryKey: aiKeys.authStatus(agentId) })
+        onCompleted={() => {
+          void queryClient.invalidateQueries({ queryKey: aiKeys.machineAccounts() })
         }}
       />
 

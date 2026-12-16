@@ -332,13 +332,11 @@ class PipelineSessionService:
 
             mcp_servers: list[dict[str, Any]] = []
             pinned_target = ""
-            relay_virtual_key = ""
             workspace_id = None
             if node_session.node_runtime_encrypted:
                 runtime_payload = json.loads(decrypt_secret(node_session.node_runtime_encrypted))
                 mcp_servers = list(runtime_payload.get("mcp_servers") or [])
                 pinned_target = str(runtime_payload.get("execution_target") or "").strip()
-                relay_virtual_key = str(runtime_payload.get("relay_virtual_key") or "").strip()
                 workspace_id = runtime_payload.get("workspace_id")
 
             requested_target = str(execution_target or "").strip()
@@ -376,7 +374,6 @@ class PipelineSessionService:
                 user_message_metadata={"commented_by": commenter} if commenter else None,
                 defer_cleanup=True,
                 execution_target=pinned_target,
-                relay_virtual_key=relay_virtual_key,
             )
             node_session.state = PipelineNodeSession.STATE_RUNNING
             node_session.current_run = run

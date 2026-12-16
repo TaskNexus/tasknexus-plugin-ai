@@ -34,6 +34,7 @@ FORBIDDEN_ENV_KEYS = frozenset(
 )
 FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_")
 ENV_KEY_PATTERN = re.compile(r"[A-Z_][A-Z0-9_]*")
+LOWERCASE_PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
 
 MAX_LINE_BYTES = 4 * 1024 * 1024
 STDERR_TAIL_BYTES = 16 * 1024
@@ -115,7 +116,9 @@ def validate_env(env) -> dict[str, str]:
         raise TransportError("env 必须是字典", status_code=400)
     result: dict[str, str] = {}
     for key, value in env.items():
-        if not isinstance(key, str) or not ENV_KEY_PATTERN.fullmatch(key):
+        if not isinstance(key, str) or (
+            not ENV_KEY_PATTERN.fullmatch(key) and key not in LOWERCASE_PROXY_ENV_KEYS
+        ):
             raise TransportError(f"环境变量名不合法：{key!r}（必须匹配 ^[A-Z_][A-Z0-9_]*$）", status_code=400)
         if key in FORBIDDEN_ENV_KEYS or key.startswith(FORBIDDEN_ENV_PREFIXES):
             raise TransportError(f"禁止设置环境变量：{key}", status_code=400)

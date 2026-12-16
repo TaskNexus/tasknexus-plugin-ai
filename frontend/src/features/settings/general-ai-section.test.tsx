@@ -33,7 +33,6 @@ const mockProviders = [
     display_name: 'Antigravity CLI',
     icon: 'icon-[ri--planet-line]',
     default_executable: 'agy',
-    default_runner: 'vpn',
     supports_native_session: true,
     supports_model_override: true,
     suggested_models: ['gemini-4-neon-high'],
@@ -56,48 +55,58 @@ const mockProviders = [
     option_fields: [],
     enabled: true,
   },
+]
+
+const mockClientAgents = [
   {
-    provider: 'cursor',
-    display_name: 'Cursor CLI',
-    icon: 'icon-[ri--cursor-ai-line]',
-    default_executable: 'cursor-agent',
-    supports_native_session: true,
-    supports_model_override: true,
-    suggested_models: ['auto'],
-    credential_fields: [{ key: 'CURSOR_API_KEY', label: 'API Key', type: 'secret' }],
-    secret_env_keys: ['CURSOR_API_KEY'],
-    auth: {
-      modes: ['browser_oauth', 'api_key'],
-      default_mode: 'browser_oauth',
-      browser_login: {
-        supported: true,
-        flow: 'browser_poll',
-        label: 'Cursor 账号浏览器登录',
-        description: '自动轮询完成',
-        input_placeholder: '',
-        supports_status: true,
-        supports_logout: true,
-        options: [],
-      },
-    },
-    option_fields: [],
-    enabled: true,
+    id: 11,
+    name: 'win-build-01',
+    status: 'ONLINE',
+    os: 'windows',
+    arch: 'x64',
+    features: ['ai'],
+    modules_state: [{ id: 'ai.antigravity', version: '1.0.0', state: 'installed' }],
+    account_count: 1,
   },
 ]
 
-describe('GeneralAiSection refactored UI & browser login', () => {
+const mockMachineAccounts = [
+  {
+    id: 101,
+    client_agent_id: 11,
+    agent_name: 'win-build-01',
+    agent_status: 'ONLINE',
+    agent_os: 'windows',
+    agent_arch: 'x64',
+    provider_key: 'antigravity',
+    provider_display_name: 'Antigravity CLI',
+    provider_enabled: true,
+    auth_mode: 'browser_oauth',
+    credentials: {},
+    secret_env: {},
+    has_secret_env: false,
+    max_concurrency: 2,
+    egress: 'direct',
+    status: 'unknown',
+    cli_version: '',
+    checked_at: null,
+    error: '',
+    available_models: [],
+    module_state: { id: 'ai.antigravity', version: '1.0.0', state: 'installed' },
+    vpn_status: null,
+    created_at: null,
+    updated_at: null,
+  },
+]
+
+describe('GeneralAiSection unified agent UI & remote machine login', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(pluginsApi.getGlobalConfig).mockResolvedValue({
       plugin_id: 'ai',
       config: {
         execution: {
-          mode: 'remote_runner',
-          runner_url: 'http://ai-agent-runner:8790',
-          runner_token: '***',
-          runners: {
-            vpn: { label: 'VPN 出口', url: 'http://ai-agent-runner-vpn:8790', vpn: true },
-          },
+          node_version: '24.11.0',
           default_timeout_seconds: 1800,
           max_timeout_seconds: 7200,
           max_concurrency: 8,
@@ -109,16 +118,12 @@ describe('GeneralAiSection refactored UI & browser login', () => {
             name: 'Antigravity',
             provider: 'antigravity',
             enabled: true,
-            runner: 'vpn',
             executable: '',
             default_model: 'gemini-4-neon-high',
             available_models: ['gemini-4-neon-high'],
-            home_dir: '',
             timeout_seconds: 0,
             extra_args: [],
             env: {},
-            credentials: {},
-            secret_env: {},
             options: {},
           },
         ],
@@ -126,11 +131,14 @@ describe('GeneralAiSection refactored UI & browser login', () => {
     } as never)
     vi.mocked(http.get).mockImplementation(async (url: string) => {
       if (url === '/api/ai/providers/') return { data: mockProviders } as never
+      if (url === '/api/ai/machine-accounts/agents/') return { data: mockClientAgents } as never
+      if (url === '/api/ai/machine-accounts/') return { data: mockMachineAccounts } as never
       if (url.startsWith('/api/ai/agents/auth/login/auth-1/')) {
         return {
           data: {
             session_id: 'auth-1',
-            agent_id: 'agy-main',
+            client_agent_id: 11,
+            provider: 'antigravity',
             flow: 'browser_code',
             status: 'running',
             return_code: null,
@@ -152,12 +160,11 @@ describe('GeneralAiSection refactored UI & browser login', () => {
         return {
           data: {
             session_id: 'auth-1',
-            agent_id: 'agy-main',
+            client_agent_id: 11,
             provider: 'antigravity',
             flow: 'browser_code',
             status: 'running',
-            home_dir: '/data/home/agy-main',
-            runner: { key: 'vpn', label: 'VPN 出口', vpn: true },
+            home_dir: '~/.tasknexus/ai-auth/antigravity',
           },
         } as never
       }
@@ -167,37 +174,16 @@ describe('GeneralAiSection refactored UI & browser login', () => {
       if (url === '/api/ai/agents/auth/login/auth-1/cancel/') {
         return { data: { cancelled: true } } as never
       }
-      if (url === '/api/ai/agents/models/') {
-        return { data: { models: ['gemini-4-neon-high'], source: 'cli', error: '' } } as never
-      }
-      if (url === '/api/ai/agents/auth/status/') {
-        return {
-          data: {
-            agent_id: 'agy-main',
-            api_key_configured: false,
-            adc_enabled: false,
-            cli_login: {
-              supported: true,
-              logged_in: false,
-              auth_method: 'none',
-              account: '',
-              detail: '',
-              error: '',
-            },
-          },
-        } as never
-      }
       return { data: {} } as never
     })
   })
 
-  it('switches between Agents tab and Runners & Quotas tab, and opens drawer', async () => {
+  it('switches between Agents, Machine Accounts, and Runtime & Quotas tabs', async () => {
     renderSection()
     await waitFor(() => expect(screen.getByText('Antigravity')).toBeInTheDocument())
-    expect(screen.getByText('VPN 出口')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('tab', { name: /执行通道与限流/ }))
-    expect(screen.getByText('执行配置')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: /运行时与限流/ }))
+    expect(screen.getByText('Node.js 运行时模块')).toBeInTheDocument()
     expect(screen.getByText('超时与并发配额')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('tab', { name: /Agent 管理/ }))
@@ -205,17 +191,26 @@ describe('GeneralAiSection refactored UI & browser login', () => {
     await waitFor(() => expect(screen.getByTestId('drawer')).toBeInTheDocument())
   })
 
-  it('starts browser login dialog, shows authorization URL and submits code', async () => {
+  it('starts remote browser login for a machine account and submits auth code', async () => {
     renderSection()
     await waitFor(() => expect(screen.getByText('Antigravity')).toBeInTheDocument())
 
+    fireEvent.click(screen.getByRole('tab', { name: /构建机账号/ }))
+    await waitFor(() => expect(screen.getByText('1.0.0 · installed')).toBeInTheDocument())
+
     fireEvent.click(screen.getByRole('button', { name: /浏览器登录/ }))
+    await waitFor(() =>
+      expect(http.post).toHaveBeenCalledWith('/api/ai/agents/auth/login/start/', {
+        client_agent_id: 11,
+        provider: 'antigravity',
+        login_options: {},
+      }),
+    )
     await waitFor(() =>
       expect(screen.getByText('https://accounts.google.com/o/oauth2/auth?x=1')).toBeInTheDocument(),
     )
 
-    const input = screen.getByPlaceholderText('粘贴授权码')
-    fireEvent.change(input, { target: { value: 'my-oauth-code' } })
+    fireEvent.change(screen.getByPlaceholderText('粘贴授权码'), { target: { value: 'my-oauth-code' } })
     fireEvent.click(screen.getByRole('button', { name: '提交授权码' }))
 
     await waitFor(() =>

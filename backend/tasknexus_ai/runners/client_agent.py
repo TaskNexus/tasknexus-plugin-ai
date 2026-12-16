@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Iterator
+from uuid import uuid4
 
 from .base import (
     Transport,
     TransportError,
+    check_result,
     validate_argv,
     validate_env,
     validate_temp_files,
@@ -17,8 +19,9 @@ EVENT_FRAME_PREFIX = "__TN_AI_EVT__ "
 RUN_TASK_CACHE_PREFIX = "ai_run_agent_task:"
 SECRET_ENV_KEY_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_AUTH")
 SECRET_ENV_KEY_PREFIXES = ("TN_MCP_",)
+PROXY_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"})
 SECRET_VALUE_PATTERN = re.compile(
-    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-tn-[A-Za-z0-9_-]{8,}|tnpat_[A-Za-z0-9_-]{8,})"
+    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|tnpat_[A-Za-z0-9_-]{8,})"
 )
 LOG_TIMESTAMP_PREFIX_RE = re.compile(
     r"^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]\s*"
@@ -40,12 +43,12 @@ def parse_client_agent_target(target: str) -> tuple[int, str] | None:
 
 
 def _is_secret_env_entry(key: str, value: str) -> bool:
+    if key in PROXY_ENV_KEYS and "@" in value:
+        return True
     upper = key.upper()
     if upper.endswith(SECRET_ENV_KEY_SUFFIXES) or upper.startswith(SECRET_ENV_KEY_PREFIXES):
         return True
-    if SECRET_VALUE_PATTERN.search(value):
-        return True
-    return False
+    return bool(SECRET_VALUE_PATTERN.search(value))
 
 
 class _SecretExtractor:
@@ -57,11 +60,8 @@ class _SecretExtractor:
     def register(self, value: str) -> str:
         if value in self._value_to_placeholder:
             return self._value_to_placeholder[value]
-        if value.startswith("sk-tn-") and "TASKNEXUS_AI_RELAY_TOKEN" not in self.dispatch_env:
-            env_name = "TASKNEXUS_AI_RELAY_TOKEN"
-        else:
-            env_name = f"TASKNEXUS_AI_SECRET_{self._counter}"
-            self._counter += 1
+        env_name = f"TASKNEXUS_AI_SECRET_{self._counter}"
+        self._counter += 1
         self.dispatch_env[env_name] = value
         placeholder = f"${{{env_name}}}"
         self._value_to_placeholder[value] = placeholder
@@ -79,9 +79,7 @@ class _SecretExtractor:
             if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict):
                 changed = False
                 for server in parsed["mcpServers"].values():
-                    if not isinstance(server, dict):
-                        continue
-                    headers = server.get("headers")
+                    headers = server.get("headers") if isinstance(server, dict) else None
                     if not isinstance(headers, dict):
                         continue
                     for header_key, header_val in list(headers.items()):
@@ -104,6 +102,8 @@ def build_client_agent_launcher(
     env: dict[str, str],
     temp_files: list[dict[str, str]],
     timeout_seconds: int,
+    cwd_mode: str = "workspace",
+    home_mode: str = "session",
 ) -> tuple[str, dict[str, str]]:
     extractor = _SecretExtractor()
     sanitized_argv = [extractor.scrub_text(item) for item in argv]
@@ -128,6 +128,8 @@ def build_client_agent_launcher(
         "session_id": str(session_id or run_id),
         "workspace_name": str(workspace_name or "default"),
         "provider_key": str(provider_key or ""),
+        "cwd_mode": "session_sandbox" if cwd_mode == "session_sandbox" else "workspace",
+        "home_mode": "provider_auth" if home_mode == "provider_auth" else "session",
         "argv": sanitized_argv,
         "stdin": sanitized_stdin,
         "child_env": sanitized_env,
@@ -151,7 +153,7 @@ import time
 
 CONFIG = json.loads(__TN_CONFIG_JSON__)
 EVENT_PREFIX = "__TN_AI_EVT__ "
-SECRET_PLACEHOLDER_RE = re.compile(r"\$\{(TASKNEXUS_AI_RELAY_TOKEN|TASKNEXUS_AI_SECRET_\d+)\}")
+SECRET_PLACEHOLDER_RE = re.compile(r"\$\{(TASKNEXUS_AI_SECRET_\d+)\}")
 STDERR_TAIL_LIMIT = 16 * 1024
 SESSION_RETENTION_SECONDS = 7 * 86400
 _WRITE_LOCK = threading.Lock()
@@ -170,20 +172,10 @@ def safe_segment(text):
 
 
 def build_effective_path(real_home):
-    cli_root = os.path.join(real_home, ".tasknexus", "ai-cli")
-    candidates = [
-        os.path.join(cli_root, "bin"),
-        os.path.join(cli_root, "node_modules", ".bin"),
-        os.path.join(cli_root, "node", "bin"),
-    ]
-    if os.name == "nt":
-        candidates.extend([
-            os.path.join(cli_root, "node"),
-            cli_root,
-        ])
-    else:
+    candidates = [os.path.join(real_home, ".tasknexus", "modules", "bin")]
+    if os.name != "nt":
         candidates.extend(["/opt/homebrew/bin", "/usr/local/bin"])
-    current_parts = [p for p in (os.environ.get("PATH") or "").split(os.pathsep) if p]
+    current_parts = [part for part in (os.environ.get("PATH") or "").split(os.pathsep) if part]
     merged = []
     for item in candidates + current_parts:
         if item and item not in merged and (item in current_parts or os.path.isdir(item)):
@@ -208,87 +200,43 @@ def prune_old_sessions(parent_dir, keep_name):
             pass
 
 
-def configure_gemini_session_home(session_home):
-    gemini_dir = os.path.join(session_home, ".gemini")
-    os.makedirs(gemini_dir, exist_ok=True)
-    settings_path = os.path.join(gemini_dir, "settings.json")
-    data = {}
-    if os.path.isfile(settings_path):
-        try:
-            with open(settings_path, "r", encoding="utf-8") as handle:
-                loaded = json.load(handle)
-                if isinstance(loaded, dict):
-                    data = loaded
-        except (OSError, ValueError):
-            data = {}
-    general = data.get("general") if isinstance(data.get("general"), dict) else {}
-    general["enableAutoUpdate"] = False
-    general["enableAutoUpdateNotification"] = False
-    data["general"] = general
-    telemetry = data.get("telemetry") if isinstance(data.get("telemetry"), dict) else {}
-    telemetry["enabled"] = False
-    data["telemetry"] = telemetry
-    security = data.get("security") if isinstance(data.get("security"), dict) else {}
-    auth = security.get("auth") if isinstance(security.get("auth"), dict) else {}
-    auth["selectedType"] = "gemini-api-key"
-    security["auth"] = auth
-    data["security"] = security
-    with open(settings_path, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(data, handle, ensure_ascii=False, indent=2)
-
-
-def configure_codex_session_home(session_home, base_url):
-    clean_url = str(base_url or "").strip()
-    if not clean_url:
-        return
-    codex_dir = os.path.join(session_home, ".codex")
-    os.makedirs(codex_dir, exist_ok=True)
-    config_path = os.path.join(codex_dir, "config.toml")
-    lines = [
-        'model_provider = "tasknexus"',
-        "",
-        "[model_providers.tasknexus]",
-        'name = "TaskNexus AI Gateway"',
-        f"base_url = {json.dumps(clean_url)}",
-        'env_key = "CODEX_API_KEY"',
-        'wire_api = "responses"',
-        "supports_websockets = false",
-        "",
-    ]
-    with open(config_path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("\n".join(lines))
-
-
 def main():
     real_home = os.path.expanduser("~")
     tn_root = os.path.join(real_home, ".tasknexus")
-    ws_sessions_root = os.path.join(tn_root, "ai-sessions", safe_segment(CONFIG["workspace_name"]))
     session_dir_name = "s_" + safe_segment(CONFIG["session_id"])
-    session_home = os.path.join(ws_sessions_root, session_dir_name)
+    if CONFIG.get("home_mode") == "provider_auth":
+        provider_segment = safe_segment(CONFIG.get("provider_key") or "default")
+        session_home = os.path.join(tn_root, "ai-auth", provider_segment)
+        os.makedirs(session_home, exist_ok=True)
+    else:
+        ws_sessions_root = os.path.join(tn_root, "ai-sessions", safe_segment(CONFIG["workspace_name"]))
+        session_home = os.path.join(ws_sessions_root, session_dir_name)
+        os.makedirs(session_home, exist_ok=True)
+        prune_old_sessions(ws_sessions_root, session_dir_name)
+
     runtime_dir = os.path.join(tn_root, "ai-runtime", "run_" + safe_segment(CONFIG["run_id"]))
-    os.makedirs(session_home, exist_ok=True)
     os.makedirs(runtime_dir, exist_ok=True)
     if os.name == "posix":
         os.chmod(session_home, 0o700)
         os.chmod(runtime_dir, 0o700)
-    prune_old_sessions(ws_sessions_root, session_dir_name)
-    if CONFIG.get("provider_key") == "gemini":
-        configure_gemini_session_home(session_home)
-    elif CONFIG.get("provider_key") == "codex":
-        child_env_cfg = CONFIG.get("child_env") or {}
-        configure_codex_session_home(session_home, child_env_cfg.get("OPENAI_BASE_URL", ""))
+
+    if CONFIG.get("cwd_mode") == "session_sandbox":
+        effective_cwd = os.path.join(os.getcwd(), session_dir_name)
+        os.makedirs(effective_cwd, exist_ok=True)
+    else:
+        effective_cwd = os.getcwd()
 
     secrets_env = {
-        k: v
-        for k, v in os.environ.items()
-        if k == "TASKNEXUS_AI_RELAY_TOKEN" or k.startswith("TASKNEXUS_AI_SECRET_")
+        key: value
+        for key, value in os.environ.items()
+        if key.startswith("TASKNEXUS_AI_SECRET_")
     }
 
     def expand(text):
         if text is None:
             return None
         replaced = str(text).replace("__TN_RUNTIME_DIR__", runtime_dir)
-        return SECRET_PLACEHOLDER_RE.sub(lambda m: secrets_env.get(m.group(1), ""), replaced)
+        return SECRET_PLACEHOLDER_RE.sub(lambda match: secrets_env.get(match.group(1), ""), replaced)
 
     proc = None
     stop_reason = None
@@ -352,7 +300,7 @@ def main():
                     "type": "error",
                     "message": "构建机未找到 CLI 可执行文件 "
                     + exe_token
-                    + "，请先运行「平台 - 构建机 AI CLI 安装与更新」工作流完成安装。",
+                    + "，请确认已在构建机代理启用 AI 功能并同步对应模块制品。",
                 }
             )
             emit({"type": "exit", "return_code": 127, "timed_out": False, "cancelled": False, "stderr_tail": ""})
@@ -364,9 +312,9 @@ def main():
             launch_argv = [resolved_exe] + child_argv[1:]
 
         child_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k != "TASKNEXUS_AI_RELAY_TOKEN" and not k.startswith("TASKNEXUS_AI_SECRET_")
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("TASKNEXUS_AI_SECRET_")
         }
         child_env["PATH"] = effective_path
         child_env["HOME"] = session_home
@@ -379,7 +327,7 @@ def main():
 
         stdin_text = expand(CONFIG.get("stdin"))
         popen_kwargs = {
-            "cwd": os.getcwd(),
+            "cwd": effective_cwd,
             "env": child_env,
             "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
@@ -435,7 +383,7 @@ def main():
         if stdin_text is not None:
             threading.Thread(target=feed_stdin, daemon=True).start()
 
-        timeout = max(30, int(CONFIG.get("timeout_seconds") or 1800))
+        timeout = max(5, int(CONFIG.get("timeout_seconds") or 1800))
         deadline = time.monotonic() + timeout
         while proc.poll() is None:
             if time.monotonic() >= deadline:
@@ -470,7 +418,7 @@ if __name__ == "__main__":
 def _parse_event_line(raw_line: str) -> tuple[dict[str, Any] | None, str]:
     stripped = LOG_TIMESTAMP_PREFIX_RE.sub("", raw_line.rstrip("\r"))
     if stripped.startswith(EVENT_FRAME_PREFIX):
-        payload_text = stripped[len(EVENT_FRAME_PREFIX) :].strip()
+        payload_text = stripped[len(EVENT_FRAME_PREFIX):].strip()
         try:
             event = json.loads(payload_text)
         except ValueError:
@@ -490,6 +438,8 @@ class ClientAgentTransport(Transport):
         pipeline_id: str = "",
         session_id: int | str = "",
         provider_key: str = "",
+        cwd_mode: str = "workspace",
+        home_mode: str = "session",
     ) -> None:
         self.agent_id = int(agent_id)
         self.workspace_name = str(workspace_name).strip()
@@ -497,6 +447,8 @@ class ClientAgentTransport(Transport):
         self.pipeline_id = str(pipeline_id or "")
         self.session_id = str(session_id or "")
         self.provider_key = str(provider_key or "")
+        self.cwd_mode = "session_sandbox" if cwd_mode == "session_sandbox" else "workspace"
+        self.home_mode = "provider_auth" if home_mode == "provider_auth" else "session"
 
     @staticmethod
     def _task_runner():
@@ -508,8 +460,76 @@ class ClientAgentTransport(Transport):
         return service
 
     @staticmethod
+    def _auth_sessions():
+        from plugin_system.sdk.services import get_service
+
+        service = get_service("client_agent.auth_sessions")
+        if service is None:
+            raise TransportError("客户端代理远程登录服务（client_agent.auth_sessions）未就绪。", status_code=503)
+        return service
+
+    @staticmethod
+    def _modules_service():
+        from plugin_system.sdk.services import get_service
+
+        service = get_service("client_agent.modules")
+        if service is None:
+            raise TransportError("客户端代理模块服务（client_agent.modules）未就绪。", status_code=503)
+        return service
+
+    @staticmethod
     def _cache_key(run_id: str) -> str:
         return f"{RUN_TASK_CACHE_PREFIX}{run_id}"
+
+    def health(self) -> dict:
+        info = self._modules_service().get_agent_info(self.agent_id)
+        if info is None:
+            return {"status": "offline", "error": "客户端代理不存在或已吊销。"}
+        return {
+            "status": "ok" if info.get("status") == "ONLINE" else "offline",
+            "version": info.get("agent_version", ""),
+        }
+
+    def check(self, *, argv: list[str], home: str = "", env: dict[str, str] | None = None, timeout_seconds: int = 20) -> dict:
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
+        errors: list[str] = []
+        return_code = None
+        timed_out = False
+        cancelled = False
+        run_id = f"check-{uuid4().hex[:12]}"
+        for event in self.run(
+            run_id=run_id,
+            argv=argv,
+            stdin=None,
+            cwd="",
+            home=home,
+            env=env or {},
+            timeout_seconds=timeout_seconds,
+        ):
+            event_type = event.get("type")
+            if event_type == "stdout":
+                stdout_lines.append(str(event.get("line") or ""))
+            elif event_type == "stderr":
+                stderr_lines.append(str(event.get("line") or ""))
+            elif event_type == "error":
+                errors.append(str(event.get("message") or ""))
+            elif event_type == "exit":
+                return_code = event.get("return_code")
+                timed_out = bool(event.get("timed_out"))
+                cancelled = bool(event.get("cancelled"))
+                tail = str(event.get("stderr_tail") or "").strip()
+                if tail and not stderr_lines:
+                    stderr_lines.append(tail)
+        stdout_text = "\n".join(stdout_lines)
+        stderr_text = "\n".join(stderr_lines)
+        error_text = "\n".join(item for item in errors if item)
+        if timed_out:
+            error_text = error_text or "检测命令执行超时。"
+        elif cancelled:
+            error_text = error_text or "检测命令已取消。"
+        ok = return_code == 0 and not timed_out and not cancelled and not error_text
+        return check_result(ok, return_code, stdout_text, stderr_text, error_text)
 
     def run(
         self,
@@ -529,7 +549,8 @@ class ClientAgentTransport(Transport):
         clean_argv = validate_argv(argv)
         clean_env = validate_env(env)
         clean_temp_files = validate_temp_files(temp_files)
-        effective_timeout = max(30, int(timeout_seconds or 1800))
+        effective_timeout = max(5, int(timeout_seconds or 1800))
+        resolved_home_mode = "provider_auth" if (home == "provider_auth" or self.home_mode == "provider_auth") else "session"
 
         code_content, dispatch_env = build_client_agent_launcher(
             run_id=run_key,
@@ -541,6 +562,8 @@ class ClientAgentTransport(Transport):
             env=clean_env,
             temp_files=clean_temp_files,
             timeout_seconds=effective_timeout,
+            cwd_mode=self.cwd_mode,
+            home_mode=resolved_home_mode,
         )
 
         task_runner = self._task_runner()
@@ -553,7 +576,7 @@ class ClientAgentTransport(Transport):
                 language="python",
                 code_content=code_content,
                 environment=dispatch_env,
-                timeout=effective_timeout + 60,
+                timeout=max(30, effective_timeout + 60),
                 command_label="[ai_cli_run]",
             )
         except Exception as exc:
@@ -568,7 +591,7 @@ class ClientAgentTransport(Transport):
         eof_info: dict[str, Any] = {}
 
         try:
-            for item in task_runner.iter_task_stream(agent_task_id, timeout_seconds=effective_timeout):
+            for item in task_runner.iter_task_stream(agent_task_id, timeout_seconds=max(30, effective_timeout)):
                 item_type = item.get("type")
                 if item_type == "chunk":
                     line_buffer += str(item.get("text") or "")
@@ -617,3 +640,58 @@ class ClientAgentTransport(Transport):
         if not agent_task_id:
             return False
         return bool(self._task_runner().cancel_task(int(agent_task_id)))
+
+    def start_auth_session(
+        self,
+        *,
+        session_id: str,
+        argv: list[str],
+        home: str,
+        env: dict[str, str],
+        timeout_seconds: int = 300,
+        use_pty: bool = True,
+    ) -> dict:
+        clean_argv = validate_argv(argv)
+        clean_env = validate_env(env)
+        provider_key = self.provider_key or "default"
+        try:
+            return self._auth_sessions().start(
+                agent_id=self.agent_id,
+                session_id=session_id,
+                provider_key=provider_key,
+                argv=clean_argv,
+                env=clean_env,
+                timeout_seconds=timeout_seconds,
+            )
+        except LookupError as exc:
+            raise TransportError(str(exc), status_code=404) from exc
+        except FileExistsError as exc:
+            raise TransportError(str(exc), status_code=409) from exc
+        except ValueError as exc:
+            raise TransportError(str(exc), status_code=400) from exc
+        except RuntimeError as exc:
+            raise TransportError(str(exc), status_code=503) from exc
+
+    def poll_auth_session(self, session_id: str, *, offset: int = 0) -> dict:
+        try:
+            return self._auth_sessions().poll(session_id, offset=offset)
+        except LookupError as exc:
+            raise TransportError(str(exc), status_code=404) from exc
+        except RuntimeError as exc:
+            raise TransportError(str(exc), status_code=503) from exc
+
+    def send_auth_input(self, session_id: str, *, data: str) -> dict:
+        try:
+            return self._auth_sessions().send_input(session_id, data=data)
+        except LookupError as exc:
+            raise TransportError(str(exc), status_code=404) from exc
+        except ValueError as exc:
+            raise TransportError(str(exc), status_code=400) from exc
+        except RuntimeError as exc:
+            raise TransportError(str(exc), status_code=409) from exc
+
+    def cancel_auth_session(self, session_id: str) -> bool:
+        try:
+            return bool(self._auth_sessions().cancel(session_id))
+        except RuntimeError as exc:
+            raise TransportError(str(exc), status_code=503) from exc

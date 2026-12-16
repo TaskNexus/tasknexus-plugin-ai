@@ -20,30 +20,28 @@ from projects.models import Project
 from ..config_schema import (
     AgentConfigError,
     ResolvedAgent,
-    build_session_sandbox_dir,
     get_execution_config,
     get_project_default_agent_id,
     list_global_agents_public,
     list_project_agents,
     project_allows_workspace_dangerous_mode,
     resolve_global_agent,
-    resolve_global_probe_context,
     resolve_project_agent,
     validate_mcp_servers,
-    validate_model_name,
 )
 from ..events import fetch_events_after, publish_run_update
-from ..models import AgentRun, ChatMessage, ChatSession
+from ..models import AgentRun, AiMachineAccount, ChatMessage, ChatSession
 from ..providers import list_provider_metadata
 from ..runners import (
     CLIENT_AGENT_TARGET_PREFIX,
-    MODE_REMOTE_RUNNER,
     TransportError,
     get_transport,
     parse_client_agent_target,
-    resolve_runner_config,
 )
-from .relay_specs import find_dangerous_workspace_mode_reason, resolve_relay_spec
+from .errors import AgentRunError
+from .machine_accounts import run_account_check, run_account_list_models
+from .safety import find_dangerous_workspace_mode_reason
+from .scheduler import eligible_pool_agents, select_execution_target
 
 logger = logging.getLogger("django")
 
@@ -53,17 +51,6 @@ QUOTA_POOLS = ("user", "automation")
 LEGACY_AUTOMATION_SOURCES = frozenset({"pipeline", "autotest", "client_agent"})
 RUN_CLEANUP_SERVICE_PREFIX = "ai.run_cleanup."
 CONTEXT_PROVIDER_SERVICE_PREFIX = "ai.context_provider."
-
-
-class AgentRunError(Exception):
-    def __init__(self, message: str, *, code: str = "invalid", status: int = 400):
-        super().__init__(message)
-        self.message = message
-        self.code = code
-        self.status = status
-
-    def to_dict(self) -> dict[str, str]:
-        return {"error": self.message, "code": self.code}
 
 
 def _get_project(project_id: Any) -> Project:
@@ -95,19 +82,16 @@ def _title_from_prompt(prompt: str) -> str:
     return (title[:40] + "…") if len(title) > 40 else (title or "New Chat")
 
 
-def _execution_target_for_runner(runner: str) -> str:
-    clean = str(runner or "").strip()
-    return f"runner:{clean}" if clean else "runner"
-
-
 def _cancel_on_runner(run_id: int) -> None:
     try:
-        target = AgentRun.objects.filter(id=run_id).values_list("execution_target", flat=True).first() or "runner"
-        get_transport(get_execution_config(include_secrets=True), target).cancel(str(run_id))
+        target = AgentRun.objects.filter(id=run_id).values_list("execution_target", flat=True).first() or ""
+        if not target.startswith(CLIENT_AGENT_TARGET_PREFIX):
+            return
+        get_transport({}, target).cancel(str(run_id))
     except TransportError:
-        logger.warning("AI run %s cancel on runner failed", run_id, exc_info=True)
+        logger.warning("AI run %s cancel on agent failed", run_id, exc_info=True)
     except Exception:
-        logger.exception("AI run %s cancel on runner failed", run_id)
+        logger.exception("AI run %s cancel on agent failed", run_id)
 
 
 def cleanup_run_resources(caller_meta: dict[str, Any] | None, *, force: bool = False) -> None:
@@ -232,7 +216,14 @@ class AgentRegistryService:
     def default_agent_id(self, project_id: int) -> str:
         return get_project_default_agent_id(project_id)
 
-    def check_agent(self, user, agent_id: str, project_id: Any = None) -> dict[str, Any]:
+    def check_agent(
+        self,
+        user,
+        agent_id: str,
+        project_id: Any = None,
+        *,
+        client_agent_id: Any = None,
+    ) -> dict[str, Any]:
         try:
             if project_id in (None, ""):
                 try:
@@ -248,71 +239,25 @@ class AgentRegistryService:
             raise AgentRunError(str(exc), code="not_found", status=404)
         if agent.provider is None:
             return {"ok": False, "version": "", "error": agent.unavailable_reason}
-        execution = get_execution_config(include_secrets=True)
-        run_target = _execution_target_for_runner(agent.runner)
-        runner_meta: dict[str, Any] = {"key": agent.runner, "label": "默认直连", "vpn": False}
-        vpn_info: dict[str, Any] | None = None
-        is_global_check = project_id in (None, "")
-        if execution.get("mode") == MODE_REMOTE_RUNNER:
+        account = None
+        if client_agent_id not in (None, ""):
             try:
-                resolved_runner = resolve_runner_config(execution, run_target)
-                runner_meta = {
-                    "key": resolved_runner["key"],
-                    "label": resolved_runner["label"],
-                    "vpn": bool(resolved_runner.get("vpn")),
-                }
-            except TransportError as exc:
-                return {"ok": False, "version": "", "error": f"Runner 不可用：{exc}", "runner": runner_meta}
-            if runner_meta["vpn"]:
-                vpn_service = get_service("vpn.egress")
-                if vpn_service is not None:
-                    raw_status = vpn_service.status()
-                    if is_global_check:
-                        vpn_info = {
-                            "ready": bool(raw_status.get("enabled")) and bool(raw_status.get("ready")),
-                            "node": str(raw_status.get("node") or ""),
-                            "delay_ms": raw_status.get("delay_ms"),
-                            "error": str(raw_status.get("error") or ""),
-                        }
-                    else:
-                        ready = bool(raw_status.get("enabled")) and bool(raw_status.get("ready"))
-                        vpn_info = {
-                            "ready": ready,
-                            "error": "" if ready else "VPN 出口不可用，请联系管理员检查。",
-                        }
-        try:
-            argv = list(agent.provider.build_version_command(agent.executable))
-            result = get_transport(execution, run_target).check(
-                argv=argv,
-                home=agent.home_dir,
-                env=agent.env,
-                timeout_seconds=20,
-            )
-        except TransportError as exc:
-            payload: dict[str, Any] = {"ok": False, "version": "", "error": f"Runner 不可用：{exc}", "runner": runner_meta}
-            if vpn_info is not None:
-                payload["vpn"] = vpn_info
-            return payload
-        except Exception as exc:
-            logger.exception("AI agent check failed: %s", agent_id)
-            payload = {"ok": False, "version": "", "error": str(exc), "runner": runner_meta}
-            if vpn_info is not None:
-                payload["vpn"] = vpn_info
-            return payload
-        stdout = str(result.get("stdout") or "").strip()
-        response_data: dict[str, Any] = {
-            "ok": bool(result.get("ok")),
-            "version": stdout.splitlines()[0] if stdout else "",
-            "error": str(result.get("error") or result.get("stderr") or "").strip()[-2000:] if not result.get("ok") else "",
-            "runner": runner_meta,
-        }
-        if vpn_info is not None:
-            response_data["vpn"] = vpn_info
-        if is_global_check and response_data["ok"] and callable(getattr(agent.provider, "build_auth_status_command", None)):
-            from .auth_service import probe_agent_auth_status
-
-            response_data["auth_status"] = probe_agent_auth_status(agent, execution)
-        return response_data
+                resolved_id = int(client_agent_id)
+            except (TypeError, ValueError):
+                raise AgentRunError("无效的 client_agent_id。")
+            account = AiMachineAccount.objects.filter(
+                client_agent_id=resolved_id,
+                provider_key=agent.provider_key,
+            ).first()
+            if account is None:
+                return {"ok": False, "version": "", "error": f"构建机 #{resolved_id} 未配置厂商 {agent.provider_key} 的 AI 账号。"}
+        elif project_id not in (None, ""):
+            candidates = eligible_pool_agents(int(project_id), agent.provider_key)
+            if candidates:
+                account = candidates[0]
+        if account is None:
+            return {"ok": False, "version": "", "error": "请指定已配置该厂商账号的构建机（client_agent_id）。"}
+        return run_account_check(account, executable=agent.executable)
 
     def list_agent_models(
         self,
@@ -321,134 +266,50 @@ class AgentRegistryService:
         agent_id: str = "",
         project_id: Any = None,
         provider_key: str = "",
-        runner: str | None = None,
+        client_agent_id: Any = None,
         executable: str = "",
-        home_dir: str = "",
-        credentials: dict[str, Any] | None = None,
-        secret_env: dict[str, Any] | None = None,
-        env: dict[str, Any] | None = None,
-        options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        resolved_provider = str(provider_key or "").strip()
+        resolved_executable = str(executable or "").strip()
         try:
             if project_id in (None, ""):
                 try:
                     check_platform_permission(user, "platform.plugin_manage")
                 except PermissionDenied:
                     raise AgentRunError("获取全局 Agent 模型列表需要插件管理权限。", code="forbidden", status=403)
-                agent = resolve_global_probe_context(
-                    agent_id=agent_id,
-                    provider_key=provider_key,
-                    runner=runner,
-                    executable=executable,
-                    home_dir=home_dir,
-                    credentials=credentials,
-                    secret_env=secret_env,
-                    env=env,
-                    options=options,
-                )
+                if str(agent_id or "").strip():
+                    agent = resolve_global_agent(str(agent_id).strip())
+                    resolved_provider = resolved_provider or agent.provider_key
+                    resolved_executable = resolved_executable or agent.executable
             else:
                 project = _get_project(project_id)
                 if not can_chat(user, project):
                     raise AgentRunError("没有 agent.chat 权限。", code="forbidden", status=403)
-                agent = resolve_project_agent(project.id, agent_id, include_secrets=True)
+                agent = resolve_project_agent(project.id, agent_id)
+                resolved_provider = resolved_provider or agent.provider_key
+                resolved_executable = resolved_executable or agent.executable
         except AgentConfigError as exc:
             raise AgentRunError(str(exc), code="invalid", status=400)
 
-        if agent.provider is None:
-            return {"models": [], "source": "none", "error": agent.unavailable_reason}
-        if not agent.metadata.get("supports_model_override"):
-            return {"models": [], "source": "unsupported", "error": ""}
-
-        def clean_models(raw_items: Any) -> list[str]:
-            if not isinstance(raw_items, (list, tuple)):
-                return []
-            result: list[str] = []
-            seen: set[str] = set()
-            for item in raw_items:
-                try:
-                    name = validate_model_name(str(item or ""), "model")
-                except AgentConfigError:
-                    continue
-                if name and name not in seen:
-                    seen.add(name)
-                    result.append(name)
-            return result
-
-        errors: list[str] = []
-        execution = get_execution_config(include_secrets=True)
-        run_target = _execution_target_for_runner(agent.runner)
-        api_proxy_url: str | None = None
-        vpn_blocked_message = ""
-        if execution.get("mode") == MODE_REMOTE_RUNNER:
+        if not resolved_provider:
+            return {"models": [], "source": "none", "error": "缺少厂商标识 provider。"}
+        account = None
+        if client_agent_id not in (None, ""):
             try:
-                runner_cfg = resolve_runner_config(execution, run_target)
-            except TransportError as exc:
-                runner_cfg = None
-                errors.append(f"Runner 不可用：{exc}")
-            if runner_cfg and runner_cfg.get("vpn"):
-                vpn_service = get_service("vpn.egress")
-                if vpn_service is not None:
-                    api_proxy_url = vpn_service.proxy_url()
-                    if not api_proxy_url:
-                        vpn_blocked_message = "VPN 出口不可用，请在系统设置 → VPN 查看。"
-
-        list_via_api = getattr(agent.provider, "list_models", None)
-        if callable(list_via_api):
-            if vpn_blocked_message:
-                errors.append(vpn_blocked_message)
-            else:
-                try:
-                    api_request: dict[str, Any] = {
-                        "executable": agent.executable,
-                        "env": dict(agent.env),
-                        "options": dict(agent.options),
-                        "timeout_seconds": 15,
-                    }
-                    if api_proxy_url:
-                        api_request["proxy_url"] = api_proxy_url
-                    api_models = clean_models(list_via_api(api_request))
-                    if api_models:
-                        return {"models": api_models, "source": "api", "error": ""}
-                except Exception as exc:
-                    errors.append(str(exc))
-
-        build_list_cmd = getattr(agent.provider, "build_list_models_command", None)
-        parse_output = getattr(agent.provider, "parse_models_output", None)
-        if callable(build_list_cmd) and callable(parse_output):
-            try:
-                argv = build_list_cmd(agent.executable)
-            except Exception as exc:
-                argv = None
-                errors.append(f"构造模型查询命令失败：{exc}")
-            if argv:
-                try:
-                    check_res = get_transport(execution, run_target).check(
-                        argv=list(argv),
-                        home=agent.home_dir,
-                        env=agent.env,
-                        timeout_seconds=15,
-                    )
-                    if check_res.get("ok"):
-                        models = clean_models(
-                            parse_output(str(check_res.get("stdout") or ""), str(check_res.get("stderr") or ""))
-                        )
-                        if models:
-                            return {"models": models, "source": "cli", "error": ""}
-                        errors.append("CLI 未返回可用模型列表")
-                    else:
-                        detail = str(check_res.get("error") or check_res.get("stderr") or "").strip()
-                        errors.append(detail[-500:] if detail else "CLI 查询模型列表失败")
-                except TransportError as exc:
-                    errors.append(f"Runner 不可用：{exc}")
-                except Exception as exc:
-                    logger.exception("AI provider %s CLI list models failed", agent.provider_key)
-                    errors.append(f"CLI 查询模型异常：{exc}")
-
-        return {
-            "models": [],
-            "source": "none",
-            "error": "；".join(item for item in errors if item) or "未能从 AI 插件获取到模型列表，请检查凭证或 Runner 状态。",
-        }
+                resolved_id = int(client_agent_id)
+            except (TypeError, ValueError):
+                raise AgentRunError("无效的 client_agent_id。")
+            account = AiMachineAccount.objects.filter(
+                client_agent_id=resolved_id,
+                provider_key=resolved_provider,
+            ).first()
+        elif project_id not in (None, ""):
+            candidates = eligible_pool_agents(int(project_id), resolved_provider)
+            if candidates:
+                account = candidates[0]
+        if account is None:
+            return {"models": [], "source": "none", "error": "请指定已配置该厂商账号的构建机（client_agent_id）。"}
+        return run_account_list_models(account, executable=resolved_executable)
 
 
 class AgentRuntimeService:
@@ -484,7 +345,6 @@ class AgentRuntimeService:
         user_message_metadata: dict[str, Any] | None = None,
         defer_cleanup: bool = False,
         execution_target: str = "",
-        relay_virtual_key: str = "",
     ) -> tuple[AgentRun, ChatSession]:
         clean_source = str(source or "web").strip()
         if not SOURCE_PATTERN.match(clean_source):
@@ -559,48 +419,29 @@ class AgentRuntimeService:
                 if not agent.available:
                     raise AgentRunError(agent.unavailable_reason, code="provider_unavailable", status=503)
                 explicit_target = str(execution_target or "").strip() if trusted_internal else ""
-                is_client_agent_target = explicit_target.startswith(CLIENT_AGENT_TARGET_PREFIX)
-                if explicit_target and not is_client_agent_target:
-                    raise AgentRunError(f"不支持的执行目标：{explicit_target}")
-                if is_client_agent_target:
+                workspace_target: dict[str, Any] | None = None
+                if explicit_target:
+                    if not explicit_target.startswith(CLIENT_AGENT_TARGET_PREFIX):
+                        raise AgentRunError(f"不支持的执行目标：{explicit_target}")
                     try:
-                        parse_client_agent_target(explicit_target)
+                        parsed_agent_id, parsed_workspace_name = parse_client_agent_target(explicit_target)
                     except TransportError as exc:
                         raise AgentRunError(str(exc)) from exc
-                    run_target = explicit_target
-                    try:
-                        secret_agent = resolve_project_agent(project.id, session.agent_id, include_secrets=True)
-                        resolve_relay_spec(secret_agent)
-                    except (AgentConfigError, ValueError) as exc:
-                        raise AgentRunError(str(exc), code="relay_unsupported", status=400) from exc
-                    runner_key = str(agent.runner or "").strip()
-                    if runner_key:
-                        runners_map = execution.get("runners") if isinstance(execution.get("runners"), dict) else {}
-                        runner_entry = runners_map.get(runner_key) if isinstance(runners_map.get(runner_key), dict) else None
-                        needs_vpn = bool(runner_entry.get("vpn")) if runner_entry is not None else (runner_key == "vpn")
-                        if needs_vpn:
-                            vpn_service = get_service("vpn.egress")
-                            if vpn_service is not None and not vpn_service.is_ready():
-                                raise AgentRunError(
-                                    "VPN 出口不可用，请在系统设置 → VPN 查看。",
-                                    code="vpn_unavailable",
-                                    status=503,
-                                )
-                else:
-                    run_target = _execution_target_for_runner(agent.runner)
-                    if execution.get("mode") == MODE_REMOTE_RUNNER:
-                        try:
-                            runner_cfg = resolve_runner_config(execution, run_target)
-                        except TransportError as exc:
-                            raise AgentRunError(f"Runner 不可用：{exc}", code="runner_unavailable", status=503)
-                        if runner_cfg.get("vpn"):
-                            vpn_service = get_service("vpn.egress")
-                            if vpn_service is not None and not vpn_service.is_ready():
-                                raise AgentRunError(
-                                    "VPN 出口不可用，请在系统设置 → VPN 查看。",
-                                    code="vpn_unavailable",
-                                    status=503,
-                                )
+                    workspace_target = {"agent_id": parsed_agent_id, "workspace_name": parsed_workspace_name}
+
+                run_target, machine_account = select_execution_target(
+                    project_id=project.id,
+                    provider_key=agent.provider_key,
+                    session=session,
+                    workspace_target=workspace_target,
+                )
+
+                if session.client_agent_id and session.client_agent_id != machine_account.client_agent_id:
+                    raise AgentRunError(
+                        "当前会话已绑定固定执行目标，多轮对话期间不允许切换执行目标。",
+                        code="execution_target_switch_forbidden",
+                        status=400,
+                    )
 
                 if session_id:
                     previous_target = (
@@ -610,13 +451,11 @@ class AgentRuntimeService:
                         .first()
                     )
                     if previous_target and previous_target != run_target:
-                        prev_is_client = previous_target.startswith(CLIENT_AGENT_TARGET_PREFIX)
-                        if prev_is_client != is_client_agent_target or (prev_is_client and previous_target != run_target):
-                            raise AgentRunError(
-                                "当前会话已绑定固定执行目标，多轮对话期间不允许切换执行目标。",
-                                code="execution_target_switch_forbidden",
-                                status=400,
-                            )
+                        raise AgentRunError(
+                            "当前会话已绑定固定执行目标，多轮对话期间不允许切换执行目标。",
+                            code="execution_target_switch_forbidden",
+                            status=400,
+                        )
 
                 try:
                     resolved_model = agent.resolve_model(model or session.model or "")
@@ -628,7 +467,7 @@ class AgentRuntimeService:
                 except AgentConfigError as exc:
                     raise AgentRunError(str(exc))
 
-                if is_client_agent_target:
+                if not (trusted_internal and clean_source == "autotest"):
                     dangerous_reason = find_dangerous_workspace_mode_reason(
                         agent.metadata,
                         execution_mode=execution_mode,
@@ -636,7 +475,7 @@ class AgentRuntimeService:
                     )
                     if dangerous_reason and not project_allows_workspace_dangerous_mode(project.id):
                         raise AgentRunError(
-                            f"当前项目未开启「允许在构建机上使用高权限模式」，禁止在客户端工作区使用高权限选项（{dangerous_reason}）。请改用 read_only / workspace_edit，或在项目设置 → AI 配置中开启。",
+                            f"当前项目未开启「允许在构建机上使用高权限模式」，禁止使用高权限选项（{dangerous_reason}）。请改用 read_only / workspace_edit，或在项目设置 → AI 配置中开启。",
                             code="workspace_dangerous_mode_forbidden",
                             status=403,
                         )
@@ -661,7 +500,7 @@ class AgentRuntimeService:
                         status=429,
                     )
 
-                self._lock_session_environment(session, agent, resolved_model)
+                self._lock_session_environment(session, agent, resolved_model, machine_account.client_agent_id)
                 if parsed_attachments is not None:
                     session.context_attachments = dict(parsed_attachments)
                     kb_config = parsed_attachments.get("knowledge")
@@ -737,6 +576,8 @@ class AgentRuntimeService:
                 all_cleanup = normalized_cleanup_handlers + prepared_cleanup_handlers
                 if all_cleanup:
                     clean_caller_meta["_cleanup_handlers"] = all_cleanup
+                if trusted_internal:
+                    clean_caller_meta["_trusted_internal"] = True
                 if trusted_internal and defer_cleanup:
                     clean_caller_meta["_defer_cleanup"] = True
 
@@ -754,9 +595,6 @@ class AgentRuntimeService:
                 runtime_secrets_payload: dict[str, Any] = {}
                 if normalized_mcp_servers:
                     runtime_secrets_payload["mcp_servers"] = normalized_mcp_servers
-                clean_relay_key = str(relay_virtual_key or "").strip() if trusted_internal else ""
-                if clean_relay_key:
-                    runtime_secrets_payload["relay_virtual_key"] = clean_relay_key
                 runtime_secrets_encrypted = (
                     encrypt_secret(json.dumps(runtime_secrets_payload, ensure_ascii=False))
                     if runtime_secrets_payload
@@ -835,6 +673,8 @@ class AgentRuntimeService:
             session = native_queryset.order_by("-id").first()
             if session is None:
                 raise AgentRunError("找不到属于你的该原生会话。", code="not_found", status=404)
+            if session.is_legacy:
+                raise AgentRunError("这是旧版会话，只能查看，请新建会话。")
             return session
 
         if external_session_key:
@@ -842,6 +682,8 @@ class AgentRuntimeService:
             if session is not None:
                 if source == "web" and session.source != "web":
                     raise AgentRunError("会话不存在。", code="not_found", status=404)
+                if session.is_legacy:
+                    raise AgentRunError("这是旧版会话，只能查看，请新建会话。")
                 return session
             try:
                 with transaction.atomic():
@@ -861,13 +703,16 @@ class AgentRuntimeService:
         return ChatSession.objects.create(user=user, project_id=project.id, agent_id=agent_id, source=source)
 
     @staticmethod
-    def _lock_session_environment(session: ChatSession, agent: ResolvedAgent, model: str) -> None:
+    def _lock_session_environment(
+        session: ChatSession,
+        agent: ResolvedAgent,
+        model: str,
+        client_agent_id: int,
+    ) -> None:
         if not session.provider:
             session.provider = agent.provider_key
-        if not session.working_dir:
-            session.working_dir = build_session_sandbox_dir(session.project_id or 0, session.id)
-        if not session.home_dir:
-            session.home_dir = agent.home_dir
+        if not session.client_agent_id:
+            session.client_agent_id = int(client_agent_id)
         session.model = model
 
     # ------------------------------------------------------------------ read

@@ -1,12 +1,13 @@
 # AI Agent 外部调用接口
 
-底座插件 `ai`（2.0.0）把各平台 CLI Agent（Claude Code、Codex、Gemini 等，由厂商插件提供）封装成统一接口。
-字段与事件的完整定义见 [docs/RUNTIME_CONTRACT.md](docs/RUNTIME_CONTRACT.md)。
+底座插件 `ai`（3.0.0）将各平台 CLI Agent（Claude Code、Codex、Gemini 等，由厂商插件提供）通过 **TaskNexus Agent**（构建机）封装为统一接口。所有 CLI 均在构建机本地直连厂商（或走构建机本机 `vpn.mihomo` 代理），平台不再提供服务端 Runner 或中转网关。
+完整契约见 [docs/RUNTIME_CONTRACT.md](docs/RUNTIME_CONTRACT.md)。
 
-## 鉴权与权限
+## 鉴权与前置条件
 
 - 外部接口只接受个人访问令牌（PAT）：`Authorization: Bearer <PAT>`。用 JWT 调用返回 401。
 - 每次调用都必须带 `project_id`。发起运行需要项目权限 `agent.run`（默认 DEVELOPER）。
+- 目标项目必须在「项目设置 → AI 配置」中配置至少一台可用的 **AI 执行 Agent 池**（`execution_agent_ids`）构建机；该构建机需在线、开启 `ai` 功能、已同步对应厂商模块 `ai.<provider>`，并在「平台设置 → AI Agent → 构建机账号」中配置好该厂商账号（若选择 `vpn` 出口，还需本机 `vpn.mihomo` 健康）。
 - 只能读取和操作自己发起的会话与运行。
 
 ## 快速开始
@@ -35,7 +36,7 @@ curl "$TASKNEXUS/api/public/ai/runs/<run_id>/" -H "Authorization: Bearer $PAT"
 curl -X POST "$TASKNEXUS/api/public/ai/runs/<run_id>/cancel/" -H "Authorization: Bearer $PAT"
 ```
 
-## 续聊
+## 续聊与构建机绑定
 
 三选一，不传则新建会话：
 
@@ -45,8 +46,8 @@ curl -X POST "$TASKNEXUS/api/public/ai/runs/<run_id>/cancel/" -H "Authorization:
 | `external_session_key` | 调用方自己的键（如工单号）；同一用户、项目、Agent 下相同的键复用同一会话 |
 | `native_session_id` | CLI 原生会话 ID；只能续接属于自己的会话 |
 
-续聊只使用各 CLI 的原生续聊能力，不拼接历史。会话首轮之后自动锁定 Runner 内部隔离沙箱目录与 HOME。
-Agent 不支持原生续聊时（`supports_native_session=false`），每次运行都是新上下文。
+续聊只使用各 CLI 的原生续聊能力，不拼接历史。首轮运行会自动从项目 AI 执行 Agent 池中选取负载最低的构建机，并将 `client_agent_id` 固定写入会话；后续轮次始终路由回该构建机的独立沙箱目录 `ai-sandbox/s_<session_id>`。若绑定的构建机离线，续聊返回 `503 agent_offline`。
+升级自 2.x 服务端 Runner 的旧会话会被自动标记为 `legacy=true`，仅支持只读查看，请新建会话。
 
 ## 调用方运行期参数
 
@@ -55,7 +56,7 @@ Agent 不支持原生续聊时（`supports_native_session=false`），每次运�
 | 字段 | 说明 |
 | :-- | :-- |
 | `model` | 覆盖 Agent 默认模型（受 `available_models` 白名单约束） |
-| `execution_mode` | 跨厂商权限预设：`default` / `read_only` / `workspace_edit` / `auto` |
+| `execution_mode` | 跨厂商权限预设：`default` / `read_only` / `workspace_edit` / `auto`（使用 `auto` 需项目开启 `allow_workspace_dangerous_mode`） |
 | `reasoning_effort` | 跨厂商推理强度预设：`default` / `low` / `medium` / `high` / `max`（不支持的厂商自动忽略） |
 | `options` | 厂商原生运行期选项对象（仅允许 `scope="runtime"` 选项，优先级高于预设与默认值） |
 | `timeout_seconds` | 单次运行超时（秒），上限受全局 `max_timeout_seconds` 约束 |
@@ -92,13 +93,20 @@ data: {"seq": 5, "type": "delta", "payload": {"text": "..."}}
 
 | HTTP | code | 含义 |
 | :-- | :-- | :-- |
-| 400 | `invalid` | 参数错误 |
+| 400 | `invalid` | 参数错误或旧版只读会话 |
+| 400 | `account_missing` | 目标构建机未配置对应厂商的 AI 账号 |
+| 400 | `execution_target_switch_forbidden` | 多轮对话期间尝试切换执行目标或构建机 |
 | 401 | `unauthenticated` | 未带 PAT 或 PAT 无效 |
 | 403 | `forbidden` | 没有 `agent.run` 权限 |
+| 403 | `workspace_dangerous_mode_forbidden` | 项目未开启高权限模式开关，拒绝使用 `auto` 或危险选项 |
 | 404 | `not_found` | 项目、会话或运行不存在 |
 | 409 | `session_busy` | 该会话已有进行中的运行 |
-| 429 | `concurrency_limit` | 全局（默认 4）或个人（默认 2）并发已满 |
+| 429 | `concurrency_limit` | 全局、个人、自动化池或构建机账号并发已满 |
 | 503 | `provider_unavailable` | Agent 停用或厂商插件未启用 |
+| 503 | `no_execution_agent` | 项目 AI 执行 Agent 池中没有可用的在线构建机 |
+| 503 | `agent_offline` | 会话绑定或工作区所在的构建机离线 |
+| 503 | `module_not_ready` | 构建机尚未安装或未就绪对应 `ai.<provider>` 模块 |
+| 503 | `vpn_unavailable` | 账号配置为 `vpn` 出口，但构建机本机 VPN 不可用 |
 
 ## 插件服务调用
 
@@ -115,10 +123,10 @@ for event in runtime.iter_events(user=user, run_id=run.id):
 agents = get_service("ai.agents").list_agents(user, project.id)
 ```
 
-## 部署
+## 3.0.0 升级与部署说明
 
-1. 升级前备份：`pg_dump -t projects_projectpluginconfig`。2.0.0 会删除 1.x 的模型组、MCP 配置和加密的旧 API Key，不可恢复。
-2. 部署 Runner：见 [runner/README.md](runner/README.md)。Runner 只在独立网络 `ai_runner` 上，仅 `celery_execute`、`backend`、`websocket` 三个服务加入该网络访问 Runner。
-3. 安装厂商插件（`ai_claude`、`ai_codex`、`ai_gemini` 等），在平台设置的 AI Agent 页填写 Runner 地址与 Token、添加 Agent，并点「检测可用性」。
-4. MCP：在各 CLI 自己的配置里设置，位于该 Agent 的 `home_dir`（如 `~/.claude.json`、`~/.codex/config.toml`、`~/.gemini/settings.json`）。
-5. 长连接接口挂在 `/api/stream/` 下，需要宿主 nginx 把该前缀转发到 ASGI 服务（宿主 2.7.0 已内置）。
+1. **破坏性升级**：3.0.0 移除了服务端 Runner、AI 中转网关（`AiVirtualKey` / `AiGatewayUsageLog`）以及全局/项目级 API Key。升级前请按需备份数据库，执行迁移后 2.x Runner 会话将变为只读 `legacy=true`。
+2. **注册构建机**：在宿主配置 `TASKNEXUS_AGENT_SIGNING_KEY` 并执行迁移，使用注册令牌将 TaskNexus Agent（≥ 0.3.0）重新注册到平台，为需要执行 AI 的构建机开启 `ai` 功能。
+3. **同步模块制品**：在「平台设置 → Agent 模块仓库」离线上传或通过 `agent_modules` 队列自动镜像 `runtime.node` 与各厂商 `ai.<provider>` 制品，在 AI 插件全局配置设置 `node_version` 并在各厂商插件（≥ 2.0.0）设置 `cli_version`。
+4. **配置账号与执行池**：在「平台设置 → AI Agent → 构建机账号」为每台构建机配置对应厂商的 API Key 或发起远程 PTY 登录；在「项目设置 → AI 配置」选择 `execution_agent_ids`。
+5. **长连接转发**：`/api/stream/` 前缀仍需宿主 nginx 转发到 ASGI 服务；若需在流水线节点挂载平台 MCP，请先在平台设置中配置对外 `site_url`。

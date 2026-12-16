@@ -362,15 +362,8 @@ export function AiAgentRunNodePanel({
           <div className="flex flex-col gap-0.5">
             <span className="text-text-primary system-sm-medium">在客户端工作区本地运行 CLI</span>
             <span className="text-text-tertiary system-xs-regular">
-              直接在当前 client-agent 工作区目录运行本地官方 CLI 检索源码，模型流量自动经后端 AI 中转站转发
+              直接在当前 TaskNexus Agent 工作区目录运行本地官方 CLI，使用该构建机配置的厂商账号直连或经本机 VPN 访问
             </span>
-            {(asBool(inputs.run_in_workspace, false) || asBool(inputs.enable_workspace_mcp, false)) &&
-              selectedAgent &&
-              selectedAgent.relay_supported === false && (
-                <span className="text-text-warning system-xs-regular">
-                  当前所选 Agent 未配置服务端 API Key 或自定义 Base URL，不支持经中转站转发。
-                </span>
-              )}
           </div>
           <Switch
             checked={

@@ -8,6 +8,8 @@ class ChatSession(models.Model):
     project_id = models.IntegerField(null=True, blank=True)
     agent_id = models.CharField(max_length=64, blank=True, default="")
     provider = models.CharField(max_length=64, blank=True, default="")
+    client_agent_id = models.IntegerField(null=True, blank=True, db_index=True)
+    legacy = models.BooleanField(default=False)
     model = models.CharField(max_length=255, blank=True, null=True)
     native_session_id = models.CharField(max_length=255, blank=True, default="")
     working_dir = models.CharField(max_length=1024, blank=True, default="")
@@ -34,7 +36,7 @@ class ChatSession(models.Model):
 
     @property
     def is_legacy(self) -> bool:
-        return not self.agent_id
+        return bool(self.legacy or not self.agent_id)
 
     def __str__(self):
         return f"{self.user.username} - {self.title}"
@@ -113,7 +115,7 @@ class AgentRun(models.Model):
     )
     heartbeat_at = models.DateTimeField(null=True, blank=True)
     caller_meta = models.JSONField(default=dict, blank=True)
-    execution_target = models.CharField(max_length=128, default="runner")
+    execution_target = models.CharField(max_length=128, blank=True, default="")
     runtime_secrets_encrypted = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     started_at = models.DateTimeField(null=True, blank=True)
@@ -274,108 +276,48 @@ class PipelineNodeSession(models.Model):
         return f"pipeline session {self.session_id} ({self.state})"
 
 
-class AiVirtualKey(models.Model):
-    KEY_TYPE_EPHEMERAL = "ephemeral"
-    KEY_TYPE_USER = "user"
-    KEY_TYPE_CHOICES = [
-        (KEY_TYPE_EPHEMERAL, "临时租约"),
-        (KEY_TYPE_USER, "项目密钥"),
+class AiMachineAccount(models.Model):
+    EGRESS_DIRECT = "direct"
+    EGRESS_VPN = "vpn"
+    EGRESS_CHOICES = [
+        (EGRESS_DIRECT, "直连"),
+        (EGRESS_VPN, "本机 VPN"),
     ]
 
-    name = models.CharField(max_length=128)
-    key_prefix = models.CharField(max_length=24, db_index=True)
-    key_hash = models.CharField(max_length=64, unique=True)
-    key_type = models.CharField(
-        max_length=20,
-        choices=KEY_TYPE_CHOICES,
-        default=KEY_TYPE_USER,
-        db_index=True,
-    )
-    project_id = models.IntegerField(db_index=True)
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="ai_virtual_keys")
-    agent_id = models.CharField(max_length=64, blank=True, default="")
-    allowed_models = models.JSONField(default=list, blank=True)
-    rpm_limit = models.IntegerField(default=60)
-    max_total_tokens = models.BigIntegerField(null=True, blank=True)
-    used_total_tokens = models.BigIntegerField(default=0)
-    expires_at = models.DateTimeField(null=True, blank=True)
-    revoked_at = models.DateTimeField(null=True, blank=True)
-    last_used_at = models.DateTimeField(null=True, blank=True)
-    metadata = models.JSONField(default=dict, blank=True)
+    STATUS_UNKNOWN = "unknown"
+    STATUS_READY = "ready"
+    STATUS_ERROR = "error"
+    STATUS_CHOICES = [
+        (STATUS_UNKNOWN, "未检测"),
+        (STATUS_READY, "就绪"),
+        (STATUS_ERROR, "异常"),
+    ]
+
+    client_agent_id = models.IntegerField(db_index=True)
+    provider_key = models.CharField(max_length=64, db_index=True)
+    auth_mode = models.CharField(max_length=32, default="api_key")
+    credentials = models.JSONField(default=dict, blank=True)
+    secret_env_encrypted = models.TextField(blank=True, default="")
+    max_concurrency = models.IntegerField(default=2)
+    egress = models.CharField(max_length=16, choices=EGRESS_CHOICES, default=EGRESS_DIRECT)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_UNKNOWN)
+    cli_version = models.CharField(max_length=128, blank=True, default="")
+    checked_at = models.DateTimeField(null=True, blank=True)
+    error = models.TextField(blank=True, default="")
+    available_models = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         app_label = "chat"
-        db_table = "chat_aivirtualkey"
-        ordering = ["-created_at", "-id"]
-        indexes = [
-            models.Index(
-                fields=["project_id", "key_type", "revoked_at"],
-                name="chat_aivk_proj_type_rev",
+        db_table = "chat_aimachineaccount"
+        ordering = ["client_agent_id", "provider_key"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["client_agent_id", "provider_key"],
+                name="chat_aimachineaccount_agent_provider_unique",
             ),
         ]
 
     def __str__(self):
-        return f"{self.name} ({self.key_prefix})"
-
-
-class AiGatewayUsageLog(models.Model):
-    AUTH_SOURCE_VIRTUAL_KEY = "virtual_key"
-    AUTH_SOURCE_PAT = "pat"
-    AUTH_SOURCE_CHOICES = [
-        (AUTH_SOURCE_VIRTUAL_KEY, "Virtual Key"),
-        (AUTH_SOURCE_PAT, "PAT"),
-    ]
-
-    virtual_key = models.ForeignKey(
-        AiVirtualKey,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="usage_logs",
-    )
-    auth_source = models.CharField(
-        max_length=20,
-        choices=AUTH_SOURCE_CHOICES,
-        default=AUTH_SOURCE_VIRTUAL_KEY,
-    )
-    project_id = models.IntegerField(db_index=True)
-    user = models.ForeignKey(
-        User,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="ai_gateway_usage_logs",
-    )
-    agent_id = models.CharField(max_length=64, db_index=True)
-    provider = models.CharField(max_length=64, blank=True, default="")
-    model = models.CharField(max_length=255, blank=True, default="")
-    endpoint_path = models.CharField(max_length=255, blank=True, default="")
-    status_code = models.IntegerField(default=200)
-    input_tokens = models.BigIntegerField(default=0)
-    output_tokens = models.BigIntegerField(default=0)
-    cache_read_tokens = models.BigIntegerField(default=0)
-    total_tokens = models.BigIntegerField(default=0)
-    latency_ms = models.IntegerField(default=0)
-    is_stream = models.BooleanField(default=False)
-    error_message = models.TextField(blank=True, default="")
-    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
-
-    class Meta:
-        app_label = "chat"
-        db_table = "chat_aigatewayusagelog"
-        ordering = ["-created_at", "-id"]
-        indexes = [
-            models.Index(
-                fields=["project_id", "created_at"],
-                name="chat_aigw_proj_created",
-            ),
-            models.Index(
-                fields=["project_id", "agent_id", "created_at"],
-                name="chat_aigw_proj_agent_at",
-            ),
-        ]
-
-    def __str__(self):
-        return f"gateway usage {self.project_id}/{self.agent_id} ({self.status_code})"
+        return f"agent {self.client_agent_id} / {self.provider_key} ({self.auth_mode})"

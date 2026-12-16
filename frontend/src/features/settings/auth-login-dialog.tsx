@@ -23,23 +23,29 @@ import {
   type ProviderAuthFlow,
   type ProviderMeta,
 } from '@/service/ai'
-import type { GlobalAgentConfig } from './config'
 
 function isSafeHttpsUrl(value: string) {
   return /^https:\/\/[^\s<>]+$/.test(value.trim())
 }
 
+export type AuthLoginTarget = {
+  clientAgentId: number
+  clientAgentName: string
+  providerKey: string
+  label: string
+}
+
 export type AuthLoginDialogProps = {
   open: boolean
-  agent: GlobalAgentConfig | null
+  target: AuthLoginTarget | null
   provider: ProviderMeta | undefined
   onOpenChange: (open: boolean) => void
-  onCompleted: (agentId: string, authStatus?: AgentAuthStatusResult) => void
+  onCompleted: (authStatus?: AgentAuthStatusResult) => void
 }
 
 export function AuthLoginDialog({
   open,
-  agent,
+  target,
   provider,
   onOpenChange,
   onCompleted,
@@ -69,7 +75,7 @@ export function AuthLoginDialog({
   const offsetRef = useRef(0)
   const sessionIdRef = useRef<string | null>(null)
   const statusRef = useRef<AuthLoginSessionStatus | 'idle'>('idle')
-  const terminalRef = useRef<HTMLPreElement | null>(null)
+  const terminalRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     statusRef.current = status
@@ -94,7 +100,7 @@ export function AuthLoginDialog({
   }, [loginMeta?.flow])
 
   const startMutation = useMutation({
-    mutationFn: (payload: { agent_id: string; login_options: Record<string, string> }) =>
+    mutationFn: (payload: { client_agent_id: number; provider: string; login_options: Record<string, string> }) =>
       aiApi.startAgentAuthLogin(payload),
     onSuccess: (started) => {
       setSession(started)
@@ -124,7 +130,7 @@ export function AuthLoginDialog({
   }, [])
 
   useEffect(() => {
-    if (!open || !agent) return
+    if (!open || !target) return
     resetSessionState()
     const defaults: Record<string, string> = {}
     for (const option of loginOptionsDefs) {
@@ -133,12 +139,16 @@ export function AuthLoginDialog({
     setLoginOptions(defaults)
     setTerminalExpanded(false)
     if (!hasPreOptions) {
-      startMutation.mutate({ agent_id: agent.id, login_options: {} })
+      startMutation.mutate({
+        client_agent_id: target.clientAgentId,
+        provider: target.providerKey,
+        login_options: {},
+      })
     }
     return () => {
       cancelActiveSession()
     }
-  }, [open, agent?.id])
+  }, [open, target?.clientAgentId, target?.providerKey])
 
   useEffect(() => {
     if (!open || !session || status !== 'running') return
@@ -197,17 +207,21 @@ export function AuthLoginDialog({
   const handleOpenChange = (nextOpen: boolean) => {
     if (!nextOpen) {
       cancelActiveSession()
-      if (status === 'succeeded' && agent) {
-        onCompleted(agent.id, completedStatus)
+      if (status === 'succeeded') {
+        onCompleted(completedStatus)
       }
     }
     onOpenChange(nextOpen)
   }
 
   const handleStart = () => {
-    if (!agent) return
+    if (!target) return
     resetSessionState()
-    startMutation.mutate({ agent_id: agent.id, login_options: loginOptions })
+    startMutation.mutate({
+      client_agent_id: target.clientAgentId,
+      provider: target.providerKey,
+      login_options: loginOptions,
+    })
   }
 
   const submitAuthCode = () => {
@@ -237,7 +251,7 @@ export function AuthLoginDialog({
         <Button
           variant="primary"
           onClick={() => {
-            if (agent) onCompleted(agent.id, completedStatus)
+            onCompleted(completedStatus)
             onOpenChange(false)
           }}
         >
@@ -292,7 +306,7 @@ export function AuthLoginDialog({
           <span>{loginMeta?.label || t('authLogin.title')}</span>
         </div>
       }
-      description={agent ? t('authLogin.subtitle', { name: agent.name || agent.id }) : undefined}
+      description={target ? t('authLogin.subtitle', { name: target.label }) : undefined}
       footer={footer}
     >
       <div className="flex flex-col gap-4">
@@ -325,18 +339,20 @@ export function AuthLoginDialog({
           })}
         </div>
 
-        {session && (
+        {(target || session) && (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg bg-background-section px-3 py-2 text-text-tertiary system-xs-regular">
-            <span className="inline-flex items-center gap-1.5">
-              <span>{t('authLogin.runnerLabel')}:</span>
-              <Badge tone={session.runner.vpn ? 'blue' : 'gray'}>
-                {session.runner.label || session.runner.key || t('agent.runnerDirect')}
-              </Badge>
-            </span>
-            <span className="inline-flex items-center gap-1.5 truncate">
-              <span>{t('authLogin.homeLabel')}:</span>
-              <span className="truncate text-text-secondary">{session.home_dir}</span>
-            </span>
+            {target && (
+              <span className="inline-flex items-center gap-1.5">
+                <span>{t('authLogin.machineLabel')}:</span>
+                <Badge tone="gray">{target.clientAgentName}</Badge>
+              </span>
+            )}
+            {session && (
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <span>{t('authLogin.homeLabel')}:</span>
+                <span className="truncate text-text-secondary">{session.home_dir}</span>
+              </span>
+            )}
           </div>
         )}
 
@@ -516,12 +532,12 @@ export function AuthLoginDialog({
             </button>
             {terminalExpanded && (
               <div className="flex flex-col gap-2">
-                <pre
+                <div
                   ref={terminalRef}
-                  className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-background-section-burn p-3 text-text-secondary code-xs-regular"
+                  className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-background-section-burn p-3 text-text-secondary system-xs-regular"
                 >
                   {terminalOutput || t('authLogin.terminalEmpty')}
-                </pre>
+                </div>
                 {status === 'running' && (
                   <div className="flex items-center gap-2">
                     <Input

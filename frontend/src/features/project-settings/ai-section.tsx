@@ -26,19 +26,16 @@ import { agentIconClass } from '@/lib/provider-icons'
 import { aiApi, aiKeys, providerMap, useProviders, type ProviderMeta } from '@/service/ai'
 import { chatKeys, type AgentInfo } from '@/service/chat'
 import {
-  credentialFieldsProblem,
   emptyOverride,
   normalizeProjectConfig,
   optionValue,
   projectConfigHints,
-  providerCredentialFields,
   serializeProjectConfig,
   splitOptionFields,
   type AgentOverride,
   type AiProjectConfig,
 } from '@/features/settings/config'
-import { CredentialFieldsEditor, NumberInput, OptionField } from '@/features/settings/form-controls'
-import { GatewayKeysSection } from './gateway-keys-section'
+import { NumberInput, OptionField } from '@/features/settings/form-controls'
 import { PatExamples } from './pat-examples'
 
 const PLUGIN_ID = 'ai'
@@ -48,9 +45,7 @@ function hasOverride(override: AgentOverride | undefined) {
     override &&
       (override.default_model.trim() ||
         override.timeout_seconds > 0 ||
-        Object.keys(override.default_options ?? {}).length > 0 ||
-        Object.values(override.credentials).some((value) => value.trim().length > 0) ||
-        Object.keys(override.secret_env).length > 0),
+        Object.keys(override.default_options ?? {}).length > 0),
   )
 }
 
@@ -58,7 +53,6 @@ function OverrideCard({
   agent,
   provider,
   override,
-  savedSecretKeys,
   projectId,
   maxTimeout,
   onChange,
@@ -66,7 +60,6 @@ function OverrideCard({
   agent: AgentInfo
   provider: ProviderMeta | undefined
   override: AgentOverride
-  savedSecretKeys: string[]
   projectId: string
   maxTimeout: number
   onChange: (next: AgentOverride) => void
@@ -79,7 +72,7 @@ function OverrideCard({
   const dynamicModelsQuery = useQuery({
     queryKey: aiKeys.models(agent.id, projectId),
     queryFn: () => aiApi.listAgentModels({ agent_id: agent.id, project_id: projectId }),
-    enabled: open && supportsModelOverride && configuredModels.length === 0,
+    enabled: false,
     staleTime: 5 * 60_000,
   })
   const discoveredModels = dynamicModelsQuery.data?.models ?? []
@@ -97,16 +90,10 @@ function OverrideCard({
         ? errorMessage(dynamicModelsQuery.error)
         : dynamicModelsQuery.data?.error || ''
       : ''
-  const fields = providerCredentialFields(provider)
   const { runtimeFields } = splitOptionFields(provider)
-  const credentialsInvalid = Boolean(
-    credentialFieldsProblem(fields, override.credentials, override.secret_env, savedSecretKeys, {
-      requireSecretForUrl: true,
-    }),
-  )
   const update = (patch: Partial<AgentOverride>) => onChange({ ...override, ...patch })
   const overridden = hasOverride(override)
-  const invalid = timeoutTooLong || modelInvalid || credentialsInvalid
+  const invalid = timeoutTooLong || modelInvalid
 
   return (
     <div
@@ -227,30 +214,6 @@ function OverrideCard({
               </div>
             </div>
           )}
-          <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
-            <div className="flex flex-col gap-0.5">
-              <span className="text-text-tertiary system-xs-medium-uppercase">
-                {t('project.credentials')}
-              </span>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('project.credentialsHint')}
-              </span>
-            </div>
-            {provider ? (
-              <CredentialFieldsEditor
-                fields={fields}
-                credentials={override.credentials}
-                secretEnv={override.secret_env}
-                savedSecretKeys={savedSecretKeys}
-                requireSecretForUrl
-                onChange={({ credentials, secret_env }) => update({ credentials, secret_env })}
-              />
-            ) : (
-              <span className="text-text-destructive system-xs-regular">
-                {t('agent.providerDisabledDescription', { provider: agent.provider })}
-              </span>
-            )}
-          </div>
           {overridden && (
             <IconButton
               icon="icon-[ri--arrow-go-back-line]"
@@ -273,7 +236,6 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
     queryFn: () => pluginsApi.getProjectConfig(projectId, PLUGIN_ID),
     enabled: Boolean(projectId),
   })
-  // All global agents (candidates for binding). Falls back to the project's effective agents.
   const agentsQuery = useQuery({
     queryKey: [...aiKeys.agents(null), 'for-project', projectId],
     queryFn: async () => {
@@ -283,6 +245,11 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
         return aiApi.agents(projectId)
       }
     },
+    enabled: Boolean(projectId),
+  })
+  const poolAgentsQuery = useQuery({
+    queryKey: aiKeys.machineAccountAgents(projectId),
+    queryFn: () => aiApi.machineAccountAgents(projectId),
     enabled: Boolean(projectId),
   })
   const providersQuery = useProviders()
@@ -308,26 +275,11 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
   }, [dirty, onDirtyChange])
 
   const allAgents = useMemo(() => agentsQuery.data ?? [], [agentsQuery.data])
+  const poolCandidates = poolAgentsQuery.data ?? []
   const hints = projectConfigHints(configQuery.data?.config)
   const effectiveAgents = form.inherit_global_agents
     ? allAgents
     : allAgents.filter((agent) => form.bound_agent_ids.includes(agent.id))
-  const secretKeysFor = (agentId: string) => {
-    const agent = allAgents.find((item) => item.id === agentId)
-    const provider = agent ? providersByKey.get(agent.provider) : undefined
-    if (!provider) return undefined
-    return providerCredentialFields(provider)
-      .filter((field) => field.type === 'secret')
-      .map((field) => field.key)
-  }
-  const credentialKeysFor = (agentId: string) => {
-    const agent = allAgents.find((item) => item.id === agentId)
-    const provider = agent ? providersByKey.get(agent.provider) : undefined
-    if (!provider) return undefined
-    return providerCredentialFields(provider)
-      .filter((field) => field.type !== 'secret')
-      .map((field) => field.key)
-  }
   const runtimeOptionFieldsFor = (agentId: string) => {
     const agent = allAgents.find((item) => item.id === agentId)
     const provider = agent ? providersByKey.get(agent.provider) : undefined
@@ -340,10 +292,8 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
       pluginsApi.updateProjectConfig(
         projectId,
         PLUGIN_ID,
-        serializeProjectConfig(form, baseline, {
+        serializeProjectConfig(form, {
           knownAgentIds: agentsQuery.isSuccess ? allAgents.map((agent) => agent.id) : undefined,
-          secretKeysFor,
-          credentialKeysFor,
           runtimeOptionFieldsFor,
         }),
       ),
@@ -373,25 +323,13 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
       const override = form.agent_overrides[agent.id]
       if (!override) continue
       const models = agent.available_models ?? []
-      const fields = providerCredentialFields(providersByKey.get(agent.provider))
-      const savedSecretKeys = Object.keys(baseline.agent_overrides[agent.id]?.secret_env ?? {})
-      const credentialProblem = credentialFieldsProblem(
-        fields,
-        override.credentials,
-        override.secret_env,
-        savedSecretKeys,
-        { requireSecretForUrl: true },
-      )
       if (
         override.timeout_seconds > hints.max_timeout_seconds ||
-        (models.length > 0 && override.default_model && !models.includes(override.default_model)) ||
-        credentialProblem
+        (models.length > 0 && override.default_model && !models.includes(override.default_model))
       ) {
         toast.error(
           t('validation.title'),
-          credentialProblem
-            ? t(`validation.credentials.${credentialProblem}`)
-            : t('project.fixOverride', { name: agent.name || agent.id }),
+          t('project.fixOverride', { name: agent.name || agent.id }),
         )
         return
       }
@@ -415,6 +353,38 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
           {errorMessage(agentsQuery.error)}
         </Alert>
       )}
+      <Panel className="p-5">
+        <FieldGroup title={t('project.executionPoolTitle')} description={t('project.executionPoolDescription')}>
+          <Field label={t('project.executionPoolLabel')} hint={t('project.executionPoolHint')}>
+            <MultiSelect
+              value={form.execution_agent_ids.map(String)}
+              placeholder={t('project.executionPoolPlaceholder')}
+              options={poolCandidates.map((item) => ({
+                value: String(item.id),
+                label: `${item.name} (${item.status})`,
+                description:
+                  item.os && item.arch
+                    ? `${item.os}-${item.arch} · ${item.account_count}`
+                    : String(item.account_count),
+              }))}
+              onChange={(values) =>
+                setForm((current) => ({
+                  ...current,
+                  execution_agent_ids: values
+                    .map((value) => Number.parseInt(value, 10))
+                    .filter((value) => Number.isFinite(value) && value > 0),
+                }))
+              }
+            />
+          </Field>
+          {form.execution_agent_ids.length === 0 && (
+            <Alert tone="warning" title={t('project.executionPoolEmptyTitle')}>
+              {t('project.executionPoolEmptyHint')}
+            </Alert>
+          )}
+        </FieldGroup>
+      </Panel>
+
       <Panel className="p-5">
         <FieldGroup title={t('project.bindingTitle')} description={t('project.bindingDescription')}>
           <div className="flex items-center justify-between gap-4">
@@ -481,7 +451,7 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
                 </span>
                 {form.allow_workspace_dangerous_mode && (
                   <Badge tone="orange" icon="icon-[ri--shield-flash-line]">
-                    高权限
+                    {t('agent.dangerValue')}
                   </Badge>
                 )}
               </div>
@@ -520,7 +490,6 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
                   agent={agent}
                   provider={providersByKey.get(agent.provider)}
                   override={form.agent_overrides[agent.id] ?? emptyOverride()}
-                  savedSecretKeys={Object.keys(baseline.agent_overrides[agent.id]?.secret_env ?? {})}
                   projectId={projectId}
                   maxTimeout={hints.max_timeout_seconds}
                   onChange={(next) => updateOverride(agent.id, next)}
@@ -530,8 +499,6 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
           )}
         </FieldGroup>
       </Panel>
-
-      <GatewayKeysSection projectId={projectId} />
 
       <PatExamples
         projectId={projectId}

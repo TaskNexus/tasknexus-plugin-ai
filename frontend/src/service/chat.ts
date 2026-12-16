@@ -59,11 +59,6 @@ export type AgentInfo = {
   supported_presets?: ProviderSupportedPresets
   runtime_option_fields?: ProviderOptionField[]
   default_options?: Record<string, unknown>
-  relay_supported?: boolean
-  relay_protocol?: string
-  relay_base_url_env_key?: string
-  relay_key_env_key?: string
-  relay_url?: string
 }
 
 export type ChatProject = {
@@ -81,6 +76,7 @@ export type ChatSession = {
   project_id: number | null
   agent_id: string
   provider: string
+  client_agent_id?: number | null
   title: string
   source: string
   model: string

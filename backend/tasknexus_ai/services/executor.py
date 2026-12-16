@@ -15,25 +15,23 @@ from django.db import close_old_connections, connection
 from django.utils import timezone
 
 from plugin_system.crypto import decrypt_secret
-from plugin_system.sdk.tasks import get_site_url
 
 from ..config_schema import (
     AgentConfigError,
-    build_session_sandbox_dir,
     get_execution_config,
     project_allows_workspace_dangerous_mode,
     resolve_project_agent,
 )
 from ..events import RunEventWriter, publish_run_update
-from ..models import AgentRun, ChatMessage, ChatSession
-from ..runners import CLIENT_AGENT_TARGET_PREFIX, TransportBusy, TransportError, get_transport
-from ..runners.base import RUNTIME_TEMP_DIR_NAME
-from .relay_specs import (
-    build_relay_child_env,
-    build_relay_client_url,
-    find_dangerous_workspace_mode_reason,
-    resolve_relay_spec,
+from ..models import AgentRun, AiMachineAccount, ChatMessage, ChatSession
+from ..runners import TransportBusy, TransportError, get_transport, parse_client_agent_target
+from .machine_accounts import (
+    AI_SANDBOX_WORKSPACE,
+    account_home_mode,
+    is_vpn_healthy,
+    resolve_account_env,
 )
+from .safety import find_dangerous_workspace_mode_reason
 
 logger = logging.getLogger("django")
 
@@ -175,7 +173,7 @@ def execute_agent_run(run_id: int) -> None:
     stderr_tail = ""
 
     try:
-        agent = resolve_project_agent(run.project_id, run.agent_id, include_secrets=True)
+        agent = resolve_project_agent(run.project_id, run.agent_id)
         if agent.provider is None or not agent.available:
             raise AgentConfigError(agent.unavailable_reason or "厂商插件未启用。")
         provider = agent.provider
@@ -184,27 +182,36 @@ def execute_agent_run(run_id: int) -> None:
         prompt_prefix = str(caller_meta.get("_prompt_prefix") or "").strip()
         if prompt_prefix:
             prompt = f"{prompt_prefix}\n\n{prompt}"
-        is_client_agent = str(run.execution_target or "").startswith(CLIENT_AGENT_TARGET_PREFIX)
-        effective_cwd = session.working_dir or build_session_sandbox_dir(run.project_id, session.id)
-        runtime_dir = (
-            "__TN_RUNTIME_DIR__"
-            if is_client_agent
-            else f"{effective_cwd.rstrip('/')}/{RUNTIME_TEMP_DIR_NAME}/{run.id}"
-        )
+
+        parsed_target = parse_client_agent_target(run.execution_target)
+        if parsed_target is None:
+            raise AgentConfigError("无效的执行目标，仅支持通过 TaskNexus Agent 执行。")
+        client_agent_id, workspace_name = parsed_target
+        account = AiMachineAccount.objects.filter(
+            client_agent_id=client_agent_id,
+            provider_key=agent.provider_key,
+        ).first()
+        if account is None:
+            raise AgentConfigError(f"构建机 #{client_agent_id} 未配置厂商 {agent.provider_key} 的 AI 账号。")
+        if account.egress == AiMachineAccount.EGRESS_VPN:
+            healthy, reason = is_vpn_healthy(client_agent_id)
+            if not healthy:
+                raise AgentConfigError(reason)
+
+        runtime_dir = "__TN_RUNTIME_DIR__"
         mcp_servers: list[dict[str, Any]] = []
-        relay_virtual_key = ""
         if run.runtime_secrets_encrypted:
             runtime_payload = json.loads(decrypt_secret(run.runtime_secrets_encrypted))
             mcp_servers = list(runtime_payload.get("mcp_servers") or [])
-            relay_virtual_key = str(runtime_payload.get("relay_virtual_key") or "").strip()
         effective_options = dict(agent.options)
         if isinstance(run.options, dict) and run.options:
             effective_options.update(run.options)
-        if is_client_agent:
+        is_trusted_autotest = bool(caller_meta.get("_trusted_internal")) and run.source == "autotest"
+        if not is_trusted_autotest:
             dangerous_reason = find_dangerous_workspace_mode_reason(agent.metadata, options=effective_options)
             if dangerous_reason and not project_allows_workspace_dangerous_mode(run.project_id):
                 raise AgentConfigError(
-                    f"当前项目未开启「允许在构建机上使用高权限模式」，禁止在客户端工作区使用高权限选项（{dangerous_reason}）。"
+                    f"当前项目未开启「允许在构建机上使用高权限模式」，禁止使用高权限选项（{dangerous_reason}）。"
                 )
         request = {
             "prompt": prompt,
@@ -224,57 +231,43 @@ def execute_agent_run(run_id: int) -> None:
         if not argv:
             raise AgentConfigError("厂商插件没有返回命令。")
         stdin = command.get("stdin")
-        if is_client_agent:
-            if not relay_virtual_key:
-                raise AgentConfigError("缺少 AI 中转站短期虚拟密钥，无法在构建机工作区启动 CLI。")
-            try:
-                spec = resolve_relay_spec(agent)
-                relay_url = build_relay_client_url(get_site_url(), run.project_id, agent.id, spec)
-            except ValueError as exc:
-                raise AgentConfigError(str(exc)) from exc
-            run_env = build_relay_child_env(
-                agent.env,
-                agent,
-                spec,
-                relay_url=relay_url,
-                virtual_key=relay_virtual_key,
-            )
-        else:
-            run_env = dict(agent.env)
+        run_env = dict(agent.env)
+        run_env.update(resolve_account_env(account))
         extra_command_env = command.get("env") or {}
         if isinstance(extra_command_env, dict):
             run_env.update({str(key): str(value) for key, value in extra_command_env.items()})
         temp_files = list(command.get("temp_files") or [])
         state = provider.create_parse_state() or {}
 
-        execution = get_execution_config(include_secrets=True)
-        override_timeout = (run.caller_meta or {}).get("timeout_seconds")
+        execution = get_execution_config()
+        override_timeout = caller_meta.get("timeout_seconds")
         effective_timeout = (
             min(int(override_timeout), execution["max_timeout_seconds"])
             if override_timeout
             else agent.timeout_seconds
         )
-        if is_client_agent:
-            transport = get_transport(
-                execution,
-                run.execution_target,
-                context={
-                    "workspace_id": caller_meta.get("workspace_id"),
-                    "pipeline_id": caller_meta.get("pipeline_id", ""),
-                    "session_id": session.id,
-                    "provider_key": agent.provider_key,
-                },
-            )
-        else:
-            transport = get_transport(execution, run.execution_target)
+        cwd_mode = "session_sandbox" if workspace_name == AI_SANDBOX_WORKSPACE else "workspace"
+        home_mode = account_home_mode(account)
+        transport = get_transport(
+            execution,
+            run.execution_target,
+            context={
+                "workspace_id": caller_meta.get("workspace_id"),
+                "pipeline_id": caller_meta.get("pipeline_id", ""),
+                "session_id": session.id,
+                "provider_key": agent.provider_key,
+                "cwd_mode": cwd_mode,
+                "home_mode": home_mode,
+            },
+        )
         heartbeat = _Heartbeat(run.id, transport)
         heartbeat.start()
         run_kwargs: dict[str, Any] = {
             "run_id": str(run.id),
             "argv": argv,
             "stdin": stdin if stdin is None else str(stdin),
-            "cwd": effective_cwd,
-            "home": session.home_dir or agent.home_dir,
+            "cwd": "",
+            "home": home_mode,
             "env": run_env,
             "timeout_seconds": effective_timeout,
         }
@@ -301,9 +294,9 @@ def execute_agent_run(run_id: int) -> None:
         ):
             _handle_event(event, session, collector, writer)
     except TransportBusy as exc:
-        transport_error = f"Runner 并发已满：{exc}"
+        transport_error = f"构建机代理并发已满：{exc}"
     except TransportError as exc:
-        transport_error = f"Runner 调用失败：{exc}"
+        transport_error = f"构建机代理调用失败：{exc}"
     except AgentConfigError as exc:
         transport_error = str(exc)
     except Exception as exc:
@@ -352,7 +345,7 @@ def _complete(
         else:
             error = f"进程退出码 {return_code}。"
     elif return_code is None:
-        status, error = AgentRun.STATUS_FAILED, "Runner 没有返回退出信息。"
+        status, error = AgentRun.STATUS_FAILED, "构建机代理没有返回退出信息。"
     else:
         status, error = AgentRun.STATUS_SUCCEEDED, ""
 

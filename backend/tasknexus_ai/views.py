@@ -234,10 +234,18 @@ class AgentCheckView(APIView):
 
     @handle_errors
     def post(self, request):
-        agent_id = str(request.data.get("agent_id") or "").strip()
+        data = request.data if isinstance(request.data, dict) else {}
+        agent_id = str(data.get("agent_id") or "").strip()
         if not agent_id:
             return Response({"error": "agent_id 不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(registry_service.check_agent(request.user, agent_id, request.data.get("project_id")))
+        return Response(
+            registry_service.check_agent(
+                request.user,
+                agent_id,
+                data.get("project_id"),
+                client_agent_id=data.get("client_agent_id"),
+            )
+        )
 
 
 class AgentModelsView(APIView):
@@ -252,24 +260,10 @@ class AgentModelsView(APIView):
                 agent_id=str(data.get("agent_id") or "").strip(),
                 project_id=data.get("project_id"),
                 provider_key=str(data.get("provider") or "").strip(),
-                runner=str(data.get("runner") or "").strip() if "runner" in data else None,
+                client_agent_id=data.get("client_agent_id"),
                 executable=str(data.get("executable") or "").strip(),
-                home_dir=str(data.get("home_dir") or "").strip(),
-                credentials=data.get("credentials") if "credentials" in data else None,
-                secret_env=data.get("secret_env") if "secret_env" in data else None,
-                env=data.get("env") if "env" in data else None,
-                options=data.get("options") if "options" in data else None,
             )
         )
-
-
-class RunnerHealthView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    @handle_errors
-    def post(self, request):
-        data = request.data if isinstance(request.data, dict) else {}
-        return Response(auth_service.check_runner_health(request.user, str(data.get("runner") or "").strip()))
 
 
 class AgentAuthStatusView(APIView):
@@ -278,10 +272,14 @@ class AgentAuthStatusView(APIView):
     @handle_errors
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}
-        agent_id = str(data.get("agent_id") or "").strip()
-        if not agent_id:
-            return Response({"error": "agent_id 不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(auth_service.get_agent_auth_status(request.user, agent_id))
+        return Response(
+            auth_service.get_agent_auth_status(
+                request.user,
+                client_agent_id=data.get("client_agent_id"),
+                provider_key=str(data.get("provider") or "").strip(),
+                agent_id=str(data.get("agent_id") or "").strip(),
+            )
+        )
 
 
 class AgentAuthLogoutView(APIView):
@@ -290,10 +288,14 @@ class AgentAuthLogoutView(APIView):
     @handle_errors
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}
-        agent_id = str(data.get("agent_id") or "").strip()
-        if not agent_id:
-            return Response({"error": "agent_id 不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(auth_service.logout_agent(request.user, agent_id))
+        return Response(
+            auth_service.logout_agent(
+                request.user,
+                client_agent_id=data.get("client_agent_id"),
+                provider_key=str(data.get("provider") or "").strip(),
+                agent_id=str(data.get("agent_id") or "").strip(),
+            )
+        )
 
 
 class AgentAuthLoginStartView(APIView):
@@ -302,11 +304,16 @@ class AgentAuthLoginStartView(APIView):
     @handle_errors
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}
-        agent_id = str(data.get("agent_id") or "").strip()
-        if not agent_id:
-            return Response({"error": "agent_id 不能为空。", "code": "invalid"}, status=status.HTTP_400_BAD_REQUEST)
         login_options = data.get("login_options") if isinstance(data.get("login_options"), dict) else {}
-        return Response(auth_service.start_auth_login(request.user, agent_id, login_options))
+        return Response(
+            auth_service.start_auth_login(
+                request.user,
+                client_agent_id=data.get("client_agent_id"),
+                provider_key=str(data.get("provider") or "").strip(),
+                agent_id=str(data.get("agent_id") or "").strip(),
+                login_options=login_options,
+            )
+        )
 
 
 class AgentAuthLoginPollView(APIView):
@@ -461,90 +468,99 @@ class PipelineSessionRunCancelView(APIView):
         return Response(detail)
 
 
-class GatewayVirtualKeysView(APIView):
+class MachineAccountAgentsView(APIView):
     permission_classes = [IsAuthenticated]
 
     @handle_errors
     def get(self, request):
-        from .services.relay_gateway import virtual_key_service
+        from .services.machine_accounts import list_ai_client_agents
 
-        project_id = request.query_params.get("project_id")
-        if project_id in (None, ""):
-            raise AgentRunError("缺少必填参数 project_id。")
-        include_ephemeral = str(request.query_params.get("include_ephemeral") or "").lower() in {"1", "true", "yes"}
+        feature = str(request.query_params.get("feature", "ai") or "").strip()
         return Response(
-            virtual_key_service.list_project_keys(
+            list_ai_client_agents(
                 request.user,
-                project_id,
-                include_ephemeral=include_ephemeral,
+                project_id=request.query_params.get("project_id"),
+                feature=feature,
+            )
+        )
+
+
+class MachineAccountListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def get(self, request):
+        from .services.machine_accounts import list_machine_accounts
+
+        return Response(
+            list_machine_accounts(
+                request.user,
+                client_agent_id=request.query_params.get("client_agent_id"),
+                provider_key=str(request.query_params.get("provider_key") or "").strip(),
             )
         )
 
     @handle_errors
     def post(self, request):
-        from .services.relay_gateway import serialize_virtual_key, virtual_key_service
+        from .services.machine_accounts import create_machine_account
 
-        payload = request.data if isinstance(request.data, dict) else {}
-        project_id = payload.get("project_id")
-        if project_id in (None, ""):
-            raise AgentRunError("缺少必填参数 project_id。")
-        raw_key, instance = virtual_key_service.issue_virtual_key(
-            user=request.user,
-            project_id=project_id,
-            name=str(payload.get("name") or ""),
-            agent_id=str(payload.get("agent_id") or ""),
-            allowed_models=payload.get("allowed_models"),
-            rpm_limit=payload.get("rpm_limit", 60),
-            max_total_tokens=payload.get("max_total_tokens"),
-            expires_days=payload.get("expires_days"),
-        )
-        return Response(
-            {"key": raw_key, "virtual_key": serialize_virtual_key(instance)},
-            status=status.HTTP_201_CREATED,
-        )
+        payload = dict(request.data) if isinstance(request.data, dict) else {}
+        return Response(create_machine_account(request.user, payload), status=status.HTTP_201_CREATED)
 
 
-class GatewayVirtualKeyRevokeView(APIView):
+class MachineAccountDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
     @handle_errors
-    def post(self, request, key_id: int):
-        from .services.relay_gateway import serialize_virtual_key, virtual_key_service
+    def get(self, request, account_id: int):
+        from .services.machine_accounts import get_machine_account
 
-        payload = request.data if isinstance(request.data, dict) else {}
-        raw_project_id = payload.get("project_id") or request.query_params.get("project_id")
-        project_id = _parse_optional_project_id(raw_project_id)
-        instance = virtual_key_service.revoke_virtual_key(
-            request.user,
-            key_id,
-            project_id=project_id,
-        )
-        return Response({"virtual_key": serialize_virtual_key(instance)})
+        return Response(get_machine_account(request.user, account_id))
+
+    @handle_errors
+    def patch(self, request, account_id: int):
+        from .services.machine_accounts import update_machine_account
+
+        payload = dict(request.data) if isinstance(request.data, dict) else {}
+        return Response(update_machine_account(request.user, account_id, payload))
+
+    @handle_errors
+    def delete(self, request, account_id: int):
+        from .services.machine_accounts import delete_machine_account
+
+        delete_machine_account(request.user, account_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class GatewayUsageView(APIView):
+class MachineAccountCheckView(APIView):
     permission_classes = [IsAuthenticated]
 
     @handle_errors
-    def get(self, request):
-        from .services.relay_gateway import virtual_key_service
+    def post(self, request, account_id: int):
+        from .services.machine_accounts import check_machine_account
 
-        project_id = request.query_params.get("project_id")
-        if project_id in (None, ""):
-            raise AgentRunError("缺少必填参数 project_id。")
-        raw_days = request.query_params.get("days") or "7"
-        raw_limit = request.query_params.get("limit") or "50"
-        try:
-            days = int(raw_days)
-            limit = int(raw_limit)
-        except (TypeError, ValueError):
-            raise AgentRunError("days 和 limit 必须是整数。")
+        data = request.data if isinstance(request.data, dict) else {}
         return Response(
-            virtual_key_service.get_project_usage(
+            check_machine_account(
                 request.user,
-                project_id,
-                days=days,
-                agent_id=str(request.query_params.get("agent_id") or ""),
-                limit=limit,
+                account_id,
+                executable=str(data.get("executable") or "").strip(),
+            )
+        )
+
+
+class MachineAccountModelsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @handle_errors
+    def post(self, request, account_id: int):
+        from .services.machine_accounts import list_machine_account_models
+
+        data = request.data if isinstance(request.data, dict) else {}
+        return Response(
+            list_machine_account_models(
+                request.user,
+                account_id,
+                executable=str(data.get("executable") or "").strip(),
             )
         )

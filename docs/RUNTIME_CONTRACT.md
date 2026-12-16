@@ -1,31 +1,37 @@
-# AI Agent 运行时契约（底座 2.0.0）
+# AI Agent 运行时契约（底座 3.0.0）
 
-本文件是底座插件、Runner、厂商插件、前端之间的唯一契约。修改任何一项都要同步修改本文件。
+本文件是 AI 底座插件、厂商插件、TaskNexus Agent 与前端之间的唯一契约。修改任何一项都要同步修改本文件。
+
+从 3.0.0 起，平台已彻底移除服务端 AI Runner 与 AI 中转网关。所有 AI CLI 运行、检测、模型探测与交互式登录都在 **TaskNexus Agent**（构建机）本地直连厂商完成（或走构建机本机 `vpn.mihomo` 代理），服务端不再保存或转发 LLM 流量，也不再持有全局/项目级 API Key。
 
 ## 1. 厂商插件 Provider 契约
 
 厂商插件只依赖标准库和 `plugin_system.base`，不导入底座代码。
-在 `get_services()` 中返回 `{"ai.provider.<key>": Provider()}`，Provider 为无状态对象，鸭子类型：
+在 `get_services()` 中注册两类服务：
+
+1. `ai.provider.<key>`：无状态 Provider 对象（鸭子类型），负责命令构造与输出解析。
+2. `agent.module_provider.ai_<key>`：声明 `ai.<key>` 模块的期望版本（来自厂商插件全局配置 `cli_version`）与制品目录元数据（`npm` / `url` / `offline`），仅对开启 `ai` 功能的构建机下发。
 
 ```python
 class Provider:
     def get_metadata(self) -> dict: ...
     def create_parse_state(self) -> dict: ...
     def resolve_presets(self, presets: dict) -> dict: ...
-    def build_command(self, request: dict) -> dict: ...        # {"argv": [...], "stdin": str | None}
+    def build_command(self, request: dict) -> dict: ...
     def parse_stdout_line(self, line: str, state: dict) -> list[dict]: ...
     def finalize(self, return_code: int, stderr_text: str, state: dict) -> list[dict]: ...
     def build_version_command(self, executable: str) -> list[str]: ...
     def build_list_models_command(self, executable: str) -> list[str] | None: ...
     def parse_models_output(self, stdout: str, stderr: str = "") -> list[str]: ...
-    def list_models(self, request: dict) -> list[str]: ...
-    # 以下认证方法均为可选鸭子类型，支持浏览器登录的厂商按需实现
+    # 以下认证方法均为可选鸭子类型，支持浏览器 OAuth 登录的厂商按需实现
     def build_auth_login_command(self, executable: str, login_options: dict | None = None) -> dict: ...
     def parse_auth_output(self, output: str) -> dict: ...
     def build_auth_status_command(self, executable: str) -> list[str] | None: ...
     def parse_auth_status(self, return_code: int, stdout: str, stderr: str) -> dict: ...
     def build_auth_logout_command(self, executable: str) -> list[str] | None: ...
 ```
+
+AI 底座插件同时注册 `agent.module_provider.ai_runtime`，在全局配置 `execution.node_version` 非空时，为开启 `ai` 功能的构建机提供 `runtime.node`（Node.js 运行时）模块（供 npm 类厂商 CLI 依赖）。
 
 ### get_metadata()
 
@@ -38,7 +44,6 @@ class Provider:
   "supports_native_session": true,
   "supports_model_override": true,
   "supports_dynamic_mcp": true,
-  "supports_dynamic_models": true,
   "supported_presets": {
     "execution_mode": ["read_only", "workspace_edit", "auto"]
   },
@@ -79,14 +84,12 @@ class Provider:
 ```
 
 - `type`：`bool` / `select` / `string`。
-- `auth`（可选）：声明厂商支持的认证模式（`modes` 属于 `browser_oauth` / `api_key` / `adc`；`default_mode` 为推荐默认模式）以及 `browser_login` 能力（`flow` 属于 `browser_code` / `browser_poll` / `device_code`；`options` 可声明登录前可选项，格式同 `select`/`text` 字段）。未声明 `auth` 时底座默认视为仅支持 `api_key`。
-- `scope`：`agent`（通道级，仅允许在全局配置中修改，如模型提供方路由）或 `runtime`（默认，运行期可控，全局与项目配置仅作为默认值，所有具 `agent.run` 权限的调用方可按次覆写）。
-- `supported_presets`：声明厂商支持的跨厂商标准预设（`execution_mode`: `read_only` / `workspace_edit` / `auto`；`reasoning_effort`: `low` / `medium` / `high` / `max`），底座通过 `resolve_presets(presets)` 将标准预设映射为厂商原生 `runtime` 选项。
-- 危险判定：`dangerous: true` 表示该字段取非默认值即高权限；`dangerous_values` 表示取这些值时高权限。安全底线由 Runner Linux Landlock 会话沙箱隔离兜底，前端对高权限选项做视觉提醒但不阻断调用方选择。
+- `auth`（可选）：声明厂商支持的认证模式（`browser_oauth` / `api_key` / `adc`）以及 `browser_login` 能力（`flow` 属于 `browser_code` / `browser_poll` / `device_code`）。未声明时默认仅支持 `api_key`。
+- `scope`：`agent`（仅允许在全局配置中修改）或 `runtime`（默认，运行期可覆写）。
+- `supported_presets`：跨厂商标准预设（`execution_mode`: `read_only` / `workspace_edit` / `auto`；`reasoning_effort`: `low` / `medium` / `high` / `max`）。
+- 高权限模式门禁：`execution_mode="auto"`、`dangerous: true` 且为真，或取值在 `dangerous_values` / 内置危险值集合内时，均视为高权限模式。除内部自动化测试调用（`trusted_internal=True` 且 `source="autotest"`）外，其余调用必须要求项目开启 `allow_workspace_dangerous_mode`，否则返回 `403 workspace_dangerous_mode_forbidden`。
 
 ### build_command(request)
-
-`request` 字段：
 
 | 字段 | 说明 |
 | :-- | :-- |
@@ -94,18 +97,17 @@ class Provider:
 | `executable` | 可执行文件（全局配置，默认 `default_executable`） |
 | `model` | 模型，可为空字符串 |
 | `native_session_id` | 续聊时的原生会话 ID，首轮为空字符串 |
-| `extra_args` | 全局配置的额外参数（list[str]），追加在厂商参数之后、prompt 之前 |
+| `extra_args` | 全局配置的额外参数（`list[str]`），追加在厂商参数之后、prompt 之前 |
 | `options` | 合并后的运行选项（全局默认 < 项目 `default_options` < 标准预设 < 本次调用原生 `runtime` 选项） |
 | `mcp_servers` | 可选，本次运行动态挂载的 HTTP MCP 列表（`[{"name","transport":"http","url","headers"}]`） |
-| `runtime_dir` | 可选，Runner 临时运行时目录（`<cwd>/.tn_runtime/<run_id>`），供 `temp_files` 引用 |
+| `runtime_dir` | 占位符 `__TN_RUNTIME_DIR__`，在构建机 launcher 启动时展开为临时目录 `~/.tasknexus/ai-runtime/run_<run_id>`，退出后立即清理 |
 
 返回 `{"argv": [...], "stdin": str | None, "env"?: dict[str, str], "temp_files"?: list[dict]}`：
 
-- **prompt 默认通过 stdin 传入**，`stdin` 为 prompt 文本。
-- 若 CLI 不支持 stdin，必须把 prompt 放在 `--` 之后，`stdin` 为 `None`。
+- **prompt 默认通过 stdin 传入**；若 CLI 不支持 stdin，必须把 prompt 放在 `--` 之后并将 `stdin` 设为 `None`。
 - `argv[0]` 必须是 `request["executable"]`。
-- 选项值非法或 `extra_args` 类型错误时抛 `ValueError`，底座把该运行置为 failed 并显示错误信息。
-- `cwd`、`env`、`HOME` 由底座处理，厂商不参与。
+- 选项值非法时抛 `ValueError`，底座将运行置为 `failed`。
+- 平台不再在服务端调用 `provider.list_models()`；模型探测一律通过构建机上的 `build_list_models_command` + `parse_models_output` 完成。
 
 ### 事件（parse_stdout_line / finalize 的返回值）
 
@@ -114,247 +116,186 @@ class Provider:
 | `session` | `native_session_id` | 原生会话 ID，可多次出现，底座取第一次 |
 | `delta` | `text` | 助手正文增量 |
 | `thought` | `text` | 思考增量 |
-| `tool_call` | `id`, `name`, `input`（任意 JSON） | 工具调用 |
-| `tool_result` | `id`, `output`（字符串）, `is_error`（bool） | 工具结果 |
-| `message` | `text` | 最后一段回答（如 Claude `result`、Codex 最后一条 agent_message）。底座的助手正文以拼接全部 `delta` 为准，只有没有任何 `delta` 时才用它 |
-| `usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cost_usd`, `duration_ms`（均可缺省） | 用量。`input_tokens` 是全部输入（含缓存写入与命中），`cache_read_tokens` 是其中缓存命中的部分 |
+| `tool_call` | `id`, `name`, `input` | 工具调用 |
+| `tool_result` | `id`, `output`, `is_error` | 工具结果 |
+| `message` | `text` | 最后一段回答；底座正文优先拼接全部 `delta`，无 `delta` 时回退使用 |
+| `usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cost_usd`, `duration_ms` | 用量（均可缺省） |
 | `error` | `message` | 错误 |
 
-- 无法解析的行返回 `[]`，不要抛异常。
-- `finalize` 在进程退出后调用：返回码非 0 且没有产生过 `error` 时，应返回一个 `error`，内容取 `stderr_text` 末尾。
+## 2. TaskNexus Agent 执行契约
 
-## 2. Transport 接口（底座 `tasknexus_ai/runners/`）
+### 执行目标（`execution_target`）
 
-```python
-class TransportError(Exception): ...          # 连接失败、401、5xx 等
-class TransportBusy(TransportError): ...      # 429，并发已满
+所有 `AgentRun` 的 `execution_target` 均采用 `client_agent:<client_agent_id>:<workspace_name>` 格式：
 
-class Transport:
-    def health(self) -> dict: ...
-    def check(self, *, argv: list[str], home: str, env: dict[str, str], timeout_seconds: int = 20) -> dict: ...
-        # -> {"ok": bool, "return_code": int | None, "stdout": str, "stderr": str, "error": str}
-    def run(self, *, run_id: str, argv: list[str], stdin: str | None, cwd: str, home: str,
-            env: dict[str, str], timeout_seconds: int) -> Iterator[dict]: ...
-        # 逐个产出第 3 节的 Runner 事件
-    def cancel(self, run_id: str) -> bool: ...
-    def start_auth_session(self, *, session_id: str, argv: list[str], home: str, env: dict[str, str],
-                           timeout_seconds: int = 300, use_pty: bool = True) -> dict: ...
-    def poll_auth_session(self, session_id: str, *, offset: int = 0) -> dict: ...
-    def send_auth_input(self, session_id: str, *, data: str) -> dict: ...
-    def cancel_auth_session(self, session_id: str) -> bool: ...
+- **工作区执行**（如流水线节点开启 `run_in_workspace`）：`workspace_name` 为任务持有的实际工作区名，`cwd_mode="workspace"`，直接在工作区根目录执行。
+- **非工作区执行**（Web 对话、`/api/public/ai/*`、未开启工作区的流水线/自动化测试）：`workspace_name="ai-sandbox"`，`cwd_mode="session_sandbox"`，在工作区下为每个会话创建独立目录 `s_<session_id>`。
 
-def get_transport(execution_config: dict) -> Transport  # mode: remote_runner（默认）/ local
-```
+### 调度与会话固定（`services/scheduler.py`）
 
-- `RemoteHttpTransport(runner_url, runner_token, connect_timeout=10)`：用 `requests` 流式读取 NDJSON。
-- `LocalTransport(max_concurrency=2)`：开发用，在当前进程用 `subprocess` 执行，语义与 Runner 一致（stdin、进程组、超时、环境变量白名单、默认并发上限 `LOCAL_MAX_CONCURRENCY=2`，可通过 `execution.max_concurrency` 透传覆盖）。在 gevent worker 里也要能用。
+1. **显式工作区目标**（仅 `trusted_internal` 允许指定）：校验目标构建机在线、已配置对应厂商 `AiMachineAccount`，且若 `egress="vpn"` 则本机 VPN 健康。
+2. **已绑定会话**：`ChatSession.client_agent_id` 在首轮锁定。续聊时固定路由回该构建机，校验其在线、`ai.<provider>` 模块就绪、账号存在、VPN 健康且未达账号 `max_concurrency`；多轮对话期间禁止切换执行目标（`400 execution_target_switch_forbidden`）。
+3. **项目 AI 执行 Agent 池**：从项目配置 `execution_agent_ids` 中筛选在线、`ai.<provider>` 模块就绪、已配置对应厂商账号、VPN 健康（若 `egress="vpn"`）的构建机，按当前活跃运行数最少且小于 `account.max_concurrency` 选取（并列取 ID 较小者）。
 
-## 3. Runner HTTP 协议
+### 构建机账号（`AiMachineAccount`）
 
-所有接口都要求 `Authorization: Bearer <RUNNER_TOKEN>`，否则 401。
+按 `(client_agent_id, provider_key)` 唯一：
 
-### POST /run
+- `auth_mode`：`api_key` / `browser_oauth` / `adc`。
+  - `api_key` / `adc`：`home_mode="session"`，CLI 使用独立 `HOME=~/.tasknexus/ai-sessions/<workspace>/s_<session_id>`（旧会话 7 天自动清理），密钥仅按次通过环境变量注入，不落盘。
+  - `browser_oauth`：`home_mode="provider_auth"`，CLI 使用 `~/.tasknexus/ai-auth/<provider>` 复用该构建机上的本地 OAuth 登录态。
+- `egress`：`direct`（默认）或 `vpn`（向本次 CLI 注入 `vpn.egress.proxy_env(agent_id, for_task=False)` 提供的本机回环代理与 `NO_PROXY`）。
+- `secret_env_encrypted`：加密存储于数据库；API 返回一律脱敏为 `***`，提交 `***` 或 `__TN_SECRET_KEEP__` 表示保留原值，空字符串表示删除。
+- `max_concurrency`：1–64，默认 2。
 
-请求：
+### 密钥隔离与 Launcher（`ClientAgentTransport`）
 
-```json
-{"run_id": "123", "argv": ["claude", "-p", "--output-format", "stream-json"], "stdin": "hello",
- "cwd": "/data/workspaces/1", "home": "/data/home/claude-main", "env": {"ANTHROPIC_API_KEY": "..."},
- "temp_files": [{"rel_path": "mcp.json", "content": "...", "mode": "0600"}],
- "timeout_seconds": 1800}
-```
+`ClientAgentTransport` 通过宿主服务 `client_agent.task_runner.dispatch_streaming_code_task(..., command_label="[ai_cli_run]")` 下发 Python launcher 脚本（宿主在 `command_label == "[ai_cli_run]"` 时跳过任务级 VPN 注入）：
 
-- `temp_files`（可选，最多 32 个文件、总计 ≤ 2 MiB）：仅写入 `<cwd>/.tn_runtime/<run_id>/` 下（禁止 `..` 与绝对路径），退出后由 Runner 自动清理，不入日志。
+- 所有敏感环境变量（`*_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD` / `*_AUTH`、`TN_MCP_*`、含 `@` 的代理 URL）、`argv` / `stdin` 中的 `Bearer ` / `tnpat_` 令牌，以及 MCP JSON `headers` 均被抽取为 `TASKNEXUS_AI_SECRET_n` 占位符，随加密 `environment` 通道下发，绝不写入 launcher 脚本文本。
+- launcher 在构建机将 `~/.tasknexus/modules/bin` 置于 `PATH` 首位，在内存中展开占位符并从子进程环境剔除 `TASKNEXUS_AI_SECRET_*`，临时文件写入 `~/.tasknexus/ai-runtime/run_<run_id>`（POSIX `0700` / `0600`），进程退出后无条件 `rmtree`。
+- 事件通过 stdout 按行输出 `__TN_AI_EVT__ <json>` 帧（`started` / `stdout` / `stderr` / `exit` / `error`）。
 
-错误（进程启动前，返回 JSON）：400 校验失败（可执行文件不在白名单、路径不在白名单、env 键被禁止）、409 `run_id` 正在运行、429 并发已满。
+### 远程 PTY 登录（`client_agent.auth_sessions`）
 
-成功：`200`，`Content-Type: application/x-ndjson`，每行一个 JSON：
+管理员发起 OAuth / 设备码登录时，`AgentAuthService` 通过宿主服务 `client_agent.auth_sessions` 在目标构建机上以 `HOME=~/.tasknexus/ai-auth/<provider>` 启动交互式 PTY 会话（每台构建机同一厂商同时仅允许 1 个活跃登录会话，冲突返回 409），通过轮询、发送输入与取消接口完成登录；登录成功后自动探测状态并更新 `AiMachineAccount.status`。
 
-```json
-{"type": "started", "pid": 4321}
-{"type": "stdout", "line": "..."}
-{"type": "stderr", "line": "..."}
-{"type": "exit", "return_code": 0, "timed_out": false, "cancelled": false, "stderr_tail": "..."}
-{"type": "error", "message": "..."}
-```
+### 环境变量约束
 
-- `stdout` 每行去掉行尾换行；单行上限 4 MiB，超出截断。
-- `exit` 一定是最后一行（除非连接异常）。`timed_out` / `cancelled` 表示由 Runner 终止。
-- 客户端断开连接时，Runner 终止整个进程组。
+- 普通 `env` 键必须匹配 `^[A-Z_][A-Z0-9_]*$`，禁止 `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`TMP`、`TEMP`、`NODE_OPTIONS`、`NODE_PATH`、`PYTHONPATH`、`PYTHONHOME`、`PYTHONSTARTUP`、`BASH_ENV`、`ENV`、`PROMPT_COMMAND`、`IFS`、`GIT_SSH_COMMAND`、`_TN_LANDLOCK_CONFIG` 及 `LD_*` / `DYLD_*`。
+- Transport 层额外允许小写代理变量 `http_proxy`、`https_proxy`、`all_proxy`、`no_proxy`。
 
-### POST /runs/<run_id>/cancel
+## 3. 底座 Web / 外部 API
 
-`{"cancelled": true}`；没有该运行时 `{"cancelled": false}`（仍为 200）。
-
-### POST /check
-
-请求 `{"argv": [...], "home": "...", "env": {...}, "timeout_seconds": 20}`，返回 `{"ok": bool, "return_code": int|null, "stdout": "...", "stderr": "...", "error": ""}`。cwd 用 home。
-
-### GET /health
-
-`{"status": "ok", "version": "2.0.0", "active_runs": 0, "max_concurrency": 4}`。
-
-### 交互式认证会话（/auth/sessions）
-
-供管理员在 Web 控制台完成浏览器 OAuth / 设备码登录，会话池独立于 `/run`，默认最大并发 8，同一 `home` 同时仅允许 1 个活跃登录会话（冲突返回 409），单会话最长 600 秒，结束后保留 120 秒供轮询读取终态。子进程在 Linux 下通过 `pty.openpty()` 启动（并对从端 PTY 路径追加 Landlock 读写权限与 `TIOCSCTTY`），环境强制注入 `NO_OPEN_BROWSER=1`、`NO_BROWSER=true`、`BROWSER=/bin/true`（禁止调用方覆写 `BROWSER`）。
-
-- `POST /auth/sessions`：请求 `{"session_id": "...", "argv": [...], "home": "/data/home/<id>", "env": {...}, "timeout_seconds": 300, "use_pty": true}`，返回 `200 {"session_id", "status": "running", "pid"}`。
-- `GET /auth/sessions/<session_id>?offset=<n>`：返回 `{"session_id", "status": "running|succeeded|failed|cancelled|timeout", "output_chunk": "...", "next_offset": 128, "return_code": null, "error": ""}`。
-- `POST /auth/sessions/<session_id>/input`：请求 `{"data": "<code>\n"}`（上限 4 KiB），写入 PTY / stdin，返回 `{"ok": true}`。
-- `POST /auth/sessions/<session_id>/cancel`：终止登录进程组并返回 `{"cancelled": true|false}`。
-
-### Runner 安全规则
-
-| 环境变量 | 默认 | 说明 |
-| :-- | :-- | :-- |
-| `RUNNER_TOKEN` | 无（必填，空则拒绝启动） | Bearer Token |
-| `RUNNER_BIND` | `0.0.0.0:8790` | 监听地址（compose 不映射端口） |
-| `RUNNER_ALLOWED_EXECUTABLES` | `claude,codex,gemini,cursor-agent,kiro-cli,codebuddy,dsh,agy` | `argv[0]` 必须是其中的名字（在固定 PATH 中解析）或其中的绝对路径 |
-| `RUNNER_ALLOWED_WORKDIRS` | `/data/workspaces` | cwd 必须在其下（`os.path.realpath` 后校验），不存在则创建 |
-| `RUNNER_ALLOWED_HOMES` | `/data/home` | home 必须在其下，不存在则创建，权限 700 |
-| `RUNNER_MAX_CONCURRENCY` | `4` | 超过返回 429 |
-| `RUNNER_MAX_TIMEOUT_SECONDS` | `7200` | 请求超时取较小值 |
-| `RUNNER_RUN_AS_UID` / `RUNNER_RUN_AS_GID` | `10001` / `10001` | CLI 以该用户运行；服务非 root 时不切换并打印警告 |
-| `RUNNER_PATH` | `/usr/local/bin:/usr/bin:/bin` | CLI 的 PATH，请求不能覆盖 |
-| `RUNNER_ENABLE_PATH_ISOLATION` | `true` | 开启 Linux Landlock 按次路径隔离（内核不支持时 fail-closed，退出码 `125`）；设 `false` 可显式关闭 |
-| `RUNNER_LANDLOCK_RO_PATHS` | 空 | 额外追加到 Landlock 只读白名单的绝对路径列表（逗号分隔） |
-| `RUNNER_LANDLOCK_RW_PATHS` | 空 | 额外追加到 Landlock 读写白名单的绝对路径列表（逗号分隔） |
-
-- CLI 环境从空白构造：`PATH=RUNNER_PATH`、`HOME=home`、`TMPDIR=TMP=TEMP=cwd`、`USER`/`LOGNAME=agent`、`LANG=C.UTF-8`、`TERM=dumb`、`NO_COLOR=1`，再合并请求 `env`。
-- 请求 `env` 禁止的键（400）：`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`TMP`、`TEMP`、`NODE_OPTIONS`、`NODE_PATH`、`PYTHONPATH`、`PYTHONHOME`、`PYTHONSTARTUP`、`BASH_ENV`、`ENV`、`PROMPT_COMMAND`、`IFS`、`GIT_SSH_COMMAND`、`_TN_LANDLOCK_CONFIG`，以及 `LD_*`、`DYLD_*` 前缀。键必须匹配 `^[A-Z_][A-Z0-9_]*$`。
-- 开启路径隔离时，子进程通过 `/opt/runner/landlock_exec.py` 施加 Linux Landlock V1 规则后 `execve` 到目标 CLI：仅允许读写本次 `home`、`cwd` 与基础 `/dev/*` 设备，只读系统目录与 CLI 安装目录（不包含 `/opt/runner`），拒绝跨 Agent `home` 与跨项目 `cwd` 访问。
-- `/data/workspaces` 根目录属主为 `root:root 755`（只读），允许 `cwd` 等于根目录但 CLI 无写权限；项目级工作目录为其下子目录。
-- 进程以新会话启动（`start_new_session=True`），终止时先 SIGTERM 整个进程组，5 秒后 SIGKILL。
-
-## 4. 底座 Web / 外部 API
-
-`/api/stream/` 前缀由 nginx / vite 转发到 daphne。
+`/api/stream/` 前缀由 nginx / vite 转发到 ASGI 服务。
 
 ### 对象
-
-Agent（有效配置，不含密钥）：
-
-```json
-{"id": "claude-main", "name": "Claude", "provider": "claude", "provider_display_name": "Claude Code",
- "icon": "...", "available": true, "unavailable_reason": "", "default_model": "sonnet",
- "available_models": ["sonnet", "opus"], "supports_native_session": true, "supports_model_override": true,
- "supports_dynamic_mcp": true, "supported_presets": {"execution_mode": ["read_only", "workspace_edit", "auto"]},
- "runtime_option_fields": [...], "default_options": {"permission_mode": "default"}}
-```
 
 Session：
 
 ```json
-{"id": 1, "project_id": 3, "agent_id": "claude-main", "provider": "claude", "title": "...", "source": "web",
- "model": "sonnet", "native_session_id": "uuid", "legacy": false,
+{"id": 1, "project_id": 3, "agent_id": "claude-main", "provider": "claude", "client_agent_id": 5,
+ "title": "...", "source": "web", "model": "sonnet", "native_session_id": "uuid", "legacy": false,
  "active_run_id": 9, "external_session_key": "", "context_attachments": {}, "created_at": "...", "updated_at": "..."}
 ```
 
-`legacy=true` 表示 1.x 的旧会话（没有 `agent_id`），只读。
-
-Message：`{"id", "role": "user|assistant|system|tool|error", "content", "metadata", "created_at"}`。
-助手消息 `metadata`：`{"run_id", "tool_calls": [{"id","name","input","output","is_error"}], "thoughts": "...", "usage": {...}, "native_session_id": "..."}`。
+`legacy=true` 表示 1.x 旧会话或 2.x 服务端 Runner 遗留会话（`0011` 迁移自动标记），只读。
 
 Run：
 
 ```json
 {"id": 9, "session_id": 1, "project_id": 3, "agent_id": "claude-main", "provider": "claude", "model": "sonnet",
- "source": "web", "quota_pool": "user", "options": {"permission_mode": "plan"},
- "status": "queued|running|succeeded|failed|cancelled|timeout", "cancel_requested": false,
- "exit_code": null, "error": "", "usage": {}, "last_seq": 12, "assistant_message_id": null,
- "created_at": "...", "started_at": null, "finished_at": null}
+ "source": "web", "quota_pool": "user", "execution_target": "client_agent:5:ai-sandbox",
+ "options": {"permission_mode": "default"}, "status": "queued|running|succeeded|failed|cancelled|timeout",
+ "cancel_requested": false, "exit_code": null, "error": "", "usage": {}, "last_seq": 12,
+ "assistant_message_id": null, "caller_meta": {}, "created_at": "...", "started_at": null, "finished_at": null}
 ```
 
 ### Web（JWT）
 
 | 方法与路径 | 说明 |
 | :-- | :-- |
-| `GET /api/chat/projects/` | `[{"id","name","default_agent_id","agents":[Agent]}]`，只含有 `agent.chat` 权限的项目 |
-| `GET /api/chat/sessions/?project_id=` | `[Session]`（仅含当前用户的 `source="web"` 对话会话） |
-| `GET /api/chat/<id>/messages/` | `[Message]`（仅限自己的 `source="web"` 会话） |
-| `PATCH /api/chat/<id>/session/` `{"title"}`、`DELETE` | 改名 / 删除（仅限自己的 `source="web"` 会话） |
-| `POST /api/chat/runs/` | `{"project_id","agent_id","prompt","session_id"?,"model"?,"execution_mode"?,"reasoning_effort"?,"options"?,"timeout_seconds"?,"mcp_servers"?,"context_attachments"?}` → 201 `{"run": Run, "session": Session}` |
-| `GET /api/chat/runs/<id>/` | Run |
-| `POST /api/chat/runs/<id>/cancel/` | Run |
-| `GET /api/stream/ai/runs/<id>/events/?after=<seq>` | SSE，见下 |
-| `GET /api/ai/providers/` | `[metadata + {"enabled": true}]` |
-| `GET /api/ai/agents/?project_id=` | `[Agent]` |
-| `POST /api/ai/agents/check/` `{"agent_id","project_id"?}` | `{"ok","version","error","runner"?,"vpn"?,"auth_status"?}`；不带 project_id 需要 `platform.plugin_manage` |
-| `POST /api/ai/runners/health/` `{"runner"?}` | 管理员检测默认或扩展 Runner 连通性与 VPN 状态（需要 `platform.plugin_manage`） |
-| `POST /api/ai/agents/auth/status/` `{"agent_id"}` | 管理员查询 Agent API Key 配置态与 Runner HOME CLI 登录态（需要 `platform.plugin_manage`） |
-| `POST /api/ai/agents/auth/logout/` `{"agent_id"}` | 管理员清理 Agent Runner HOME 中的 CLI 登录态（需要 `platform.plugin_manage`） |
-| `POST /api/ai/agents/auth/login/start/` `{"agent_id","login_options"?}` | 管理员启动交互式浏览器登录会话（需要 `platform.plugin_manage`） |
-| `GET /api/ai/agents/auth/login/<session_id>/?offset=` | 管理员轮询登录会话状态、增量输出及解析出的授权链接/设备码 |
-| `POST /api/ai/agents/auth/login/<session_id>/input/` `{"data"}` | 管理员向登录会话发送授权码或交互输入 |
-| `POST /api/ai/agents/auth/login/<session_id>/cancel/` | 管理员取消运行中的登录会话 |
-
-错误统一 `{"error": "中文说明", "code": "..."}`：400 `invalid`、403 `forbidden`、404 `not_found`、409 `session_busy`、429 `concurrency_limit`、503 `provider_unavailable`。
-
-### SSE 格式
-
-```
-id: 5
-event: delta
-data: {"seq": 5, "type": "delta", "payload": {"text": "..."}}
-
-: keepalive
-
-event: done
-data: {"run": Run}
-```
-
-- `id` 为事件 seq，断线后用 `Last-Event-ID` 头或 `?after=` 续传。
-- 运行已结束时先补发剩余事件，再发 `done` 并关闭。
-- 事件类型：第 1 节的全部类型，外加底座的 `status`（`{"status": "running"}`）。
+| `GET /api/chat/projects/` | 含有 `agent.chat` 权限的项目与可用 Agent 列表 |
+| `GET /api/chat/sessions/?project_id=` | 当前用户的 `source="web"` 会话列表 |
+| `GET /api/chat/<id>/messages/` | 会话消息 |
+| `PATCH /api/chat/<id>/session/`、`DELETE` | 改名 / 删除 |
+| `POST /api/chat/runs/` | 发起运行，返回 201 `{"run", "session"}` |
+| `GET /api/chat/runs/<id>/`、`POST .../cancel/` | 查询 / 取消运行 |
+| `GET /api/stream/ai/runs/<id>/events/?after=<seq>` | SSE 事件流 |
+| `GET /api/ai/providers/` | 已启用厂商元数据列表 |
+| `GET /api/ai/agents/?project_id=` | Agent 列表 |
+| `POST /api/ai/agents/check/` | `{"agent_id","project_id"?,"client_agent_id"?}`；全局检测需 `platform.plugin_manage` 且指定 `client_agent_id` |
+| `POST /api/ai/agents/models/` | `{"agent_id"?,"provider"?,"project_id"?,"client_agent_id"?,"executable"?}`；通过构建机 CLI 探测模型 |
+| `GET /api/ai/machine-accounts/agents/?feature=ai&project_id=` | 列出开启 `ai` 功能的构建机（带 `project_id` 需 `agent.chat`，否则需 `platform.plugin_manage`） |
+| `GET /api/ai/machine-accounts/`、`POST` | 列出 / 创建构建机 AI 账号（需 `platform.plugin_manage`） |
+| `GET /api/ai/machine-accounts/<id>/`、`PATCH`、`DELETE` | 查看 / 更新 / 删除构建机 AI 账号 |
+| `POST /api/ai/machine-accounts/<id>/check/` | 检测构建机 CLI 版本、VPN 与登录状态 |
+| `POST /api/ai/machine-accounts/<id>/models/` | 通过构建机 CLI 获取并缓存可用模型列表 |
+| `POST /api/ai/agents/auth/status/` | `{"client_agent_id","provider"?,"agent_id"?}` 查询登录状态 |
+| `POST /api/ai/agents/auth/logout/` | `{"client_agent_id","provider"?,"agent_id"?}` 执行退出登录 |
+| `POST /api/ai/agents/auth/login/start/` | `{"client_agent_id","provider"?,"agent_id"?,"login_options"?}` 启动远程 PTY 登录 |
+| `GET /api/ai/agents/auth/login/<session_id>/?offset=` | 轮询登录会话输出与授权链接/设备码 |
+| `POST /api/ai/agents/auth/login/<session_id>/input/` | 向登录会话写入授权码或输入（上限 4 KiB） |
+| `POST /api/ai/agents/auth/login/<session_id>/cancel/` | 取消登录会话 |
+| `GET /api/ai/pipeline-sessions/<session_id>/` 等 | 流水线人工确认节点会话详情、追问、审批与取消 |
 
 ### 外部（PAT，JWT 返回 401）
 
 | 方法与路径 | 说明 |
 | :-- | :-- |
-| `GET /api/public/ai/agents/?project_id=<id>` | `[Agent]`（`project_id` 必填，缺失返回 400） |
-| `POST /api/public/ai/runs/` | `{"project_id","agent_id"?,"prompt","session_id"? \| "external_session_key"? \| "native_session_id"?,"model"?,"execution_mode"?,"reasoning_effort"?,"options"?,"timeout_seconds"?,"mcp_servers"?,"context_attachments"?}` → 201 `{"run","session"}` |
-| `GET /api/public/ai/runs/<id>/` | Run |
-| `POST /api/public/ai/runs/<id>/cancel/` | Run |
-| `GET /api/public/ai/sessions/?project_id=` | `[Session]` |
-| `GET /api/public/ai/sessions/<id>/`、`DELETE` | `Session + {"messages": [Message]}` |
-| `GET /api/stream/public/ai/runs/<id>/events/` | SSE |
-| `POST /api/stream/public/ai/invoke/` | 同 runs 入参外加 `wait_seconds`（默认 60，≤100）；结束 200 `{"run","session","message": Message}`，超时 202 `{"run","session"}` |
+| `GET /api/public/ai/agents/?project_id=<id>` | 可用 Agent（`project_id` 必填） |
+| `POST /api/public/ai/runs/` | 发起运行，返回 201 `{"run", "session"}` |
+| `GET /api/public/ai/runs/<id>/`、`POST .../cancel/` | 查询 / 取消运行 |
+| `GET /api/public/ai/sessions/?project_id=` | 会话列表 |
+| `GET /api/public/ai/sessions/<id>/`、`DELETE` | 会话详情（含消息）/ 删除 |
+| `GET /api/stream/public/ai/runs/<id>/events/` | SSE 事件流 |
+| `POST /api/stream/public/ai/invoke/` | 同步调用（`wait_seconds` 默认 60，上限 100） |
 
-## 5. 配置结构（序列化后，密钥为 `***`）
+### 错误码
 
-全局：
+统一返回 `{"error": "中文说明", "code": "..."}`：
+
+- `400`：`invalid`、`account_missing`、`agent_switch_forbidden`、`execution_target_switch_forbidden`、`workspace_missing`、`site_url_missing`
+- `401`：`unauthenticated`
+- `403`：`forbidden`、`workspace_dangerous_mode_forbidden`
+- `404`：`not_found`
+- `409`：`session_busy`、`conflict`
+- `429`：`concurrency_limit`
+- `503`：`provider_unavailable`、`no_execution_agent`、`agent_offline`、`module_not_ready`、`vpn_unavailable`、`agent_unavailable`
+
+## 4. 配置结构
+
+全局配置（不再保存任何密钥）：
 
 ```json
 {
-  "execution": {"mode": "remote_runner", "runner_url": "http://ai-agent-runner:8790", "runner_token": "***",
-                "runners": {}, "default_timeout_seconds": 1800, "max_timeout_seconds": 7200,
-                "max_concurrency": 4, "max_runs_per_user": 2, "max_automation_concurrency": 8},
-  "agents": [{"id": "claude-main", "name": "Claude", "provider": "claude", "enabled": true, "runner": "",
-              "executable": "", "default_model": "", "available_models": [], "home_dir": "",
-              "timeout_seconds": 0, "extra_args": [], "env": {},
-              "credentials": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
-              "secret_env": {"ANTHROPIC_API_KEY": "***"},
-              "options": {}}]
+  "execution": {
+    "node_version": "24.11.0",
+    "default_timeout_seconds": 1800,
+    "max_timeout_seconds": 7200,
+    "max_concurrency": 4,
+    "max_runs_per_user": 2,
+    "max_automation_concurrency": 8
+  },
+  "agents": [
+    {
+      "id": "claude-main",
+      "name": "Claude",
+      "provider": "claude",
+      "enabled": true,
+      "executable": "",
+      "default_model": "",
+      "available_models": [],
+      "timeout_seconds": 0,
+      "extra_args": [],
+      "env": {},
+      "options": {}
+    }
+  ]
 }
 ```
 
-- `executable` 空 = 厂商默认；`home_dir` 空 = `/data/home/<agent_id>`；`timeout_seconds` 0 = 默认值。
-- 底座不再提供工作区配置；Runner 内部自动为每个会话分配隔离沙箱目录 `<sandbox_root>/p_<project_id>/s_<session_id>`（由 Runner 挂载与 Landlock 隔离兜底）。
+保存全局配置时，`AiGlobalConfigHandler.after_save` 自动触发所有在线且开启 `ai` 功能的构建机同步期望模块状态。
 
-项目：
+项目配置（不再保存任何密钥）：
 
 ```json
-{"inherit_global_agents": true, "bound_agent_ids": [], "default_agent_id": "",
- "agent_overrides": {"claude-main": {"default_model": "opus", "timeout_seconds": 600,
-                                       "default_options": {"permission_mode": "acceptEdits"},
-                                       "credentials": {"ANTHROPIC_BASE_URL": "https://proxy.example.com"},
-                                       "secret_env": {"ANTHROPIC_API_KEY": "***"}}}}
+{
+  "inherit_global_agents": true,
+  "bound_agent_ids": [],
+  "default_agent_id": "",
+  "execution_agent_ids": [1, 2],
+  "allow_workspace_dangerous_mode": false,
+  "agent_overrides": {
+    "claude-main": {
+      "default_model": "opus",
+      "timeout_seconds": 600,
+      "default_options": {"permission_mode": "acceptEdits"}
+    }
+  }
+}
 ```
 
-- `default_model` 必须在 `available_models` 内（`available_models` 为空时不限制，但一律拒绝 `-` 开头或含控制字符的模型名）。
-- `timeout_seconds` 不能超过 `max_timeout_seconds`。
-- `default_options` 仅允许 `scope="runtime"` 的运行期选项，不允许覆写 `scope="agent"` 的通道级选项。
-- `credentials`（明文 `url`/`text`/`select`）和 `secret_env`（加密 `secret`）的键必须在厂商 `credential_fields` 声明范围内。
-- **原子凭证包隔离**：项目级若配置任意 `url` 类型凭证（自定义 Base URL），必须同时配置至少一个项目级 `secret`（API Key）；只要项目配置了任意 `credentials` 或 `secret_env`，运行时整包替换该 Agent 的全局凭证（不继承全局密钥与全局 `credentials`），且配置自定义 Base URL 时自动将 `home_dir` 隔离为 `<agent_home_dir>/project_<project_id>`。
-- 提交 `executable`、`extra_args`、`env`、`options` 等全局字段返回 400；历史遗留的 `working_dir`、`knowledge_dataset_ids`、`knowledge_retrieval_mode` 静默忽略。
-- 密钥字段提交 `***` 或 `__TN_SECRET_KEEP__` 表示保留原值，空字符串表示删除。厂商插件临时禁用时允许原样保留或删除既有凭证。
+- `execution_agent_ids`：项目非工作区 AI 调用的 TaskNexus Agent 执行池（构建机 ID 列表）。
+- `allow_workspace_dangerous_mode`：是否允许该项目在构建机上使用高权限模式（默认 `false`）。
+- 历史遗留的 `working_dir`、`knowledge_dataset_ids`、`knowledge_retrieval_mode`、`credentials`、`secret_env` 字段在 `agent_overrides` 中静默忽略。

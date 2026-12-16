@@ -17,9 +17,9 @@ PLUGIN_ID = "ai"
 
 class AiPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
-    name = "AI Agent 底座"
-    version = "2.8.0"
-    description = "调度各平台 CLI Agent（由厂商插件提供），提供 AI 中转站网关、构建机工作区本地 CLI 运行、Web 对话、外部 PAT 接口与跨插件服务。"
+    name = "TaskNexus AI"
+    version = "3.0.0"
+    description = "通过 TaskNexus Agent 调度各平台 CLI Agent（由厂商插件提供），支持构建机账号管理、Agent 池调度、Web 对话、外部 PAT 接口与跨插件服务。"
 
     def get_django_apps(self) -> list[str]:
         return ["tasknexus_ai.apps.TaskNexusAiConfig"]
@@ -95,7 +95,7 @@ class AiPlugin(TaskNexusPlugin):
                     "Components provided by the `ai` plugin:\n"
                     "- `ai_agent_run`: Execute a project AI Agent with optional `agent_id`, `model`, `execution_mode`, "
                     "`reasoning_effort`, `options`, dynamic `mcp_servers`, `enable_platform_mcp`, `run_in_workspace` "
-                    "(runs local CLI in the active client-agent workspace via the AI Relay Gateway; full CLI stream "
+                    "(runs local CLI in the active client-agent workspace using that agent's AI machine account; full CLI stream "
                     "output is also visible in client-agent task logs and defaults to `read_only`), "
                     "`autotest_device_id`, `interactive_mode` (`auto` / `on_decision` / `always`), "
                     "`human_wait_timeout_seconds` (max 300), and `timeout_action` (`approve_current` / `reject`), "
@@ -129,13 +129,63 @@ class AiPlugin(TaskNexusPlugin):
         from .components.collections.ai_agent import cleanup_pipeline_platform_token
         from .services import registry_service, runtime_service
         from .services.pipeline_sessions import pipeline_session_service
-        from .services.relay_gateway import cleanup_relay_lease, virtual_key_service
 
         return {
             "ai.agents": registry_service,
             "ai.runtime": runtime_service,
             "ai.pipeline_sessions": pipeline_session_service,
-            "ai.gateway": virtual_key_service,
             "ai.run_cleanup.pipeline_platform_token": cleanup_pipeline_platform_token,
-            "ai.run_cleanup.ai_relay_lease": cleanup_relay_lease,
+            "agent.module_provider.ai_runtime": AiRuntimeModuleProvider(),
         }
+
+
+class AiRuntimeModuleProvider:
+    DEFAULT_NODE_VERSION = "24.11.0"
+
+    def get_module_specs(self, agent: dict[str, Any]) -> list[dict[str, Any]]:
+        if "ai" not in (agent.get("features") or []):
+            return []
+        from .config_schema import get_execution_config
+
+        version = str(get_execution_config().get("node_version") or "").strip()
+        if not version:
+            return []
+        os_name = str(agent.get("os") or agent.get("platform") or "").strip().lower()
+        bins = (
+            {"node": "node.exe", "npm": "npm.cmd"}
+            if os_name == "windows"
+            else {"node": "bin/node", "npm": "bin/npm"}
+        )
+        return [
+            {
+                "id": "runtime.node",
+                "kind": "tool",
+                "version": version,
+                "requires": [],
+                "bins": bins,
+                "entry": [],
+                "check": ["node", "--version"],
+            }
+        ]
+
+    def get_module_catalog(self) -> list[dict[str, Any]]:
+        from .config_schema import get_execution_config
+
+        version = str(get_execution_config().get("node_version") or "").strip()
+        return [
+            {
+                "id": "runtime.node",
+                "name": "Node.js 运行时",
+                "kind": "tool",
+                "source_type": "url",
+                "default_version": version or self.DEFAULT_NODE_VERSION,
+                "strip_components": 1,
+                "urls_by_platform": {
+                    "windows-x64": "https://nodejs.org/dist/v{version}/node-v{version}-win-x64.zip",
+                    "linux-x64": "https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.gz",
+                    "darwin-arm64": "https://nodejs.org/dist/v{version}/node-v{version}-darwin-arm64.tar.gz",
+                },
+                "bins": {"node": "bin/node"},
+                "check": ["node", "--version"],
+            }
+        ]

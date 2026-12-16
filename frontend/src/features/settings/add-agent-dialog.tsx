@@ -7,7 +7,6 @@ import {
   agentIdProblem,
   createAgent,
   suggestAgentId,
-  type ExecutionRunnerConfig,
   type GlobalAgentConfig,
 } from './config'
 
@@ -15,16 +14,14 @@ export type AddAgentDialogProps = {
   open: boolean
   providers: ProviderMeta[]
   existingIds: string[]
-  runners: Record<string, ExecutionRunnerConfig>
   onOpenChange: (open: boolean) => void
-  onCreate: (agent: GlobalAgentConfig, initialTab: 'basic' | 'auth') => void
+  onCreate: (agent: GlobalAgentConfig) => void
 }
 
 export function AddAgentDialog({
   open,
   providers,
   existingIds,
-  runners,
   onOpenChange,
   onCreate,
 }: AddAgentDialogProps) {
@@ -44,7 +41,6 @@ export function AddAgentDialog({
 
   const selectedProvider = providers.find((item) => item.provider === selectedProviderKey)
   const idProblem = agentIdProblem(id, [...existingIds, id])
-  const supportsBrowserLogin = Boolean(selectedProvider?.auth?.browser_login?.supported)
 
   const selectProvider = (provider: ProviderMeta) => {
     setSelectedProviderKey(provider.provider)
@@ -52,17 +48,14 @@ export function AddAgentDialog({
     setId(suggestAgentId(provider.provider, existingIds))
   }
 
-  const submit = (initialTab: 'basic' | 'auth') => {
+  const submit = () => {
     if (!selectedProvider || idProblem) return
-    const base = createAgent(selectedProvider, existingIds, runners)
-    onCreate(
-      {
-        ...base,
-        id: id.trim(),
-        name: name.trim() || selectedProvider.display_name || id.trim(),
-      },
-      initialTab,
-    )
+    const base = createAgent(selectedProvider, existingIds)
+    onCreate({
+      ...base,
+      id: id.trim(),
+      name: name.trim() || selectedProvider.display_name || id.trim(),
+    })
     onOpenChange(false)
   }
 
@@ -76,20 +69,10 @@ export function AddAgentDialog({
       footer={
         <>
           <Button onClick={() => onOpenChange(false)}>{t('common.cancel')}</Button>
-          {supportsBrowserLogin && (
-            <Button
-              variant="secondary-accent"
-              disabled={!selectedProvider || Boolean(idProblem)}
-              onClick={() => submit('auth')}
-            >
-              <span className="icon-[ri--login-box-line] size-4" />
-              {t('addDialog.createAndLogin')}
-            </Button>
-          )}
           <Button
             variant="primary"
             disabled={!selectedProvider || Boolean(idProblem)}
-            onClick={() => submit('basic')}
+            onClick={submit}
           >
             {t('addDialog.createAndConfigure')}
           </Button>
@@ -105,7 +88,6 @@ export function AddAgentDialog({
               const hasBrowser = Boolean(provider.auth?.browser_login?.supported)
               const hasApiKey =
                 (provider.credential_fields?.length ?? 0) > 0 || (provider.secret_env_keys?.length ?? 0) > 0
-              const prefersVpn = provider.default_runner === 'vpn'
               return (
                 <button
                   key={provider.provider}
@@ -141,11 +123,6 @@ export function AddAgentDialog({
                       </Badge>
                     )}
                     {hasApiKey && <Badge tone="gray">{t('addDialog.apiKeyBadge')}</Badge>}
-                    {prefersVpn && (
-                      <Badge tone="blue" icon="icon-[ri--shield-check-line]">
-                        {t('addDialog.vpnRecommended')}
-                      </Badge>
-                    )}
                   </div>
                 </button>
               )

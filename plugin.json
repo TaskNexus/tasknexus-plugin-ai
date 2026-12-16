@@ -1,7 +1,7 @@
 {
   "id": "ai",
-  "name": "AI Agent 底座",
-  "version": "2.8.0",
+  "name": "TaskNexus AI",
+  "version": "3.0.0",
   "description": "调度各平台 CLI Agent（Claude Code、Codex、Gemini 等，由厂商插件提供），提供 Web 对话、外部 PAT 接口与跨插件服务。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-ai",
@@ -13,7 +13,7 @@
     "mcp"
   ],
   "min_platform_version": "1.0.0",
-  "sdk_version": "^2.7.0",
+  "sdk_version": "^2.8.0",
   "backend": {
     "entry": "tasknexus_ai.plugin:AiPlugin",
     "app_label": "chat",

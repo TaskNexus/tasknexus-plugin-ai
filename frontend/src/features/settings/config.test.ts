@@ -2,14 +2,12 @@ import type { ProviderMeta, ProviderOptionField } from '@/service/ai'
 import {
   SECRET_MASK,
   agentIdProblem,
-  credentialFieldsProblem,
   credentialUrlProblem,
   dangerousFields,
   envKeyProblem,
   isDangerousValue,
   normalizeGlobalConfig,
   normalizeProjectConfig,
-  providerCredentialFields,
   secretEnvPayload,
   serializeGlobalConfig,
   serializeProjectConfig,
@@ -66,7 +64,7 @@ describe('dangerous options', () => {
 })
 
 describe('validation', () => {
-  it('checks env keys against the runner rules', () => {
+  it('checks env keys against forbidden rules', () => {
     expect(envKeyProblem('FOO_BAR1')).toBeNull()
     expect(envKeyProblem('foo')).toBe('invalid')
     expect(envKeyProblem('1ABC')).toBe('invalid')
@@ -75,11 +73,16 @@ describe('validation', () => {
     expect(envKeyProblem('DYLD_INSERT_LIBRARIES')).toBe('forbidden')
   })
 
-  it('checks agent ids', () => {
+  it('checks agent ids and node_version', () => {
     expect(agentIdProblem('claude-main', ['claude-main'])).toBeNull()
     expect(agentIdProblem('', [])).toBe('required')
     expect(agentIdProblem('../x', [])).toBe('invalid')
     expect(agentIdProblem('a', ['a', 'a'])).toBe('duplicate')
+    expect(validateGlobalConfig(normalizeGlobalConfig({ execution: { node_version: '24.11.0' } }))).toBeNull()
+    expect(validateGlobalConfig(normalizeGlobalConfig({ execution: { node_version: 'bad version!' } }))).toEqual({
+      agentIndex: null,
+      code: 'nodeVersionInvalid',
+    })
   })
 
   it('reports the first invalid agent of the global config', () => {
@@ -90,9 +93,6 @@ describe('validation', () => {
       ],
     })
     expect(validateGlobalConfig(config)).toEqual({ agentIndex: 1, code: 'env.forbidden' })
-    expect(
-      validateGlobalConfig(normalizeGlobalConfig({ execution: { mode: 'remote_runner', runner_url: '' } })),
-    ).toEqual({ agentIndex: null, code: 'runnerUrlRequired' })
   })
 
   it('splits agent-scoped and runtime-scoped option fields', () => {
@@ -109,70 +109,10 @@ describe('validation', () => {
     expect(runtimeFields.map((field) => field.key)).toEqual(['permission_mode', 'full_auto'])
   })
 
-  it('validates credential URLs and project atomic credential bundles', () => {
-    const fields = providerCredentialFields(claude)
+  it('validates credential URLs', () => {
     expect(credentialUrlProblem('')).toBeNull()
     expect(credentialUrlProblem('https://api.anthropic.com')).toBeNull()
     expect(credentialUrlProblem('ftp://bad.example.com')).toBe('invalidUrl')
-
-    expect(
-      credentialFieldsProblem(fields, { ANTHROPIC_BASE_URL: 'https://proxy.example.com' }, {}, [], {
-        requireSecretForUrl: true,
-      }),
-    ).toBe('urlRequiresSecret')
-    expect(
-      credentialFieldsProblem(
-        fields,
-        { ANTHROPIC_BASE_URL: 'https://proxy.example.com' },
-        { ANTHROPIC_API_KEY: SECRET_MASK },
-        ['ANTHROPIC_API_KEY'],
-        { requireSecretForUrl: true },
-      ),
-    ).toBeNull()
-    expect(
-      credentialFieldsProblem(
-        fields,
-        { ANTHROPIC_BASE_URL: 'https://proxy.example.com' },
-        { ANTHROPIC_API_KEY: 'sk-proj' },
-        [],
-        { requireSecretForUrl: true },
-      ),
-    ).toBeNull()
-
-    const badGlobal = normalizeGlobalConfig({
-      agents: [{ id: 'c', provider: 'claude', credentials: { ANTHROPIC_BASE_URL: 'not-a-url' } }],
-    })
-    expect(validateGlobalConfig(badGlobal, new Map([['claude', claude]]))).toEqual({
-      agentIndex: 0,
-      code: 'credentials.invalidUrl',
-    })
-  })
-
-  it('validates extra runners and agent runner references', () => {
-    const valid = normalizeGlobalConfig({
-      execution: {
-        runner_url: 'http://ai-agent-runner:8790',
-        runners: {
-          vpn: { label: 'VPN 出口', url: 'http://ai-agent-runner-vpn:8790', vpn: true },
-        },
-      },
-      agents: [{ id: 'claude-main', provider: 'claude', runner: 'vpn' }],
-    })
-    expect(validateGlobalConfig(valid)).toBeNull()
-
-    const badKey = normalizeGlobalConfig({
-      execution: {
-        runner_url: 'http://ai-agent-runner:8790',
-        runners: { default: { label: 'bad', url: 'http://x:8790', vpn: false } },
-      },
-    })
-    expect(validateGlobalConfig(badKey)).toEqual({ agentIndex: null, code: 'extraRunnerKeyInvalid' })
-
-    const missingRunner = normalizeGlobalConfig({
-      execution: { runner_url: 'http://ai-agent-runner:8790', runners: {} },
-      agents: [{ id: 'claude-main', provider: 'claude', runner: 'vpn' }],
-    })
-    expect(validateGlobalConfig(missingRunner)).toEqual({ agentIndex: 0, code: 'agentRunnerMissing' })
   })
 })
 
@@ -189,39 +129,32 @@ describe('secrets', () => {
 })
 
 describe('serialization', () => {
-  it('serializes the global config without leaking unknown options and keeps the runner token', () => {
-    const raw = {
-      execution: { runner_url: 'http://runner:8790', runner_token: SECRET_MASK },
+  it('serializes global config without unknown options or legacy runner/secret fields', () => {
+    const form = normalizeGlobalConfig({
+      execution: { node_version: ' 24.11.0 ' },
       agents: [
         {
           id: 'claude-main',
           provider: 'claude',
           extra_args: ['--verbose', ' ', ''],
           env: { FOO: 'bar' },
-          credentials: { ANTHROPIC_BASE_URL: ' https://proxy.example.com ', IGNORED_URL: 'https://no.example.com' },
-          secret_env: { ANTHROPIC_API_KEY: SECRET_MASK },
           options: { permission_mode: 'bypassPermissions', removed_option: 1, full_auto: 'true' },
           available_models: ['sonnet', 'sonnet', ' opus '],
         },
       ],
-    }
-    const baseline = normalizeGlobalConfig(raw)
-    const form = normalizeGlobalConfig(raw)
-    const payload = serializeGlobalConfig(form, baseline, new Map([['claude', claude]]), '')
-    expect(payload.execution.runner_token).toBe(SECRET_MASK)
+    })
+    const payload = serializeGlobalConfig(form, new Map([['claude', claude]]))
+    expect(payload.execution.node_version).toBe('24.11.0')
     expect(payload.agents[0]).toMatchObject({
       id: 'claude-main',
       name: 'claude-main',
       extra_args: ['--verbose'],
       env: { FOO: 'bar' },
-      credentials: { ANTHROPIC_BASE_URL: 'https://proxy.example.com' },
-      secret_env: { ANTHROPIC_API_KEY: SECRET_MASK },
       options: { permission_mode: 'bypassPermissions', full_auto: true },
       available_models: ['sonnet', 'opus'],
     })
-    expect(serializeGlobalConfig(form, baseline, new Map(), 'new-token').execution.runner_token).toBe(
-      'new-token',
-    )
+    expect('secret_env' in payload.agents[0]).toBe(false)
+    expect('credentials' in payload.agents[0]).toBe(false)
   })
 
   it('clears models when the provider does not support model override', () => {
@@ -231,65 +164,53 @@ describe('serialization', () => {
       supports_model_override: false,
       suggested_models: [],
     }
-    const raw = {
-      agents: [
-        {
-          id: 'dsh',
-          provider: 'deepseek',
-          default_model: 'stale-model',
-          available_models: ['stale-model'],
-        },
-      ],
-    }
-    const baseline = normalizeGlobalConfig(raw)
     const payload = serializeGlobalConfig(
-      normalizeGlobalConfig(raw),
-      baseline,
+      normalizeGlobalConfig({
+        agents: [
+          {
+            id: 'dsh',
+            provider: 'deepseek',
+            default_model: 'stale-model',
+            available_models: ['stale-model'],
+          },
+        ],
+      }),
       new Map([['deepseek', fixedProvider]]),
-      '',
     )
     expect(payload.agents[0].default_model).toBe('')
     expect(payload.agents[0].available_models).toEqual([])
   })
 
-  it('serializes only restricted project fields and drops empty overrides', () => {
-    const baseline = normalizeProjectConfig({
+  it('serializes restricted project fields including execution_agent_ids', () => {
+    const form = normalizeProjectConfig({
       inherit_global_agents: false,
       bound_agent_ids: ['claude-main'],
-      agent_overrides: { 'claude-main': { secret_env: { ANTHROPIC_API_KEY: SECRET_MASK } } },
-    })
-    const form = {
-      ...baseline,
       default_agent_id: 'claude-main',
+      execution_agent_ids: [3, 7, 3],
       agent_overrides: {
         'claude-main': {
           default_model: 'opus',
           timeout_seconds: 600,
-          credentials: { ANTHROPIC_BASE_URL: ' https://proj.example.com ' },
-          secret_env: {},
           default_options: { permission_mode: 'acceptEdits', model_provider: 'gemini' },
         },
-        codex: { default_model: '', timeout_seconds: 0, credentials: {}, secret_env: {}, default_options: {} },
-        gone: { default_model: 'opus', timeout_seconds: 0, credentials: {}, secret_env: {}, default_options: {} },
+        codex: { default_model: '', timeout_seconds: 0, default_options: {} },
+        gone: { default_model: 'opus', timeout_seconds: 0, default_options: {} },
       },
-    }
-    const payload = serializeProjectConfig(form, baseline, {
+    })
+    const payload = serializeProjectConfig(form, {
       knownAgentIds: ['claude-main', 'codex'],
-      secretKeysFor: (agentId) => (agentId === 'claude-main' ? ['ANTHROPIC_API_KEY'] : []),
-      credentialKeysFor: (agentId) => (agentId === 'claude-main' ? ['ANTHROPIC_BASE_URL'] : []),
       runtimeOptionFieldsFor: (agentId) => (agentId === 'claude-main' ? [permissionMode] : []),
     })
     expect(payload).toEqual({
       inherit_global_agents: false,
       bound_agent_ids: ['claude-main'],
       default_agent_id: 'claude-main',
+      execution_agent_ids: [3, 7],
       allow_workspace_dangerous_mode: false,
       agent_overrides: {
         'claude-main': {
           default_model: 'opus',
           timeout_seconds: 600,
-          credentials: { ANTHROPIC_BASE_URL: 'https://proj.example.com' },
-          secret_env: { ANTHROPIC_API_KEY: '' },
           default_options: { permission_mode: 'acceptEdits' },
         },
       },

@@ -1,10 +1,3 @@
-"""后台 worker ai_run_reaper：回收孤儿运行、清理过期事件。
-
-- running 且心跳超过 HEARTBEAT_TIMEOUT_SECONDS：worker 已丢失，置为 failed 并通知 Runner 终止。
-- queued 超过 QUEUED_TIMEOUT_SECONDS 未被领取：置为 failed。
-- 已结束超过 EVENT_RETENTION_HOURS 的运行：删除 AgentRunEvent（最终结果保存在 ChatMessage）。
-"""
-
 from __future__ import annotations
 
 import logging

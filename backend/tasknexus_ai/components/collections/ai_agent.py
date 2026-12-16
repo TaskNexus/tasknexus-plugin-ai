@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import secrets
 from datetime import timedelta
 from typing import Any
@@ -28,7 +27,6 @@ from users.models import PersonalAccessToken
 
 PLATFORM_TOKEN_PREFIX = "tnpat_"
 PLATFORM_TOKEN_NAME_PREFIX = "tn-platform-mcp:task:"
-DEFAULT_INTERNAL_BACKEND_URL = "http://backend:8000"
 VALID_INTERACTIVE_MODES = frozenset({"auto", "on_decision", "always"})
 VALID_TIMEOUT_ACTIONS = frozenset({"approve_current", "reject"})
 DEFAULT_HUMAN_WAIT_TIMEOUT_SECONDS = 300
@@ -88,11 +86,6 @@ def cleanup_pipeline_platform_token(payload: dict[str, Any]) -> None:
         id=int(token_id),
         name__startswith=PLATFORM_TOKEN_NAME_PREFIX,
     ).delete()
-
-
-def _internal_backend_url() -> str:
-    configured = str(os.environ.get("TASKNEXUS_INTERNAL_BACKEND_URL") or "").strip().rstrip("/")
-    return configured or DEFAULT_INTERNAL_BACKEND_URL
 
 
 def _issue_task_platform_token(user, task_id: int, timeout_seconds: int) -> tuple[str, int]:
@@ -226,7 +219,7 @@ class AiAgentRunService(Service):
                 type="boolean",
                 required=False,
                 schema=BooleanItemSchema(
-                    description="开启后直接在当前客户端工作区目录运行本地官方 CLI，模型请求经后端 AI 中转站网关转发"
+                    description="开启后直接在当前客户端工作区目录运行本地官方 CLI，使用该构建机配置的厂商账号直连或经本机 VPN 访问"
                 ),
             ),
             self.InputItem(
@@ -351,10 +344,8 @@ class AiAgentRunService(Service):
 
     def execute(self, data: DataObject, parent_data: DataObject) -> bool:
         from tasknexus_ai.config_schema import AgentConfigError, resolve_project_agent
-        from tasknexus_ai.models import AiVirtualKey, PipelineNodeSession
+        from tasknexus_ai.models import AiMachineAccount, PipelineNodeSession
         from tasknexus_ai.services import AgentRunError, runtime_service
-        from tasknexus_ai.services.relay_gateway import virtual_key_service
-        from tasknexus_ai.services.relay_specs import resolve_relay_spec
         from tasknexus_ai.services.runtime import cleanup_run_resources
 
         root_task = (
@@ -415,20 +406,13 @@ class AiAgentRunService(Service):
             default=False,
         )
         execution_target = ""
-        raw_relay_key = ""
         workspace_id: int | None = None
-        site_url = get_site_url() if run_in_workspace else ""
+        site_url = str(get_site_url() or "").strip().rstrip("/")
         backend_node_id = str(getattr(self, "id", "") or "")
         requested_agent_id = _as_str(data.get_one_of_inputs("agent_id"))
 
         try:
             if run_in_workspace:
-                if not site_url:
-                    raise AgentRunError(
-                        "未配置平台对外站点地址（site_url），无法为构建机生成 AI 中转站和平台 MCP 地址。",
-                        code="site_url_missing",
-                        status=400,
-                    )
                 task_runner_service = get_service("client_agent.task_runner")
                 if task_runner_service is None:
                     raise AgentRunError("客户端代理任务调度服务未就绪。", code="provider_unavailable", status=503)
@@ -451,32 +435,18 @@ class AiAgentRunService(Service):
                         status=503,
                     )
                 try:
-                    resolved_agent = resolve_project_agent(project.id, requested_agent_id, include_secrets=True)
-                    resolve_relay_spec(resolved_agent)
-                except (AgentConfigError, ValueError) as exc:
-                    raise AgentRunError(str(exc), code="relay_unsupported", status=400) from exc
-
-                raw_relay_key, vk_instance = virtual_key_service.issue_virtual_key(
-                    user=user,
-                    project_id=project.id,
-                    name=f"pipeline-task-{root_task.id}-node-{backend_node_id}"[:128],
-                    key_type=AiVirtualKey.KEY_TYPE_EPHEMERAL,
-                    agent_id=resolved_agent.id,
-                    rpm_limit=120,
-                    ttl_seconds=effective_ttl + 600,
-                    metadata={
-                        "task_id": root_task.id,
-                        "pipeline_id": str(self.root_pipeline_id or ""),
-                        "node_id": backend_node_id,
-                    },
-                    skip_permission_check=True,
-                )
-                cleanup_handlers.append(
-                    {
-                        "handler": "ai_relay_lease",
-                        "payload": {"virtual_key_id": vk_instance.id},
-                    }
-                )
+                    resolved_agent = resolve_project_agent(project.id, requested_agent_id)
+                except AgentConfigError as exc:
+                    raise AgentRunError(str(exc), code="provider_unavailable", status=503) from exc
+                if not AiMachineAccount.objects.filter(
+                    client_agent_id=int(workspace_target["agent_id"]),
+                    provider_key=resolved_agent.provider_key,
+                ).exists():
+                    raise AgentRunError(
+                        f"工作区所在构建机 {workspace_target.get('agent_name') or workspace_target['agent_id']} 未配置厂商 {resolved_agent.provider_key} 的 AI 账号。",
+                        code="account_missing",
+                        status=400,
+                    )
                 workspace_id = workspace_target.get("workspace_id")
                 execution_target = f"client_agent:{workspace_target['agent_id']}:{workspace_target['workspace_name']}"
                 caller_meta["workspace_agent_id"] = workspace_target["agent_id"]
@@ -484,12 +454,17 @@ class AiAgentRunService(Service):
                 caller_meta["workspace_name"] = workspace_target["workspace_name"]
                 if workspace_id is not None:
                     caller_meta["workspace_id"] = workspace_id
-                caller_meta["relay_virtual_key_id"] = vk_instance.id
                 capabilities.append(
                     f"客户端工作区 CLI ({workspace_target['agent_name']}/{workspace_target['workspace_name']})"
                 )
 
             if _as_bool(data.get_one_of_inputs("enable_platform_mcp"), default=False):
+                if not site_url:
+                    raise AgentRunError(
+                        "未配置平台对外站点地址（site_url），无法为构建机生成平台 MCP 地址。",
+                        code="site_url_missing",
+                        status=400,
+                    )
                 raw_token, token_id = _issue_task_platform_token(user, root_task.id, effective_ttl)
                 caller_meta["platform_token_id"] = token_id
                 cleanup_handlers.append(
@@ -498,7 +473,7 @@ class AiAgentRunService(Service):
                         "payload": {"platform_token_id": token_id},
                     }
                 )
-                platform_mcp_url = f"{site_url}/mcp" if run_in_workspace else f"{_internal_backend_url()}/mcp"
+                platform_mcp_url = f"{site_url}/mcp"
                 platform_mcp_headers = {"Authorization": f"Bearer {raw_token}"}
                 platform_mcp_tools = _as_str(data.get_one_of_inputs("platform_mcp_tools"))
                 if platform_mcp_tools:
@@ -564,17 +539,14 @@ class AiAgentRunService(Service):
                 timeout_seconds=timeout_seconds,
                 defer_cleanup=True,
                 execution_target=execution_target,
-                relay_virtual_key=raw_relay_key,
             )
 
             frontend_node_id, node_name = _resolve_frontend_node_meta(root_task, backend_node_id)
             node_runtime_payload: dict[str, Any] = {}
             if mcp_servers:
                 node_runtime_payload["mcp_servers"] = mcp_servers
-            if execution_target:
-                node_runtime_payload["execution_target"] = execution_target
-            if raw_relay_key:
-                node_runtime_payload["relay_virtual_key"] = raw_relay_key
+            if run.execution_target:
+                node_runtime_payload["execution_target"] = run.execution_target
             if workspace_id is not None:
                 node_runtime_payload["workspace_id"] = workspace_id
             node_runtime_encrypted = (

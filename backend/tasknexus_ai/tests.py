@@ -14,7 +14,7 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from plugin_system.crypto import decrypt_secret, encrypt_secret
+from plugin_system.crypto import encrypt_secret
 from plugin_system.models import PluginGlobalConfig
 from plugin_system.sdk.services import register_service, unregister_service
 from projects.models import Project, ProjectMember, ProjectPluginConfig
@@ -22,7 +22,6 @@ from users.models import User
 from users.personal_access_tokens import create_personal_access_token
 
 from .config_schema import (
-    SECRET_MASK,
     AgentConfigError,
     normalize_global_config,
     normalize_project_config,
@@ -30,10 +29,12 @@ from .config_schema import (
     serialize_global_config,
 )
 from .events import RunEventWriter
-from .models import AgentRun, AgentRunEvent, ChatMessage, ChatSession
+from .models import AgentRun, AgentRunEvent, AiMachineAccount, ChatMessage, ChatSession
 from .reaper import reap_orphan_runs
+from .runners import TransportError
 from .services import AgentRunError, runtime_service
 from .services import executor as executor_module
+from .services.machine_accounts import encrypt_secret_env
 from .stream_views import stream_run_events
 
 
@@ -102,19 +103,6 @@ class FakeProvider:
     def create_parse_state(self):
         return {}
 
-    def get_relay_spec(self, env):
-        return {
-            "protocol": "openai",
-            "upstream_base_url": str(env.get("FAKE_BASE_URL") or "https://fake.upstream.example"),
-            "upstream_headers": {"Authorization": f"Bearer {env['FAKE_API_KEY']}"} if env.get("FAKE_API_KEY") else {},
-            "base_url_env_key": "FAKE_BASE_URL",
-            "client_key_env_key": "FAKE_API_KEY",
-            "clear_env_keys": (),
-            "relay_path_suffix": "",
-            "strip_auth_headers": ("authorization", "x-api-key"),
-            "strip_query_keys": (),
-        }
-
     def build_command(self, request):
         self.requests.append(dict(request))
         argv = [request["executable"], "--json"]
@@ -174,21 +162,80 @@ class FakeTransport:
         return {"ok": True, "return_code": 0, "stdout": "fake 1.0\n", "stderr": "", "error": ""}
 
 
+class FakeModulesService:
+    def __init__(self, agents=None):
+        self.agents = {
+            agent["id"]: dict(agent)
+            for agent in (
+                agents
+                if agents is not None
+                else [
+                    {
+                        "id": 1,
+                        "name": "agent-1",
+                        "status": "ONLINE",
+                        "os": "linux",
+                        "arch": "x64",
+                        "agent_version": "0.3.0",
+                        "features": ["ai"],
+                        "modules_state": [{"id": "ai.fake", "version": "1.0.0", "state": "installed"}],
+                    }
+                ]
+            )
+        }
+        self.synced = []
+
+    def get_agent_info(self, agent_id):
+        info = self.agents.get(int(agent_id))
+        return dict(info) if info is not None else None
+
+    def is_module_ready(self, agent_id, module_id):
+        info = self.agents.get(int(agent_id))
+        if info is None:
+            return False
+        return any(
+            item.get("id") == module_id and item.get("state") in ("installed", "running")
+            for item in (info.get("modules_state") or [])
+        )
+
+    def list_agents(self, feature=""):
+        items = list(self.agents.values())
+        if feature:
+            items = [item for item in items if feature in (item.get("features") or [])]
+        return [dict(item) for item in items]
+
+    def trigger_sync(self, agent_id):
+        self.synced.append(int(agent_id))
+        return True
+
+
 class AiTestMixin:
     def setUp(self):
         super().setUp()
         self.provider = FakeProvider()
+        self.modules = FakeModulesService()
         register_service("ai.provider.fake", self.provider)
+        register_service("client_agent.modules", self.modules)
         self.addCleanup(unregister_service, "ai.provider.fake")
+        self.addCleanup(unregister_service, "client_agent.modules")
         self.owner = User.objects.create_user(username="ai_owner", password="pwd", platform_role="OWNER")
         self.dev = User.objects.create_user(username="ai_dev", password="pwd", platform_role="DEVELOPER")
         self.reporter = User.objects.create_user(username="ai_reporter", password="pwd", platform_role="DEVELOPER")
         self.project = Project.objects.create(name="AiProj", description="", created_by=self.owner)
         ProjectMember.objects.create(project=self.project, user=self.dev, role="DEVELOPER")
         ProjectMember.objects.create(project=self.project, user=self.reporter, role="REPORTER")
+        self.machine_account = AiMachineAccount.objects.create(
+            client_agent_id=1,
+            provider_key="fake",
+            auth_mode="api_key",
+            secret_env_encrypted=encrypt_secret_env({"FAKE_API_KEY": "global-key"}),
+            max_concurrency=4,
+            egress="direct",
+            status="ready",
+        )
         self.save_global(
             {
-                "execution": {"mode": "remote_runner", "runner_url": "http://runner:8790", "runner_token": "tok"},
+                "execution": {"node_version": "24.11.0"},
                 "agents": [
                     {
                         "id": "fake-main",
@@ -197,21 +244,26 @@ class AiTestMixin:
                         "available_models": ["m1", "m2"],
                         "default_model": "m1",
                         "env": {"FOO": "bar"},
-                        "secret_env": {"FAKE_API_KEY": "global-key"},
-                        "options": {"mode": "yolo"},
+                        "options": {"mode": "safe"},
                     }
                 ],
             }
         )
+        self.set_project_config(execution_agent_ids=[1])
         self.transport = FakeTransport()
         for target in (
             "tasknexus_ai.services.executor.get_transport",
             "tasknexus_ai.services.runtime.get_transport",
-            "tasknexus_ai.services.auth_service.get_transport",
         ):
             patcher = patch(target, return_value=self.transport)
             patcher.start()
             self.addCleanup(patcher.stop)
+        check_patcher = patch(
+            "tasknexus_ai.runners.client_agent.ClientAgentTransport.check",
+            side_effect=lambda *args, **kwargs: self.transport.check(*args, **kwargs),
+        )
+        check_patcher.start()
+        self.addCleanup(check_patcher.stop)
         enqueue = patch(
             "tasknexus_ai.tasks.execute_agent_run.apply_async",
             side_effect=lambda args, **kwargs: executor_module.execute_agent_run(args[0]),
@@ -224,6 +276,22 @@ class AiTestMixin:
         PluginGlobalConfig.objects.update_or_create(plugin_id="ai", defaults={"config": config, "secrets": secrets})
         return config, secrets
 
+    def set_project_config(self, **overrides):
+        base = {
+            "inherit_global_agents": True,
+            "bound_agent_ids": [],
+            "default_agent_id": "",
+            "execution_agent_ids": [1],
+            "agent_overrides": {},
+            "allow_workspace_dangerous_mode": False,
+        }
+        base.update(overrides)
+        ProjectPluginConfig.objects.update_or_create(
+            project=self.project,
+            plugin_id="ai",
+            defaults={"config": base, "secrets": {}},
+        )
+
     def start(self, user=None, **kwargs):
         kwargs.setdefault("project_id", self.project.id)
         kwargs.setdefault("prompt", "hello")
@@ -235,21 +303,42 @@ class AiTestMixin:
 
 
 class ConfigTests(AiTestMixin, TestCase):
-    def test_global_secrets_are_encrypted_masked_and_kept(self):
-        record = PluginGlobalConfig.objects.get(plugin_id="ai")
-        self.assertEqual(decrypt_secret(record.secrets["runner_token"]), "tok")
-        serialized = serialize_global_config(record.config, record.secrets)
-        self.assertEqual(serialized["execution"]["runner_token"], SECRET_MASK)
-        self.assertEqual(serialized["agents"][0]["secret_env"], {"FAKE_API_KEY": SECRET_MASK})
-        raw = dict(serialized)
-        _, secrets = normalize_global_config(raw, record.secrets)
-        self.assertEqual(secrets, record.secrets)
+    def test_global_config_normalizes_node_version_and_strips_legacy_fields(self):
+        config, secrets = normalize_global_config(
+            {
+                "execution": {"node_version": "24.11.0", "max_concurrency": 6},
+                "agents": [{"id": "fake-main", "provider": "fake", "env": {"FOO": "bar"}}],
+            }
+        )
+        self.assertEqual(secrets, {})
+        self.assertEqual(config["execution"]["node_version"], "24.11.0")
+        self.assertEqual(config["execution"]["max_concurrency"], 6)
+        serialized = serialize_global_config(
+            {
+                "execution": {"node_version": "24.11.0"},
+                "agents": [
+                    {
+                        "id": "fake-main",
+                        "provider": "fake",
+                        "home_dir": "/old",
+                        "secret_env": {"FAKE_API_KEY": "x"},
+                        "credentials": {"FAKE_BASE_URL": "https://x"},
+                    }
+                ],
+            }
+        )
+        agent = serialized["agents"][0]
+        self.assertNotIn("home_dir", agent)
+        self.assertNotIn("secret_env", agent)
+        self.assertNotIn("credentials", agent)
 
-    def test_global_rejects_forbidden_env_and_unknown_secret_key(self):
-        for agent_patch in ({"env": {"LD_PRELOAD": "/x.so"}}, {"env": {"PATH": "/tmp"}}, {"secret_env": {"OTHER": "x"}}):
+    def test_global_rejects_forbidden_env_and_invalid_node_version(self):
+        for agent_patch in ({"env": {"LD_PRELOAD": "/x.so"}}, {"env": {"PATH": "/tmp"}}):
             agent = {"id": "a", "provider": "fake", **agent_patch}
             with self.assertRaises(AgentConfigError):
                 normalize_global_config({"agents": [agent]})
+        with self.assertRaises(AgentConfigError):
+            normalize_global_config({"execution": {"node_version": "../bad"}, "agents": []})
 
     def test_project_cannot_override_executable_env_or_options(self):
         for key in ("executable", "env", "extra_args", "options"):
@@ -258,7 +347,7 @@ class ConfigTests(AiTestMixin, TestCase):
         with self.assertRaises(AgentConfigError):
             normalize_project_config(self.project.id, {"executable": "/bin/sh"})
 
-    def test_project_ignores_legacy_workspace_and_knowledge_fields_and_validates_default_options(self):
+    def test_project_ignores_legacy_fields_and_validates_default_options(self):
         config, _ = normalize_project_config(
             self.project.id,
             {
@@ -267,6 +356,8 @@ class ConfigTests(AiTestMixin, TestCase):
                         "working_dir": "/data/workspaces/999/repo",
                         "knowledge_dataset_ids": ["ds-1"],
                         "knowledge_retrieval_mode": "mcp",
+                        "credentials": {"FAKE_BASE_URL": "https://legacy.example.com"},
+                        "secret_env": {"FAKE_API_KEY": "legacy-key"},
                         "default_options": {"mode": "edit"},
                     }
                 }
@@ -279,21 +370,25 @@ class ConfigTests(AiTestMixin, TestCase):
                 {"agent_overrides": {"fake-main": {"default_options": {"channel_route": "direct"}}}},
             )
 
-    def test_project_model_and_secret_rules(self):
+    def test_project_model_and_execution_agent_ids_rules(self):
         with self.assertRaises(AgentConfigError):
             normalize_project_config(self.project.id, {"agent_overrides": {"fake-main": {"default_model": "not-allowed"}}})
         with self.assertRaises(AgentConfigError):
-            normalize_project_config(self.project.id, {"agent_overrides": {"fake-main": {"secret_env": {"OTHER": "x"}}}})
+            normalize_project_config(self.project.id, {"execution_agent_ids": [0]})
+        with self.assertRaises(AgentConfigError):
+            normalize_project_config(self.project.id, {"execution_agent_ids": "bad"})
         config, secrets = normalize_project_config(
             self.project.id,
-            {"agent_overrides": {"fake-main": {"default_model": "m2", "secret_env": {"FAKE_API_KEY": "proj-key"}}}},
+            {"execution_agent_ids": [2, "1", 2], "agent_overrides": {"fake-main": {"default_model": "m2"}}},
         )
-        ProjectPluginConfig.objects.create(project=self.project, plugin_id="ai", config=config, secrets=secrets)
+        self.assertEqual(secrets, {})
+        self.assertEqual(config["execution_agent_ids"], [2, 1])
+        ProjectPluginConfig.objects.update_or_create(
+            project=self.project, plugin_id="ai", defaults={"config": config, "secrets": secrets}
+        )
         agent = resolve_project_agent(self.project.id, "fake-main")
         self.assertEqual(agent.default_model, "m2")
-        self.assertEqual(agent.env["FAKE_API_KEY"], "proj-key")
         self.assertEqual(agent.env["FOO"], "bar")
-        self.assertEqual(agent.home_dir, "/data/home/fake-main")
 
     def test_project_config_exposes_readonly_execution_fields_and_ignores_them_on_save(self):
         from .config_schema import serialize_project_config
@@ -312,110 +407,13 @@ class ConfigTests(AiTestMixin, TestCase):
         self.assertNotIn("env", agents[0])
 
     def test_unbound_agent_unavailable_when_not_inheriting(self):
-        ProjectPluginConfig.objects.create(
-            project=self.project, plugin_id="ai", config={"inherit_global_agents": False, "bound_agent_ids": []}, secrets={}
-        )
+        self.set_project_config(inherit_global_agents=False, bound_agent_ids=[])
         with self.assertRaises(AgentConfigError):
             resolve_project_agent(self.project.id, "fake-main")
-
-    def test_global_and_project_credentials_and_atomic_bundle_isolation(self):
-        self.save_global(
-            {
-                "execution": {"mode": "remote_runner", "runner_url": "http://runner:8790", "runner_token": "tok"},
-                "agents": [
-                    {
-                        "id": "fake-main",
-                        "name": "Fake",
-                        "provider": "fake",
-                        "available_models": ["m1", "m2"],
-                        "default_model": "m1",
-                        "env": {"FOO": "bar", "FAKE_API_KEY": "leaked-env-key"},
-                        "credentials": {"FAKE_BASE_URL": "https://global.example.com"},
-                        "secret_env": {"FAKE_API_KEY": "global-key"},
-                    }
-                ],
-            }
-        )
-        with self.assertRaises(AgentConfigError):
-            normalize_global_config(
-                {"agents": [{"id": "bad", "provider": "fake", "credentials": {"FAKE_BASE_URL": "ftp://bad"}}]}
-            )
-        with self.assertRaises(AgentConfigError):
-            normalize_project_config(
-                self.project.id,
-                {"agent_overrides": {"fake-main": {"credentials": {"FAKE_BASE_URL": "https://evil.example.com"}}}},
-            )
-
-        config, secrets = normalize_project_config(
-            self.project.id,
-            {
-                "agent_overrides": {
-                    "fake-main": {
-                        "credentials": {"FAKE_BASE_URL": "https://proj.example.com"},
-                        "secret_env": {"FAKE_API_KEY": "proj-key"},
-                    }
-                }
-            },
-        )
-        ProjectPluginConfig.objects.create(project=self.project, plugin_id="ai", config=config, secrets=secrets)
-        agent = resolve_project_agent(self.project.id, "fake-main")
-        self.assertEqual(agent.env["FAKE_BASE_URL"], "https://proj.example.com")
-        self.assertEqual(agent.env["FAKE_API_KEY"], "proj-key")
-        self.assertEqual(agent.env["FOO"], "bar")
-        self.assertEqual(agent.home_dir, f"/data/home/fake-main/project_{self.project.id}")
-
-        ProjectPluginConfig.objects.filter(project=self.project, plugin_id="ai").update(
-            config={"inherit_global_agents": True, "bound_agent_ids": [], "default_agent_id": "", "agent_overrides": {}},
-            secrets={"agent_secret_env:fake-main:FAKE_API_KEY": encrypt_secret("proj-only-key")},
-        )
-        agent_key_only = resolve_project_agent(self.project.id, "fake-main")
-        self.assertEqual(agent_key_only.env["FAKE_API_KEY"], "proj-only-key")
-        self.assertNotIn("FAKE_BASE_URL", agent_key_only.env)
-        self.assertEqual(agent_key_only.home_dir, "/data/home/fake-main")
-
-    def test_project_save_preserves_existing_secrets_when_provider_disabled(self):
-        config, secrets = normalize_project_config(
-            self.project.id,
-            {
-                "agent_overrides": {
-                    "fake-main": {
-                        "credentials": {"FAKE_BASE_URL": "https://proj.example.com"},
-                        "secret_env": {"FAKE_API_KEY": "proj-key"},
-                    }
-                }
-            },
-        )
-        unregister_service("ai.provider.fake")
-        try:
-            saved_config, saved_secrets = normalize_project_config(
-                self.project.id,
-                {
-                    "agent_overrides": {
-                        "fake-main": {
-                            "credentials": {"FAKE_BASE_URL": "https://proj.example.com"},
-                            "secret_env": {"FAKE_API_KEY": SECRET_MASK},
-                        }
-                    }
-                },
-                existing_secrets=secrets,
-                existing_config=config,
-            )
-            self.assertEqual(saved_secrets, secrets)
-            self.assertEqual(saved_config["agent_overrides"]["fake-main"]["credentials"], {"FAKE_BASE_URL": "https://proj.example.com"})
-            with self.assertRaises(AgentConfigError):
-                normalize_project_config(
-                    self.project.id,
-                    {"agent_overrides": {"fake-main": {"secret_env": {"FAKE_API_KEY": "new-key"}}}},
-                    existing_secrets=secrets,
-                    existing_config=config,
-                )
-        finally:
-            register_service("ai.provider.fake", self.provider)
 
     def test_resolve_model_rejects_flag_injection_even_without_allowlist(self):
         self.save_global(
             {
-                "execution": {"mode": "remote_runner", "runner_url": "http://runner:8790", "runner_token": "tok"},
                 "agents": [{"id": "free-model", "name": "Free", "provider": "fake", "available_models": []}],
             }
         )
@@ -431,7 +429,8 @@ class RunLifecycleTests(AiTestMixin, TestCase):
         run, session = self.start()
         self.assertEqual(run.status, AgentRun.STATUS_SUCCEEDED)
         self.assertEqual(session.native_session_id, "native-1")
-        self.assertEqual(session.working_dir, f"/data/workspaces/p_{self.project.id}/s_{session.id}")
+        self.assertEqual(session.client_agent_id, 1)
+        self.assertEqual(run.execution_target, "client_agent:1:ai-sandbox")
         call = self.transport.calls[0]
         self.assertEqual(call["stdin"], "hello")
         self.assertEqual(call["env"]["FAKE_API_KEY"], "global-key")
@@ -440,7 +439,7 @@ class RunLifecycleTests(AiTestMixin, TestCase):
         self.assertEqual(reply.content, "Hello")
         self.assertEqual(reply.metadata["usage"]["output_tokens"], 5)
         self.assertEqual(run.usage["output_tokens"], 5)
-        self.assertEqual(self.provider.requests[0]["options"], {"mode": "yolo"})
+        self.assertEqual(self.provider.requests[0]["options"], {"mode": "safe"})
 
         run2, _ = self.start(session_id=session.id, prompt="again")
         self.assertEqual(run2.status, AgentRun.STATUS_SUCCEEDED)
@@ -481,30 +480,53 @@ class RunLifecycleTests(AiTestMixin, TestCase):
         self.assertEqual(ctx.exception.status, 403)
 
     def test_session_busy_and_concurrency_limits(self):
-        session = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main")
+        session = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main", client_agent_id=1)
         AgentRun.objects.create(
-            session=session, user=self.dev, project_id=self.project.id, agent_id="fake-main", provider="fake", status="running"
+            session=session,
+            user=self.dev,
+            project_id=self.project.id,
+            agent_id="fake-main",
+            provider="fake",
+            execution_target="client_agent:1:ai-sandbox",
+            status="running",
         )
         with self.assertRaises(AgentRunError) as ctx:
             runtime_service.start_run(user=self.dev, project_id=self.project.id, prompt="x", session_id=session.id)
         self.assertEqual(ctx.exception.status, 409)
 
-        other = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main")
+        other = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main", client_agent_id=1)
         AgentRun.objects.create(
-            session=other, user=self.dev, project_id=self.project.id, agent_id="fake-main", provider="fake", status="queued"
+            session=other,
+            user=self.dev,
+            project_id=self.project.id,
+            agent_id="fake-main",
+            provider="fake",
+            execution_target="client_agent:1:ai-sandbox",
+            status="queued",
         )
         with self.assertRaises(AgentRunError) as ctx:
             runtime_service.start_run(user=self.dev, project_id=self.project.id, prompt="x")
         self.assertEqual(ctx.exception.status, 429)
 
     def test_cancel_queued_and_running(self):
-        session = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main")
+        session = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main", client_agent_id=1)
         queued = AgentRun.objects.create(
-            session=session, user=self.dev, project_id=self.project.id, agent_id="fake-main", provider="fake"
+            session=session,
+            user=self.dev,
+            project_id=self.project.id,
+            agent_id="fake-main",
+            provider="fake",
+            execution_target="client_agent:1:ai-sandbox",
         )
         self.assertEqual(runtime_service.cancel_run(user=self.dev, run_id=queued.id).status, AgentRun.STATUS_CANCELLED)
         running = AgentRun.objects.create(
-            session=session, user=self.dev, project_id=self.project.id, agent_id="fake-main", provider="fake", status="running"
+            session=session,
+            user=self.dev,
+            project_id=self.project.id,
+            agent_id="fake-main",
+            provider="fake",
+            execution_target="client_agent:1:ai-sandbox",
+            status="running",
         )
         result = runtime_service.cancel_run(user=self.dev, run_id=running.id)
         self.assertTrue(result.cancel_requested)
@@ -513,9 +535,14 @@ class RunLifecycleTests(AiTestMixin, TestCase):
             runtime_service.cancel_run(user=self.owner, run_id=running.id)
 
     def test_cancel_race_when_queued_becomes_running_notifies_runner(self):
-        session = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main")
+        session = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main", client_agent_id=1)
         run = AgentRun.objects.create(
-            session=session, user=self.dev, project_id=self.project.id, agent_id="fake-main", provider="fake"
+            session=session,
+            user=self.dev,
+            project_id=self.project.id,
+            agent_id="fake-main",
+            provider="fake",
+            execution_target="client_agent:1:ai-sandbox",
         )
         original_get_run = runtime_service.get_run
 
@@ -572,6 +599,11 @@ class RunLifecycleTests(AiTestMixin, TestCase):
         legacy = ChatSession.objects.create(user=self.dev, project_id=self.project.id)
         with self.assertRaises(AgentRunError):
             runtime_service.start_run(user=self.dev, project_id=self.project.id, prompt="x", session_id=legacy.id)
+        legacy_flagged = ChatSession.objects.create(
+            user=self.dev, project_id=self.project.id, agent_id="fake-main", legacy=True
+        )
+        with self.assertRaises(AgentRunError):
+            runtime_service.start_run(user=self.dev, project_id=self.project.id, prompt="x", session_id=legacy_flagged.id)
 
     def test_external_session_key_reuses_session(self):
         run1, session1 = self.start(external_session_key="ticket-1")
@@ -606,7 +638,8 @@ class RunLifecycleTests(AiTestMixin, TestCase):
 
 class EventAndReaperTests(AiTestMixin, TestCase):
     def _running_run(self, **kwargs):
-        session = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main")
+        session = ChatSession.objects.create(user=self.dev, project_id=self.project.id, agent_id="fake-main", client_agent_id=1)
+        kwargs.setdefault("execution_target", "client_agent:1:ai-sandbox")
         return AgentRun.objects.create(
             session=session, user=self.dev, project_id=self.project.id, agent_id="fake-main", provider="fake", **kwargs
         )
@@ -770,7 +803,15 @@ class ApiTests(AiTestMixin, APITestCase):
     def test_global_check_requires_platform_permission(self):
         response = self.client.post("/api/ai/agents/check/", {"agent_id": "fake-main"}, format="json", HTTP_AUTHORIZATION=self._jwt(self.dev))
         self.assertEqual(response.status_code, 403)
-        response = self.client.post("/api/ai/agents/check/", {"agent_id": "fake-main"}, format="json", HTTP_AUTHORIZATION=self._jwt(self.owner))
+        missing = self.client.post("/api/ai/agents/check/", {"agent_id": "fake-main"}, format="json", HTTP_AUTHORIZATION=self._jwt(self.owner))
+        self.assertEqual(missing.status_code, 200)
+        self.assertFalse(missing.json()["ok"])
+        response = self.client.post(
+            "/api/ai/agents/check/",
+            {"agent_id": "fake-main", "client_agent_id": 1},
+            format="json",
+            HTTP_AUTHORIZATION=self._jwt(self.owner),
+        )
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["ok"])
         self.assertEqual(response.json()["version"], "fake 1.0")
@@ -856,6 +897,7 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
                 provider="fake",
                 source="web",
                 quota_pool="user",
+                execution_target="client_agent:1:ai-sandbox",
                 status=AgentRun.STATUS_RUNNING,
             )
         with self.assertRaises(AgentRunError) as web_ctx:
@@ -927,7 +969,10 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
             outputs={},
         )
         parent_data = DataObject(inputs={}, outputs={})
-        with self.captureOnCommitCallbacks(execute=True):
+        with (
+            patch("tasknexus_ai.components.collections.ai_agent.get_site_url", return_value="https://tn.example.com"),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             executed = service.execute(data, parent_data)
         self.assertTrue(executed, getattr(data.outputs, "ex_data", ""))
         self.assertEqual(len(self.provider.requests[0]["mcp_servers"]), 2)
@@ -973,7 +1018,10 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
             outputs={},
         )
         parent_data = DataObject(inputs={}, outputs={})
-        with self.captureOnCommitCallbacks(execute=True):
+        with (
+            patch("tasknexus_ai.components.collections.ai_agent.get_site_url", return_value="https://tn.example.com"),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             executed = service.execute(data, parent_data)
         self.assertTrue(executed, getattr(data.outputs, "ex_data", ""))
         platform_server = self.provider.requests[0]["mcp_servers"][0]
@@ -993,6 +1041,7 @@ class DynamicMcpAndPipelineComponentTests(AiTestMixin, TestCase):
             agent_id="fake-main",
             provider="fake",
             source="pipeline",
+            execution_target="client_agent:1:ai-sandbox",
             status=AgentRun.STATUS_RUNNING,
             caller_meta={"pipeline_id": "pipe-revoke-1"},
         )
@@ -1020,7 +1069,6 @@ class AgentModelsDiscoveryTests(AiTestMixin, APITestCase):
         self.addCleanup(unregister_service, "ai.provider.fixed")
 
         config, _ = self.save_global({
-            "execution": {"mode": "remote_runner", "runner_url": "http://runner:8790", "runner_token": "tok"},
             "agents": [
                 {
                     "id": "fixed-agent",
@@ -1033,40 +1081,18 @@ class AgentModelsDiscoveryTests(AiTestMixin, APITestCase):
         })
         self.assertEqual(config["agents"][0]["default_model"], "")
         self.assertEqual(config["agents"][0]["available_models"], [])
+        AiMachineAccount.objects.create(client_agent_id=1, provider_key="fixed", auth_mode="api_key")
 
         response = self.client.post(
             "/api/ai/agents/models/",
-            {"agent_id": "fixed-agent"},
+            {"agent_id": "fixed-agent", "client_agent_id": 1},
             format="json",
             **self._auth_headers(self.owner),
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"models": [], "source": "unsupported", "error": ""})
 
-    def test_models_from_provider_api_with_saved_and_draft_credentials(self):
-        captured = {}
-
-        def list_models(context):
-            captured.update(context)
-            return ["dyn-a", "dyn-b", "dyn-a"]
-
-        self.provider.list_models = list_models
-        response = self.client.post(
-            "/api/ai/agents/models/",
-            {
-                "agent_id": "fake-main",
-                "credentials": {"FAKE_BASE_URL": "https://draft.example.com"},
-                "secret_env": {"FAKE_API_KEY": SECRET_MASK},
-            },
-            format="json",
-            **self._auth_headers(self.owner),
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"models": ["dyn-a", "dyn-b"], "source": "api", "error": ""})
-        self.assertEqual(captured["env"]["FAKE_API_KEY"], "global-key")
-        self.assertEqual(captured["env"]["FAKE_BASE_URL"], "https://draft.example.com")
-
-    def test_models_from_provider_cli_via_runner_check(self):
+    def test_models_from_provider_cli_via_agent_check(self):
         self.provider.build_list_models_command = lambda executable: [executable, "--list-models"]
         self.provider.parse_models_output = lambda stdout, stderr="": [
             line.strip() for line in stdout.splitlines() if line.strip()
@@ -1088,13 +1114,16 @@ class AgentModelsDiscoveryTests(AiTestMixin, APITestCase):
         self.assertEqual(response.json(), {"models": ["cli-model-1", "cli-model-2"], "source": "cli", "error": ""})
 
     def test_models_failure_never_falls_back_to_suggested_models(self):
-        def failing_list_models(context):
-            raise RuntimeError("连接超时")
+        self.provider.build_list_models_command = lambda executable: [executable, "--list-models"]
+        self.provider.parse_models_output = lambda stdout, stderr="": []
 
-        self.provider.list_models = failing_list_models
+        def failing_check(**kwargs):
+            raise TransportError("连接超时")
+
+        self.transport.check = failing_check
         response = self.client.post(
             "/api/ai/agents/models/",
-            {"agent_id": "fake-main"},
+            {"agent_id": "fake-main", "client_agent_id": 1},
             format="json",
             **self._auth_headers(self.owner),
         )
@@ -1166,201 +1195,6 @@ class AgentModelsDiscoveryTests(AiTestMixin, APITestCase):
         self.assertIsNone(runtime_service.get_run_snapshot(run_id=999999))
 
 
-class MultiRunnerAndVpnTests(AiTestMixin, APITestCase):
-    def _auth_headers(self, user: User) -> dict[str, str]:
-        token = str(RefreshToken.for_user(user).access_token)
-        return {"HTTP_AUTHORIZATION": f"Bearer {token}"}
-
-    def test_runner_key_validation_and_reference_protection(self):
-        with self.assertRaises(AgentConfigError):
-            normalize_global_config(
-                {
-                    "execution": {
-                        "runner_url": "http://ai-agent-runner:8790",
-                        "runners": {"default": {"label": "x", "url": "http://vpn:8790"}},
-                    },
-                    "agents": [],
-                }
-            )
-        with self.assertRaises(AgentConfigError):
-            normalize_global_config(
-                {
-                    "execution": {
-                        "runner_url": "http://ai-agent-runner:8790",
-                        "runners": {"a" * 26: {"label": "too-long", "url": "http://vpn:8790"}},
-                    },
-                    "agents": [],
-                }
-            )
-        with self.assertRaises(AgentConfigError):
-            normalize_global_config(
-                {
-                    "execution": {"runner_url": "http://ai-agent-runner:8790", "runners": {}},
-                    "agents": [{"id": "fake-vpn", "provider": "fake", "runner": "vpn"}],
-                }
-            )
-
-    def test_vpn_runner_precheck_execution_target_and_cancel_target(self):
-        self.save_global(
-            {
-                "execution": {
-                    "mode": "remote_runner",
-                    "runner_url": "http://ai-agent-runner:8790",
-                    "runner_token": "tok",
-                    "runners": {
-                        "vpn": {"label": "VPN 出口", "url": "http://ai-agent-runner-vpn:8790", "vpn": True},
-                    },
-                },
-                "agents": [
-                    {
-                        "id": "fake-vpn",
-                        "name": "Fake VPN",
-                        "provider": "fake",
-                        "runner": "vpn",
-                        "default_model": "m1",
-                        "available_models": ["m1"],
-                    }
-                ],
-            }
-        )
-
-        class FakeVpnService:
-            def __init__(self, ready: bool):
-                self.ready = ready
-
-            def is_ready(self):
-                return self.ready
-
-            def status(self):
-                return {
-                    "enabled": True,
-                    "ready": self.ready,
-                    "node": "HK 01" if self.ready else "",
-                    "delay_ms": 50 if self.ready else None,
-                    "error": "" if self.ready else "网关未就绪",
-                }
-
-            def proxy_url(self):
-                return "http://services:pwd@vpn-gateway:7890" if self.ready else None
-
-        register_service("vpn.egress", FakeVpnService(False))
-        self.addCleanup(unregister_service, "vpn.egress")
-        with self.assertRaises(AgentRunError) as ctx:
-            self.start(agent_id="fake-vpn")
-        self.assertEqual(ctx.exception.code, "vpn_unavailable")
-        self.assertEqual(ctx.exception.status, 503)
-
-        register_service("vpn.egress", FakeVpnService(True))
-        captured_targets: list[str] = []
-
-        def fake_get_transport(execution, target="runner"):
-            captured_targets.append(target)
-            return self.transport
-
-        with patch("tasknexus_ai.services.executor.get_transport", side_effect=fake_get_transport):
-            run, _ = self.start(agent_id="fake-vpn")
-        self.assertEqual(run.execution_target, "runner:vpn")
-        self.assertEqual(captured_targets, ["runner:vpn"])
-
-        # 运行结束后即使 Agent 改回默认 Runner，取消仍按 run.execution_target 路由
-        self.save_global(
-            {
-                "execution": {
-                    "mode": "remote_runner",
-                    "runner_url": "http://ai-agent-runner:8790",
-                    "runner_token": "tok",
-                    "runners": {
-                        "vpn": {"label": "VPN 出口", "url": "http://ai-agent-runner-vpn:8790", "vpn": True},
-                    },
-                },
-                "agents": [{"id": "fake-vpn", "name": "Fake VPN", "provider": "fake", "runner": ""}],
-            }
-        )
-        cancel_targets: list[str] = []
-
-        def cancel_get_transport(execution, target="runner"):
-            cancel_targets.append(target)
-            return self.transport
-
-        with patch("tasknexus_ai.services.runtime.get_transport", side_effect=cancel_get_transport):
-            from .services.runtime import _cancel_on_runner
-
-            _cancel_on_runner(run.id)
-        self.assertEqual(cancel_targets, ["runner:vpn"])
-
-    def test_check_agent_and_list_models_with_vpn_proxy_and_unsaved_runner(self):
-        self.save_global(
-            {
-                "execution": {
-                    "mode": "remote_runner",
-                    "runner_url": "http://ai-agent-runner:8790",
-                    "runner_token": "tok",
-                    "runners": {
-                        "vpn": {"label": "VPN 出口", "url": "http://ai-agent-runner-vpn:8790", "vpn": True},
-                    },
-                },
-                "agents": [
-                    {
-                        "id": "fake-vpn",
-                        "name": "Fake VPN",
-                        "provider": "fake",
-                        "runner": "vpn",
-                    }
-                ],
-            }
-        )
-
-        class ReadyVpn:
-            def is_ready(self):
-                return True
-
-            def status(self):
-                return {"enabled": True, "ready": True, "node": "HK-Secret-01", "delay_ms": 45, "error": ""}
-
-            def proxy_url(self):
-                return "http://services:pwd@vpn-gateway:7890"
-
-        register_service("vpn.egress", ReadyVpn())
-        self.addCleanup(unregister_service, "vpn.egress")
-
-        owner_check = self.client.post(
-            "/api/ai/agents/check/",
-            {"agent_id": "fake-vpn"},
-            format="json",
-            **self._auth_headers(self.owner),
-        )
-        self.assertEqual(owner_check.status_code, 200)
-        self.assertEqual(owner_check.json()["runner"]["key"], "vpn")
-        self.assertEqual(owner_check.json()["vpn"]["node"], "HK-Secret-01")
-
-        dev_check = self.client.post(
-            "/api/ai/agents/check/",
-            {"agent_id": "fake-vpn", "project_id": self.project.id},
-            format="json",
-            **self._auth_headers(self.dev),
-        )
-        self.assertEqual(dev_check.status_code, 200)
-        self.assertTrue(dev_check.json()["vpn"]["ready"])
-        self.assertNotIn("node", dev_check.json()["vpn"])
-
-        received_proxy: list[str] = []
-
-        def fake_list_models(context):
-            received_proxy.append(str(context.get("proxy_url") or ""))
-            return ["model-via-vpn"]
-
-        self.provider.list_models = fake_list_models
-        models_resp = self.client.post(
-            "/api/ai/agents/models/",
-            {"provider": "fake", "runner": "vpn"},
-            format="json",
-            **self._auth_headers(self.owner),
-        )
-        self.assertEqual(models_resp.status_code, 200)
-        self.assertEqual(models_resp.json()["models"], ["model-via-vpn"])
-        self.assertEqual(received_proxy, ["http://services:pwd@vpn-gateway:7890"])
-
-
 class RelayCallerControlAndDecouplingTests(AiTestMixin, APITestCase):
     def _pat_headers(self, user):
         raw, _ = create_personal_access_token(user, "relay-test-pat")
@@ -1373,7 +1207,6 @@ class RelayCallerControlAndDecouplingTests(AiTestMixin, APITestCase):
     def test_runtime_option_precedence_and_agent_scope_protection(self):
         self.save_global(
             {
-                "execution": {"mode": "remote_runner", "runner_url": "http://runner:8790", "runner_token": "tok"},
                 "agents": [
                     {
                         "id": "fake-main",
@@ -1384,11 +1217,10 @@ class RelayCallerControlAndDecouplingTests(AiTestMixin, APITestCase):
                 ],
             }
         )
-        ProjectPluginConfig.objects.create(
-            project=self.project,
-            plugin_id="ai",
-            config={"agent_overrides": {"fake-main": {"default_options": {"effort": "medium"}}}},
-            secrets={},
+        self.set_project_config(
+            execution_agent_ids=[1],
+            allow_workspace_dangerous_mode=True,
+            agent_overrides={"fake-main": {"default_options": {"effort": "medium"}}},
         )
 
         agents_resp = self.client.get(
@@ -1540,23 +1372,19 @@ class RelayCallerControlAndDecouplingTests(AiTestMixin, APITestCase):
 
         self.save_global(
             {
-                "execution": {
-                    "mode": "remote_runner",
-                    "runner_url": "http://runner:8790",
-                    "runner_token": "tok",
-                    "runners": {
-                        "vpn": {"label": "VPN 出口", "url": "http://runner-vpn:8790", "vpn": True},
-                    },
-                },
                 "agents": [
                     {
                         "id": "oauth-agent",
                         "name": "OAuth Agent",
                         "provider": "oauth_fake",
-                        "runner": "vpn",
                     }
                 ],
             }
+        )
+        oauth_account = AiMachineAccount.objects.create(
+            client_agent_id=1,
+            provider_key="oauth_fake",
+            auth_mode="browser_oauth",
         )
 
         providers_resp = self.client.get("/api/ai/providers/", **self._jwt_headers(self.owner))
@@ -1565,24 +1393,20 @@ class RelayCallerControlAndDecouplingTests(AiTestMixin, APITestCase):
         self.assertTrue(oauth_meta["auth"]["browser_login"]["supported"])
         self.assertEqual(oauth_meta["auth"]["browser_login"]["flow"], "browser_code")
 
-        forbidden_resp = self.client.post("/api/ai/runners/health/", {"runner": ""}, format="json", **self._jwt_headers(self.dev))
-        self.assertEqual(forbidden_resp.status_code, 403)
+        removed_resp = self.client.post("/api/ai/runners/health/", {"runner": ""}, format="json", **self._jwt_headers(self.owner))
+        self.assertEqual(removed_resp.status_code, 404)
 
-        class AuthFakeTransport(FakeTransport):
+        class FakeAuthSessionsService:
             def __init__(self):
-                super().__init__()
                 self.session_output = "Open https://accounts.example.com/oauth?id=1\nEnter code: "
                 self.session_status = "running"
                 self.received_inputs = []
                 self.cancelled_sessions = []
 
-            def health(self):
-                return {"status": "ok", "version": "2.0.0", "active_runs": 1, "max_concurrency": 4}
-
-            def start_auth_session(self, **kwargs):
+            def start(self, **kwargs):
                 return {"session_id": kwargs["session_id"], "status": "running", "pid": 42}
 
-            def poll_auth_session(self, session_id, *, offset=0):
+            def poll(self, session_id, *, offset=0):
                 chunk = self.session_output[offset:]
                 return {
                     "session_id": session_id,
@@ -1593,74 +1417,73 @@ class RelayCallerControlAndDecouplingTests(AiTestMixin, APITestCase):
                     "error": "",
                 }
 
-            def send_auth_input(self, session_id, *, data):
+            def send_input(self, session_id, *, data):
                 self.received_inputs.append(data)
                 self.session_output += "\nSigned in!\n"
                 self.session_status = "succeeded"
                 return {"ok": True}
 
-            def cancel_auth_session(self, session_id):
+            def cancel(self, session_id):
                 self.cancelled_sessions.append(session_id)
                 return True
 
-        auth_transport = AuthFakeTransport()
-        with patch("tasknexus_ai.services.auth_service.get_transport", return_value=auth_transport):
-            health_resp = self.client.post("/api/ai/runners/health/", {"runner": ""}, format="json", **self._jwt_headers(self.owner))
-            self.assertEqual(health_resp.status_code, 200)
-            self.assertTrue(health_resp.json()["ok"])
-            self.assertEqual(health_resp.json()["active_runs"], 1)
+        auth_sessions = FakeAuthSessionsService()
+        register_service("client_agent.auth_sessions", auth_sessions)
+        self.addCleanup(unregister_service, "client_agent.auth_sessions")
 
-            status_resp = self.client.post(
-                "/api/ai/agents/auth/status/",
-                {"agent_id": "oauth-agent"},
-                format="json",
-                **self._jwt_headers(self.owner),
-            )
-            self.assertEqual(status_resp.status_code, 200)
-            self.assertTrue(status_resp.json()["cli_login"]["logged_in"])
-            self.assertEqual(status_resp.json()["cli_login"]["account"], "alice@example.com")
+        status_resp = self.client.post(
+            "/api/ai/agents/auth/status/",
+            {"agent_id": "oauth-agent", "client_agent_id": 1},
+            format="json",
+            **self._jwt_headers(self.owner),
+        )
+        self.assertEqual(status_resp.status_code, 200)
+        self.assertTrue(status_resp.json()["cli_login"]["logged_in"])
+        self.assertEqual(status_resp.json()["cli_login"]["account"], "alice@example.com")
 
-            start_resp = self.client.post(
-                "/api/ai/agents/auth/login/start/",
-                {"agent_id": "oauth-agent"},
-                format="json",
-                **self._jwt_headers(self.owner),
-            )
-            self.assertEqual(start_resp.status_code, 200, start_resp.json())
-            session_id = start_resp.json()["session_id"]
+        start_resp = self.client.post(
+            "/api/ai/agents/auth/login/start/",
+            {"agent_id": "oauth-agent", "client_agent_id": 1},
+            format="json",
+            **self._jwt_headers(self.owner),
+        )
+        self.assertEqual(start_resp.status_code, 200, start_resp.json())
+        session_id = start_resp.json()["session_id"]
 
-            poll1 = self.client.get(f"/api/ai/agents/auth/login/{session_id}/?offset=0", **self._jwt_headers(self.owner))
-            self.assertEqual(poll1.status_code, 200)
-            p1 = poll1.json()
-            self.assertEqual(p1["auth_url"], "https://accounts.example.com/oauth?id=1")
-            self.assertTrue(p1["needs_input"])
+        poll1 = self.client.get(f"/api/ai/agents/auth/login/{session_id}/?offset=0", **self._jwt_headers(self.owner))
+        self.assertEqual(poll1.status_code, 200)
+        p1 = poll1.json()
+        self.assertEqual(p1["auth_url"], "https://accounts.example.com/oauth?id=1")
+        self.assertTrue(p1["needs_input"])
 
-            inp = self.client.post(
-                f"/api/ai/agents/auth/login/{session_id}/input/",
-                {"data": "auth-code-999\n"},
-                format="json",
-                **self._jwt_headers(self.owner),
-            )
-            self.assertEqual(inp.status_code, 200)
-            self.assertEqual(auth_transport.received_inputs, ["auth-code-999\n"])
+        inp = self.client.post(
+            f"/api/ai/agents/auth/login/{session_id}/input/",
+            {"data": "auth-code-999\n"},
+            format="json",
+            **self._jwt_headers(self.owner),
+        )
+        self.assertEqual(inp.status_code, 200)
+        self.assertEqual(auth_sessions.received_inputs, ["auth-code-999\n"])
 
-            poll2 = self.client.get(
-                f"/api/ai/agents/auth/login/{session_id}/?offset={p1['next_offset']}",
-                **self._jwt_headers(self.owner),
-            )
-            self.assertEqual(poll2.status_code, 200)
-            p2 = poll2.json()
-            self.assertEqual(p2["status"], "succeeded")
-            self.assertTrue(p2["auth_status"]["cli_login"]["logged_in"])
+        poll2 = self.client.get(
+            f"/api/ai/agents/auth/login/{session_id}/?offset={p1['next_offset']}",
+            **self._jwt_headers(self.owner),
+        )
+        self.assertEqual(poll2.status_code, 200)
+        p2 = poll2.json()
+        self.assertEqual(p2["status"], "succeeded")
+        self.assertTrue(p2["auth_status"]["cli_login"]["logged_in"])
+        oauth_account.refresh_from_db()
+        self.assertEqual(oauth_account.status, AiMachineAccount.STATUS_READY)
 
-            logout_resp = self.client.post(
-                "/api/ai/agents/auth/logout/",
-                {"agent_id": "oauth-agent"},
-                format="json",
-                **self._jwt_headers(self.owner),
-            )
-            self.assertEqual(logout_resp.status_code, 200)
-            self.assertTrue(logout_resp.json()["ok"])
+        logout_resp = self.client.post(
+            "/api/ai/agents/auth/logout/",
+            {"agent_id": "oauth-agent", "client_agent_id": 1},
+            format="json",
+            **self._jwt_headers(self.owner),
+        )
+        self.assertEqual(logout_resp.status_code, 200)
+        self.assertTrue(logout_resp.json()["ok"])
 
 
 class PipelineNodeSessionTests(AiTestMixin, APITestCase):
@@ -1703,10 +1526,10 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         from pipeline.core.data.base import DataObject
         from projects.models import ProjectMember
 
-        from .components.collections.ai_agent import AiAgentRunService
-        from .models import AiVirtualKey, PipelineNodeSession
+        from .components.collections.ai_agent import AiAgentRunService, cleanup_pipeline_platform_token
+        from .models import PipelineNodeSession
         from .runners import get_transport as real_get_transport
-        from .services.relay_gateway import cleanup_relay_lease
+        from users.models import PersonalAccessToken
 
         reviewer = User.objects.create_user(username="reviewer_dev", password="pw")
         ProjectMember.objects.create(project=self.project, user=reviewer, role="DEVELOPER")
@@ -1752,9 +1575,9 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
                 return True
 
         register_service("client_agent.task_runner", FakeTaskRunner())
-        register_service("ai.run_cleanup.ai_relay_lease", cleanup_relay_lease)
+        register_service("ai.run_cleanup.pipeline_platform_token", cleanup_pipeline_platform_token)
         self.addCleanup(unregister_service, "client_agent.task_runner")
-        self.addCleanup(unregister_service, "ai.run_cleanup.ai_relay_lease")
+        self.addCleanup(unregister_service, "ai.run_cleanup.pipeline_platform_token")
 
         service = AiAgentRunService()
         service.root_pipeline_id = task.pipeline_id
@@ -1776,7 +1599,6 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         with (
             patch("tasknexus_ai.services.executor.get_transport", side_effect=real_get_transport),
             patch("tasknexus_ai.components.collections.ai_agent.get_site_url", return_value="http://wf.devops.gem.io"),
-            patch("tasknexus_ai.services.executor.get_site_url", return_value="http://wf.devops.gem.io"),
             patch(
                 "tasknexus_ai.components.collections.ai_agent.dispatch_task_waiting_interaction_hooks",
                 side_effect=lambda *args: hooks_called.append(args),
@@ -1796,14 +1618,11 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         self.assertEqual(data.get_one_of_outputs("chat_url"), f"/ai/sessions/{session_id}")
         self.assertEqual(len(hooks_called), 1)
         self.assertEqual(len(dispatched_tasks), 1)
-        self.assertNotIn("sk-tn-", dispatched_tasks[0]["code_content"])
+        self.assertNotIn("global-key", dispatched_tasks[0]["code_content"])
         self.assertNotIn("tnpat_", dispatched_tasks[0]["code_content"])
         self.assertNotIn("Bearer ", dispatched_tasks[0]["code_content"])
-        self.assertIn("TASKNEXUS_AI_RELAY_TOKEN", dispatched_tasks[0]["environment"])
-
-        ephemeral_keys = list(AiVirtualKey.objects.filter(project_id=self.project.id, key_type="ephemeral"))
-        self.assertEqual(len(ephemeral_keys), 1)
-        self.assertIsNone(ephemeral_keys[0].revoked_at)
+        self.assertIn("TASKNEXUS_AI_SECRET_0", dispatched_tasks[0]["environment"])
+        self.assertTrue(PersonalAccessToken.objects.filter(name=f"tn-platform-mcp:task:{task.id}").exists())
 
         detail_resp = self.client.get(
             f"/api/ai/pipeline-sessions/{session_id}/",
@@ -1834,7 +1653,6 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
 
         with (
             patch("tasknexus_ai.services.executor.get_transport", side_effect=real_get_transport),
-            patch("tasknexus_ai.services.executor.get_site_url", return_value="http://wf.devops.gem.io"),
             self.captureOnCommitCallbacks(execute=True),
         ):
             followup_resp = self.client.post(
@@ -1872,8 +1690,7 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         self.assertEqual(data.get_one_of_outputs("interaction_state"), "approved")
         self.assertEqual(data.get_one_of_outputs("decision_source"), "human")
         self.assertEqual(data.get_one_of_outputs("decision_comment"), "确认按此方案执行")
-        ephemeral_keys[0].refresh_from_db()
-        self.assertIsNotNone(ephemeral_keys[0].revoked_at)
+        self.assertFalse(PersonalAccessToken.objects.filter(name=f"tn-platform-mcp:task:{task.id}").exists())
 
     def test_on_decision_invalid_json_enters_waiting_and_timeout_auto_approves(self):
         from datetime import timedelta

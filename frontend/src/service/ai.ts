@@ -71,7 +71,6 @@ export type ProviderMeta = {
   display_name: string
   icon: string
   default_executable: string
-  default_runner?: string
   supports_native_session: boolean
   supports_model_override: boolean
   supports_dynamic_mcp?: boolean
@@ -85,14 +84,9 @@ export type ProviderMeta = {
   enabled: boolean
 }
 
-export type AgentCheckRunnerInfo = {
-  key: string
-  label: string
-  vpn: boolean
-}
-
 export type AgentCheckVpnInfo = {
-  ready: boolean
+  enabled?: boolean
+  healthy?: boolean
   node?: string
   delay_ms?: number | null
   error?: string
@@ -108,34 +102,90 @@ export type AgentCliLoginStatus = {
 }
 
 export type AgentAuthStatusResult = {
-  agent_id?: string
+  client_agent_id?: number
+  provider?: string
   home_dir?: string
   api_key_configured: boolean
   adc_enabled: boolean
   cli_login: AgentCliLoginStatus
-  runner?: AgentCheckRunnerInfo
   vpn?: AgentCheckVpnInfo
+}
+
+export type AgentModuleStateBrief = {
+  id: string
+  version: string
+  state: string
+  error?: string
+  health?: Record<string, unknown>
+}
+
+export type AiClientAgent = {
+  id: number
+  name: string
+  status: string
+  os: string
+  arch: string
+  features: string[]
+  modules_state: AgentModuleStateBrief[]
+  account_count: number
+}
+
+export type AiMachineAccountEgress = 'direct' | 'vpn'
+
+export type AiMachineAccountStatus = 'unknown' | 'ready' | 'error'
+
+export type AiMachineAccount = {
+  id: number
+  client_agent_id: number
+  agent_name: string
+  agent_status: string
+  agent_os: string
+  agent_arch: string
+  provider_key: string
+  provider_display_name: string
+  provider_enabled: boolean
+  auth_mode: ProviderAuthMode
+  credentials: Record<string, string>
+  secret_env: Record<string, string>
+  has_secret_env: boolean
+  max_concurrency: number
+  egress: AiMachineAccountEgress
+  status: AiMachineAccountStatus
+  cli_version: string
+  checked_at: string | null
+  error: string
+  available_models: string[]
+  module_state: AgentModuleStateBrief | null
+  vpn_status: AgentCheckVpnInfo | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export type AiMachineAccountCreatePayload = {
+  client_agent_id: number
+  provider_key: string
+  auth_mode: ProviderAuthMode
+  credentials?: Record<string, string>
+  secret_env?: Record<string, string>
+  max_concurrency?: number
+  egress?: AiMachineAccountEgress
+}
+
+export type AiMachineAccountUpdatePayload = {
+  auth_mode?: ProviderAuthMode
+  credentials?: Record<string, string>
+  secret_env?: Record<string, string>
+  max_concurrency?: number
+  egress?: AiMachineAccountEgress
 }
 
 export type AgentCheckResult = {
   ok: boolean
   version: string
   error: string
-  runner?: AgentCheckRunnerInfo
   vpn?: AgentCheckVpnInfo
   auth_status?: AgentAuthStatusResult
-}
-
-export type RunnerHealthResult = {
-  ok: boolean
-  runner: AgentCheckRunnerInfo
-  status: string
-  version: string
-  active_runs: number
-  max_concurrency: number
-  latency_ms: number | null
-  vpn?: AgentCheckVpnInfo
-  error: string
+  account?: AiMachineAccount
 }
 
 export type AgentAuthLogoutResult = {
@@ -148,18 +198,18 @@ export type AuthLoginSessionStatus = 'running' | 'succeeded' | 'failed' | 'cance
 
 export type AuthLoginStartResponse = {
   session_id: string
-  agent_id: string
+  client_agent_id: number
   provider: string
   flow: ProviderAuthFlow
   status: AuthLoginSessionStatus
   home_dir: string
-  runner: AgentCheckRunnerInfo
   vpn?: AgentCheckVpnInfo
 }
 
 export type AuthLoginPollResponse = {
   session_id: string
-  agent_id: string
+  client_agent_id: number
+  provider: string
   flow: ProviderAuthFlow
   status: AuthLoginSessionStatus
   return_code: number | null
@@ -174,7 +224,7 @@ export type AuthLoginPollResponse = {
   auth_status?: AgentAuthStatusResult
 }
 
-export type AgentModelsSource = 'cli' | 'api' | 'unsupported' | 'none'
+export type AgentModelsSource = 'cli' | 'unsupported' | 'none'
 
 export type AgentModelsResult = {
   models: string[]
@@ -186,114 +236,8 @@ export type AgentModelsRequest = {
   agent_id?: string
   project_id?: number | string
   provider?: string
-  runner?: string
+  client_agent_id?: number
   executable?: string
-  home_dir?: string
-  credentials?: Record<string, string>
-  secret_env?: Record<string, string>
-  env?: Record<string, string>
-  options?: Record<string, unknown>
-}
-
-export type GatewayVirtualKeyUser = {
-  id: number
-  username: string
-  display_name: string
-}
-
-export type GatewayVirtualKey = {
-  id: number
-  name: string
-  key_prefix: string
-  key_type: 'user' | 'ephemeral'
-  project_id: number
-  agent_id: string
-  allowed_models: string[]
-  rpm_limit: number
-  max_total_tokens: number | null
-  used_total_tokens: number
-  expires_at: string | null
-  revoked_at: string | null
-  last_used_at: string | null
-  status: 'active' | 'revoked' | 'expired'
-  created_by: GatewayVirtualKeyUser | null
-  created_at: string
-  updated_at: string
-}
-
-export type GatewayKeysResponse = {
-  project_id: number
-  site_url: string
-  gateway_base_url: string
-  keys: GatewayVirtualKey[]
-  agents: AgentInfo[]
-}
-
-export type GatewayCreateKeyPayload = {
-  project_id: number | string
-  name: string
-  agent_id?: string
-  allowed_models?: string[]
-  rpm_limit?: number
-  max_total_tokens?: number | null
-  expires_days?: number | null
-}
-
-export type GatewayCreateKeyResponse = {
-  key: string
-  virtual_key: GatewayVirtualKey
-}
-
-export type GatewayUsageSummary = {
-  total_requests: number
-  success_requests: number
-  error_requests: number
-  input_tokens: number
-  output_tokens: number
-  cache_read_tokens: number
-  total_tokens: number
-  avg_latency_ms: number
-}
-
-export type GatewayUsageModelItem = {
-  agent_id: string
-  provider: string
-  model: string
-  requests: number
-  input_tokens: number
-  output_tokens: number
-  cache_read_tokens: number
-  total_tokens: number
-  avg_latency_ms: number
-}
-
-export type GatewayUsageLogItem = {
-  id: number
-  virtual_key_name: string
-  virtual_key_prefix: string
-  auth_source: 'virtual_key' | 'pat'
-  user: GatewayVirtualKeyUser | null
-  agent_id: string
-  provider: string
-  model: string
-  endpoint_path: string
-  status_code: number
-  input_tokens: number
-  output_tokens: number
-  cache_read_tokens: number
-  total_tokens: number
-  latency_ms: number
-  is_stream: boolean
-  error_message: string
-  created_at: string
-}
-
-export type GatewayUsageResponse = {
-  project_id: number
-  days: number
-  summary: GatewayUsageSummary
-  by_model: GatewayUsageModelItem[]
-  recent_logs: GatewayUsageLogItem[]
 }
 
 export const aiKeys = {
@@ -308,34 +252,39 @@ export const aiKeys = {
       agentId,
       projectId === undefined || projectId === null ? 'global' : String(projectId),
     ] as const,
-  authStatus: (agentId: string) => [...aiKeys.all, 'auth-status', agentId] as const,
-  gatewayKeys: (projectId: string | number) =>
-    [...aiKeys.all, 'gateway-keys', String(projectId)] as const,
-  gatewayUsage: (projectId: string | number, days: number) =>
-    [...aiKeys.all, 'gateway-usage', String(projectId), days] as const,
+  machineAccounts: () => [...aiKeys.all, 'machine-accounts'] as const,
+  machineAccountAgents: (projectId?: string | number | null) =>
+    [
+      ...aiKeys.all,
+      'machine-account-agents',
+      projectId === undefined || projectId === null ? 'global' : String(projectId),
+    ] as const,
 }
 
 export const aiApi = {
   providers: () =>
     http.get<ProviderMeta[]>('/api/ai/providers/').then((response) => response.data),
   agents: (projectId?: string | number | null) => {
-    const global = projectId === undefined || projectId === null
+    const isGlobal = projectId === undefined || projectId === null
     const config = (
-      global ? { silent403: true } : { params: { project_id: projectId } }
+      isGlobal ? { silent403: true } : { params: { project_id: projectId } }
     ) as Parameters<typeof http.get>[1]
     return http.get<AgentInfo[]>('/api/ai/agents/', config).then((response) => response.data)
   },
-  checkAgent: (payload: { agent_id: string; project_id?: number }) =>
+  checkAgent: (payload: { agent_id: string; project_id?: number; client_agent_id?: number }) =>
     http.post<AgentCheckResult>('/api/ai/agents/check/', payload).then((response) => response.data),
   listAgentModels: (payload: AgentModelsRequest) =>
     http.post<AgentModelsResult>('/api/ai/agents/models/', payload).then((response) => response.data),
-  checkRunnerHealth: (payload: { runner?: string }) =>
-    http.post<RunnerHealthResult>('/api/ai/runners/health/', payload).then((response) => response.data),
-  getAgentAuthStatus: (payload: { agent_id: string }) =>
+  getAgentAuthStatus: (payload: { client_agent_id: number; provider?: string; agent_id?: string }) =>
     http.post<AgentAuthStatusResult>('/api/ai/agents/auth/status/', payload).then((response) => response.data),
-  logoutAgent: (payload: { agent_id: string }) =>
+  logoutAgent: (payload: { client_agent_id: number; provider?: string; agent_id?: string }) =>
     http.post<AgentAuthLogoutResult>('/api/ai/agents/auth/logout/', payload).then((response) => response.data),
-  startAgentAuthLogin: (payload: { agent_id: string; login_options?: Record<string, string> }) =>
+  startAgentAuthLogin: (payload: {
+    client_agent_id: number
+    provider?: string
+    agent_id?: string
+    login_options?: Record<string, string>
+  }) =>
     http.post<AuthLoginStartResponse>('/api/ai/agents/auth/login/start/', payload).then((response) => response.data),
   pollAgentAuthLogin: (sessionId: string, offset = 0) =>
     http
@@ -351,25 +300,25 @@ export const aiApi = {
     http
       .post<{ cancelled: boolean }>(`/api/ai/agents/auth/login/${encodeURIComponent(sessionId)}/cancel/`, {})
       .then((response) => response.data),
-  listGatewayKeys: (projectId: string | number) =>
+  machineAccountAgents: (projectId?: string | number | null) =>
     http
-      .get<GatewayKeysResponse>('/api/ai/gateway/keys/', { params: { project_id: projectId } })
-      .then((response) => response.data),
-  createGatewayKey: (payload: GatewayCreateKeyPayload) =>
-    http
-      .post<GatewayCreateKeyResponse>('/api/ai/gateway/keys/', payload)
-      .then((response) => response.data),
-  revokeGatewayKey: (keyId: number, projectId: string | number) =>
-    http
-      .post<{ virtual_key: GatewayVirtualKey }>(`/api/ai/gateway/keys/${keyId}/revoke/`, {
-        project_id: projectId,
+      .get<AiClientAgent[]>('/api/ai/machine-accounts/agents/', {
+        params: projectId !== undefined && projectId !== null ? { project_id: projectId } : undefined,
       })
       .then((response) => response.data),
-  getGatewayUsage: (projectId: string | number, days = 7, limit = 50) =>
+  machineAccounts: () =>
+    http.get<AiMachineAccount[]>('/api/ai/machine-accounts/').then((response) => response.data),
+  createMachineAccount: (payload: AiMachineAccountCreatePayload) =>
+    http.post<AiMachineAccount>('/api/ai/machine-accounts/', payload).then((response) => response.data),
+  updateMachineAccount: (accountId: number, payload: AiMachineAccountUpdatePayload) =>
+    http.patch<AiMachineAccount>(`/api/ai/machine-accounts/${accountId}/`, payload).then((response) => response.data),
+  deleteMachineAccount: (accountId: number) =>
+    http.delete<void>(`/api/ai/machine-accounts/${accountId}/`).then(() => undefined),
+  checkMachineAccount: (accountId: number) =>
+    http.post<AgentCheckResult>(`/api/ai/machine-accounts/${accountId}/check/`, {}).then((response) => response.data),
+  listMachineAccountModels: (accountId: number) =>
     http
-      .get<GatewayUsageResponse>('/api/ai/gateway/usage/', {
-        params: { project_id: projectId, days, limit },
-      })
+      .post<AgentModelsResult>(`/api/ai/machine-accounts/${accountId}/models/`, {})
       .then((response) => response.data),
 }
 
@@ -377,7 +326,6 @@ export function useProviders() {
   return useQuery({ queryKey: aiKeys.providers(), queryFn: aiApi.providers, staleTime: 60_000 })
 }
 
-/** Enabled providers keyed by provider key; a disabled vendor plugin is absent from the map. */
 export function providerMap(providers: ProviderMeta[] | undefined) {
   const map = new Map<string, ProviderMeta>()
   for (const provider of providers ?? []) {

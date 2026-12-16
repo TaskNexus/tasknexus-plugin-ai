@@ -2,19 +2,24 @@ from __future__ import annotations
 
 import logging
 import time
-import uuid
 from typing import Any
+import uuid
 
 from django.core.cache import cache
-from rest_framework.exceptions import PermissionDenied
+from django.utils import timezone
 
-from config.permissions import check_platform_permission
-from plugin_system.sdk.services import get_service
-
-from ..config_schema import AgentConfigError, ResolvedAgent, get_execution_config, resolve_global_agent
-from ..providers import extract_generic_auth_hints, sanitize_auth_url, strip_ansi
-from ..runners import MODE_REMOTE_RUNNER, TransportError, get_transport, resolve_runner_config
-from .runtime import AgentRunError, _execution_target_for_runner
+from ..config_schema import AgentConfigError, resolve_global_agent
+from ..models import AiMachineAccount
+from ..providers import extract_generic_auth_hints, get_provider, get_provider_metadata, sanitize_auth_url, strip_ansi
+from ..runners import ClientAgentTransport, TransportError
+from .errors import AgentRunError
+from .machine_accounts import (
+    AI_SANDBOX_WORKSPACE,
+    get_vpn_status,
+    is_vpn_healthy,
+    require_plugin_manage,
+    resolve_account_env,
+)
 
 logger = logging.getLogger("django")
 
@@ -25,51 +30,63 @@ AUTH_SESSION_MAX_OUTPUT_CHARS = 256 * 1024
 AUTH_SESSION_MAX_INPUT_BYTES = 4096
 
 
-def _require_plugin_manage(user, action_label: str) -> None:
-    try:
-        check_platform_permission(user, "platform.plugin_manage")
-    except PermissionDenied:
-        raise AgentRunError(f"{action_label}需要插件管理权限。", code="forbidden", status=403)
-
-
-def _vpn_status_snapshot() -> dict[str, Any] | None:
-    vpn_service = get_service("vpn.egress")
-    if vpn_service is None:
-        return None
-    raw_status = vpn_service.status()
-    return {
-        "ready": bool(raw_status.get("enabled")) and bool(raw_status.get("ready")),
-        "node": str(raw_status.get("node") or ""),
-        "delay_ms": raw_status.get("delay_ms"),
-        "error": str(raw_status.get("error") or ""),
-    }
-
-
-def _resolve_runner_and_vpn(execution: dict[str, Any], runner_key: str) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
-    run_target = _execution_target_for_runner(runner_key)
-    runner_meta: dict[str, Any] = {"key": runner_key, "label": "默认直连", "vpn": False}
-    vpn_info: dict[str, Any] | None = None
-    if execution.get("mode") == MODE_REMOTE_RUNNER:
-        resolved = resolve_runner_config(execution, run_target)
-        runner_meta = {
-            "key": resolved["key"],
-            "label": resolved["label"],
-            "vpn": bool(resolved.get("vpn")),
-        }
-        if runner_meta["vpn"]:
-            vpn_info = _vpn_status_snapshot()
-    return run_target, runner_meta, vpn_info
-
-
 def _session_cache_key(session_id: str) -> str:
     return f"{AUTH_SESSION_CACHE_PREFIX}{session_id}"
 
 
-def probe_agent_auth_status(agent: ResolvedAgent, execution: dict[str, Any]) -> dict[str, Any]:
-    secret_keys = list(agent.metadata.get("secret_env_keys") or [])
-    api_key_configured = any(bool(str(agent.env.get(key) or "").strip()) for key in secret_keys)
-    adc_enabled = str(agent.env.get("AGY_ADC_AUTH") or "").strip().lower() in ("1", "true", "yes", "on")
-    build_status_cmd = getattr(agent.provider, "build_auth_status_command", None) if agent.provider is not None else None
+def _parse_client_agent_id(raw: Any) -> int:
+    try:
+        agent_id = int(raw)
+    except (TypeError, ValueError):
+        raise AgentRunError("必须指定目标构建机 client_agent_id。")
+    if agent_id <= 0:
+        raise AgentRunError("必须指定目标构建机 client_agent_id。")
+    return agent_id
+
+
+def _resolve_auth_target(
+    *,
+    client_agent_id: Any,
+    provider_key: str = "",
+    agent_id: str = "",
+) -> tuple[int, str, Any, dict[str, Any], str, AiMachineAccount | None]:
+    resolved_agent_id = _parse_client_agent_id(client_agent_id)
+    resolved_provider_key = str(provider_key or "").strip()
+    executable = ""
+    if str(agent_id or "").strip():
+        try:
+            agent = resolve_global_agent(str(agent_id).strip())
+        except AgentConfigError as exc:
+            raise AgentRunError(str(exc), code="not_found", status=404)
+        resolved_provider_key = resolved_provider_key or agent.provider_key
+        executable = agent.executable
+    if not resolved_provider_key:
+        raise AgentRunError("缺少厂商标识 provider。")
+    provider = get_provider(resolved_provider_key)
+    if provider is None:
+        raise AgentRunError(f"厂商插件 {resolved_provider_key} 未安装或未启用。", code="provider_unavailable", status=503)
+    metadata = get_provider_metadata(provider, resolved_provider_key)
+    executable = executable or str(metadata.get("default_executable") or resolved_provider_key)
+    account = AiMachineAccount.objects.filter(
+        client_agent_id=resolved_agent_id,
+        provider_key=resolved_provider_key,
+    ).first()
+    return resolved_agent_id, resolved_provider_key, provider, metadata, executable, account
+
+
+def probe_machine_auth_status(
+    *,
+    provider: Any,
+    metadata: dict[str, Any],
+    executable: str,
+    client_agent_id: int,
+    provider_key: str,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    secret_keys = list(metadata.get("secret_env_keys") or [])
+    api_key_configured = any(bool(str(env.get(key) or "").strip()) for key in secret_keys)
+    adc_enabled = str(env.get("AGY_ADC_AUTH") or "").strip().lower() in ("1", "true", "yes", "on")
+    build_status_cmd = getattr(provider, "build_auth_status_command", None)
     if not callable(build_status_cmd):
         return {
             "api_key_configured": api_key_configured,
@@ -83,7 +100,7 @@ def probe_agent_auth_status(agent: ResolvedAgent, execution: dict[str, Any]) -> 
                 "error": "",
             },
         }
-    argv = build_status_cmd(agent.executable)
+    argv = build_status_cmd(executable)
     if not argv:
         return {
             "api_key_configured": api_key_configured,
@@ -97,14 +114,15 @@ def probe_agent_auth_status(agent: ResolvedAgent, execution: dict[str, Any]) -> 
                 "error": "",
             },
         }
-    run_target = _execution_target_for_runner(agent.runner)
+    transport = ClientAgentTransport(
+        client_agent_id,
+        AI_SANDBOX_WORKSPACE,
+        provider_key=provider_key,
+        cwd_mode="session_sandbox",
+        home_mode="provider_auth",
+    )
     try:
-        result = get_transport(execution, run_target).check(
-            argv=list(argv),
-            home=agent.home_dir,
-            env=agent.env,
-            timeout_seconds=15,
-        )
+        result = transport.check(argv=list(argv), home="provider_auth", env=env, timeout_seconds=15)
     except TransportError as exc:
         return {
             "api_key_configured": api_key_configured,
@@ -115,24 +133,10 @@ def probe_agent_auth_status(agent: ResolvedAgent, execution: dict[str, Any]) -> 
                 "auth_method": "unknown",
                 "account": "",
                 "detail": "",
-                "error": f"Runner 不可用：{exc}",
+                "error": f"构建机不可用：{exc}",
             },
         }
-    except Exception as exc:
-        logger.exception("AI agent auth status probe failed: %s", agent.id)
-        return {
-            "api_key_configured": api_key_configured,
-            "adc_enabled": adc_enabled,
-            "cli_login": {
-                "supported": True,
-                "logged_in": False,
-                "auth_method": "unknown",
-                "account": "",
-                "detail": "",
-                "error": str(exc),
-            },
-        }
-    parse_status = getattr(agent.provider, "parse_auth_status", None)
+    parse_status = getattr(provider, "parse_auth_status", None)
     return_code = result.get("return_code")
     stdout = str(result.get("stdout") or "")
     stderr = str(result.get("stderr") or "")
@@ -161,128 +165,105 @@ def probe_agent_auth_status(agent: ResolvedAgent, execution: dict[str, Any]) -> 
 
 
 class AgentAuthService:
-    def check_runner_health(self, user, runner_key: str = "") -> dict[str, Any]:
-        _require_plugin_manage(user, "检测 Runner 连通性")
-        clean_key = str(runner_key or "").strip()
-        execution = get_execution_config(include_secrets=True)
-        try:
-            run_target, runner_meta, vpn_info = _resolve_runner_and_vpn(execution, clean_key)
-        except TransportError as exc:
-            return {
-                "ok": False,
-                "runner": {"key": clean_key, "label": clean_key or "默认直连", "vpn": False},
-                "status": "error",
-                "version": "",
-                "active_runs": 0,
-                "max_concurrency": 0,
-                "latency_ms": None,
-                "error": str(exc),
-            }
-        started = time.monotonic()
-        try:
-            health = get_transport(execution, run_target).health()
-            latency_ms = int(round((time.monotonic() - started) * 1000))
-        except TransportError as exc:
-            payload: dict[str, Any] = {
-                "ok": False,
-                "runner": runner_meta,
-                "status": "error",
-                "version": "",
-                "active_runs": 0,
-                "max_concurrency": 0,
-                "latency_ms": None,
-                "error": str(exc),
-            }
-            if vpn_info is not None:
-                payload["vpn"] = vpn_info
-            return payload
-        payload = {
-            "ok": str(health.get("status") or "") == "ok",
-            "runner": runner_meta,
-            "status": str(health.get("status") or "unknown"),
-            "version": str(health.get("version") or ""),
-            "active_runs": int(health.get("active_runs") or 0),
-            "max_concurrency": int(health.get("max_concurrency") or 0),
-            "latency_ms": latency_ms,
-            "error": "",
-        }
+    def get_agent_auth_status(
+        self,
+        user,
+        *,
+        client_agent_id: Any,
+        provider_key: str = "",
+        agent_id: str = "",
+    ) -> dict[str, Any]:
+        require_plugin_manage(user, "查询登录状态")
+        resolved_agent_id, resolved_provider, provider, metadata, executable, account = _resolve_auth_target(
+            client_agent_id=client_agent_id,
+            provider_key=provider_key,
+            agent_id=agent_id,
+        )
+        env = resolve_account_env(account) if account is not None else {}
+        vpn_info = get_vpn_status(resolved_agent_id) if (account and account.egress == AiMachineAccount.EGRESS_VPN) else None
+        payload = probe_machine_auth_status(
+            provider=provider,
+            metadata=metadata,
+            executable=executable,
+            client_agent_id=resolved_agent_id,
+            provider_key=resolved_provider,
+            env=env,
+        )
+        payload["client_agent_id"] = resolved_agent_id
+        payload["provider"] = resolved_provider
+        payload["home_dir"] = f"~/.tasknexus/ai-auth/{resolved_provider}"
         if vpn_info is not None:
             payload["vpn"] = vpn_info
         return payload
 
-    def get_agent_auth_status(self, user, agent_id: str) -> dict[str, Any]:
-        _require_plugin_manage(user, "查询 Agent 登录状态")
-        try:
-            agent = resolve_global_agent(agent_id)
-        except AgentConfigError as exc:
-            raise AgentRunError(str(exc), code="not_found", status=404)
-        if agent.provider is None:
-            raise AgentRunError(agent.unavailable_reason, code="provider_unavailable", status=503)
-        execution = get_execution_config(include_secrets=True)
-        try:
-            _, runner_meta, vpn_info = _resolve_runner_and_vpn(execution, agent.runner)
-        except TransportError as exc:
-            raise AgentRunError(f"Runner 不可用：{exc}", code="runner_unavailable", status=503)
-        status_payload = probe_agent_auth_status(agent, execution)
-        status_payload["agent_id"] = agent.id
-        status_payload["home_dir"] = agent.home_dir
-        status_payload["runner"] = runner_meta
-        if vpn_info is not None:
-            status_payload["vpn"] = vpn_info
-        return status_payload
-
-    def logout_agent(self, user, agent_id: str) -> dict[str, Any]:
-        _require_plugin_manage(user, "退出 Agent 登录")
-        try:
-            agent = resolve_global_agent(agent_id)
-        except AgentConfigError as exc:
-            raise AgentRunError(str(exc), code="not_found", status=404)
-        if agent.provider is None:
-            raise AgentRunError(agent.unavailable_reason, code="provider_unavailable", status=503)
-        build_logout = getattr(agent.provider, "build_auth_logout_command", None)
+    def logout_agent(
+        self,
+        user,
+        *,
+        client_agent_id: Any,
+        provider_key: str = "",
+        agent_id: str = "",
+    ) -> dict[str, Any]:
+        require_plugin_manage(user, "退出登录")
+        resolved_agent_id, resolved_provider, provider, _metadata, executable, account = _resolve_auth_target(
+            client_agent_id=client_agent_id,
+            provider_key=provider_key,
+            agent_id=agent_id,
+        )
+        build_logout = getattr(provider, "build_auth_logout_command", None)
         if not callable(build_logout):
             raise AgentRunError("该厂商插件暂不支持退出登录命令。")
-        argv = build_logout(agent.executable)
+        argv = build_logout(executable)
         if not argv:
             raise AgentRunError("该厂商插件暂不支持退出登录命令。")
-        execution = get_execution_config(include_secrets=True)
-        run_target = _execution_target_for_runner(agent.runner)
+        env = resolve_account_env(account) if account is not None else {}
+        transport = ClientAgentTransport(
+            resolved_agent_id,
+            AI_SANDBOX_WORKSPACE,
+            provider_key=resolved_provider,
+            cwd_mode="session_sandbox",
+            home_mode="provider_auth",
+        )
         try:
-            result = get_transport(execution, run_target).check(
-                argv=list(argv),
-                home=agent.home_dir,
-                env=agent.env,
-                timeout_seconds=20,
-            )
+            result = transport.check(argv=list(argv), home="provider_auth", env=env, timeout_seconds=20)
         except TransportError as exc:
-            raise AgentRunError(f"Runner 不可用：{exc}", code="runner_unavailable", status=503)
+            raise AgentRunError(f"构建机不可用：{exc}", code="agent_unavailable", status=503)
         ok = bool(result.get("ok"))
+        if ok and account is not None:
+            account.status = AiMachineAccount.STATUS_UNKNOWN
+            account.error = ""
+            account.save(update_fields=["status", "error", "updated_at"])
         message = strip_ansi(result.get("stdout") or "").strip()
         error = "" if ok else (strip_ansi(result.get("stderr") or result.get("error") or "").strip() or "退出登录失败。")
         return {"ok": ok, "message": message, "error": error}
 
-    def start_auth_login(self, user, agent_id: str, login_options: dict[str, Any] | None = None) -> dict[str, Any]:
-        _require_plugin_manage(user, "发起 Agent 浏览器登录")
-        try:
-            agent = resolve_global_agent(agent_id)
-        except AgentConfigError as exc:
-            raise AgentRunError(str(exc), code="not_found", status=404)
-        if agent.provider is None:
-            raise AgentRunError(agent.unavailable_reason, code="provider_unavailable", status=503)
-        build_login = getattr(agent.provider, "build_auth_login_command", None)
+    def start_auth_login(
+        self,
+        user,
+        *,
+        client_agent_id: Any,
+        provider_key: str = "",
+        agent_id: str = "",
+        login_options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        require_plugin_manage(user, "发起远程终端登录")
+        resolved_agent_id, resolved_provider, provider, metadata, executable, account = _resolve_auth_target(
+            client_agent_id=client_agent_id,
+            provider_key=provider_key,
+            agent_id=agent_id,
+        )
+        build_login = getattr(provider, "build_auth_login_command", None)
         if not callable(build_login):
-            raise AgentRunError(f"厂商 {agent.metadata.get('display_name') or agent.provider_key} 暂不支持浏览器登录。")
-        execution = get_execution_config(include_secrets=True)
-        try:
-            run_target, runner_meta, vpn_info = _resolve_runner_and_vpn(execution, agent.runner)
-        except TransportError as exc:
-            raise AgentRunError(f"Runner 不可用：{exc}", code="runner_unavailable", status=503)
-        if runner_meta.get("vpn") and vpn_info is not None and not vpn_info.get("ready"):
-            raise AgentRunError("VPN 出口不可用，请在系统设置 → VPN 查看。", code="vpn_unavailable", status=503)
+            raise AgentRunError(f"厂商 {metadata.get('display_name') or resolved_provider} 暂不支持远程终端登录。")
+        vpn_info = None
+        if account is not None and account.egress == AiMachineAccount.EGRESS_VPN:
+            healthy, reason = is_vpn_healthy(resolved_agent_id)
+            if not healthy:
+                raise AgentRunError(reason, code="vpn_unavailable", status=503)
+            vpn_info = get_vpn_status(resolved_agent_id)
 
-        options_dict = login_options if isinstance(login_options, dict) else {}
         try:
-            command_spec = build_login(agent.executable, options_dict)
+            command_spec = build_login(executable, login_options or {})
         except ValueError as exc:
             raise AgentRunError(str(exc))
         if not isinstance(command_spec, dict) or not command_spec.get("argv"):
@@ -292,53 +273,56 @@ class AgentAuthService:
         use_pty = bool(command_spec.get("use_pty", True))
         flow = str(
             command_spec.get("flow")
-            or ((agent.metadata.get("auth") or {}).get("browser_login") or {}).get("flow")
+            or ((metadata.get("auth") or {}).get("browser_login") or {}).get("flow")
             or "browser_code"
         )
-        merged_env = {key: value for key, value in agent.env.items() if key != "BROWSER"}
-        extra_env = command_spec.get("env")
-        if isinstance(extra_env, dict):
-            for key, value in extra_env.items():
-                if str(key) != "BROWSER":
-                    merged_env[str(key)] = str(value)
+        merged_env = resolve_account_env(account) if account is not None else {}
+        merged_env.pop("BROWSER", None)
+        for key, value in (command_spec.get("env") or {}).items():
+            if str(key) != "BROWSER":
+                merged_env[str(key)] = str(value)
 
         session_id = f"auth-{uuid.uuid4().hex[:20]}"
+        transport = ClientAgentTransport(
+            resolved_agent_id,
+            AI_SANDBOX_WORKSPACE,
+            provider_key=resolved_provider,
+            cwd_mode="session_sandbox",
+            home_mode="provider_auth",
+        )
         try:
-            started = get_transport(execution, run_target).start_auth_session(
+            started = transport.start_auth_session(
                 session_id=session_id,
                 argv=argv,
-                home=agent.home_dir,
+                home="provider_auth",
                 env=merged_env,
                 timeout_seconds=AUTH_SESSION_DEFAULT_TIMEOUT_SECONDS,
                 use_pty=use_pty,
             )
         except TransportError as exc:
-            status_code = exc.status_code if exc.status_code in (400, 409, 429) else 503
-            code = "conflict" if status_code == 409 else ("concurrency_limit" if status_code == 429 else "runner_unavailable")
+            status_code = exc.status_code if exc.status_code in (400, 404, 409) else 503
+            code = "conflict" if status_code == 409 else ("not_found" if status_code == 404 else "agent_unavailable")
             raise AgentRunError(str(exc), code=code, status=status_code)
 
         session_state = {
             "session_id": session_id,
             "user_id": user.id,
-            "agent_id": agent.id,
-            "provider_key": agent.provider_key,
-            "runner_target": run_target,
-            "runner_meta": runner_meta,
-            "home_dir": agent.home_dir,
+            "client_agent_id": resolved_agent_id,
+            "provider_key": resolved_provider,
+            "executable": executable,
             "flow": flow,
             "output_text": "",
-            "runner_offset": 0,
+            "agent_offset": 0,
             "created_at": time.time(),
         }
         cache.set(_session_cache_key(session_id), session_state, timeout=AUTH_SESSION_CACHE_TTL_SECONDS)
         payload: dict[str, Any] = {
             "session_id": session_id,
-            "agent_id": agent.id,
-            "provider": agent.provider_key,
+            "client_agent_id": resolved_agent_id,
+            "provider": resolved_provider,
             "flow": flow,
             "status": str(started.get("status") or "running"),
-            "home_dir": agent.home_dir,
-            "runner": runner_meta,
+            "home_dir": f"~/.tasknexus/ai-auth/{resolved_provider}",
         }
         if vpn_info is not None:
             payload["vpn"] = vpn_info
@@ -356,40 +340,37 @@ class AgentAuthService:
         return state
 
     def poll_auth_login(self, user, session_id: str, offset: int = 0) -> dict[str, Any]:
-        _require_plugin_manage(user, "查询登录会话状态")
+        require_plugin_manage(user, "查询登录会话状态")
         state = self._load_owned_session(user, session_id)
-        execution = get_execution_config(include_secrets=True)
+        transport = ClientAgentTransport(
+            state["client_agent_id"],
+            AI_SANDBOX_WORKSPACE,
+            provider_key=state["provider_key"],
+            home_mode="provider_auth",
+        )
         try:
-            snap = get_transport(execution, state["runner_target"]).poll_auth_session(
-                state["session_id"],
-                offset=int(state.get("runner_offset") or 0),
-            )
+            snap = transport.poll_auth_session(state["session_id"], offset=int(state.get("agent_offset") or 0))
         except TransportError as exc:
             status_code = exc.status_code if exc.status_code in (400, 404) else 503
-            code = "not_found" if status_code == 404 else "runner_unavailable"
+            code = "not_found" if status_code == 404 else "agent_unavailable"
             raise AgentRunError(str(exc), code=code, status=status_code)
 
         new_chunk = str(snap.get("output_chunk") or "")
-        next_runner_offset = int(snap.get("next_offset") or state.get("runner_offset") or 0)
+        next_agent_offset = int(snap.get("next_offset") or state.get("agent_offset") or 0)
         full_output = str(state.get("output_text") or "") + new_chunk
         if len(full_output) > AUTH_SESSION_MAX_OUTPUT_CHARS:
             full_output = full_output[-AUTH_SESSION_MAX_OUTPUT_CHARS:]
         state["output_text"] = full_output
-        state["runner_offset"] = next_runner_offset
+        state["agent_offset"] = next_agent_offset
         cache.set(_session_cache_key(state["session_id"]), state, timeout=AUTH_SESSION_CACHE_TTL_SECONDS)
 
         cleaned_output = strip_ansi(full_output)
         client_offset = max(0, int(offset or 0))
         client_chunk = cleaned_output[client_offset:]
 
-        agent = None
-        try:
-            agent = resolve_global_agent(state["agent_id"])
-        except AgentConfigError:
-            agent = None
-
+        provider = get_provider(state["provider_key"])
         hints = extract_generic_auth_hints(cleaned_output)
-        parse_output = getattr(agent.provider, "parse_auth_output", None) if (agent and agent.provider) else None
+        parse_output = getattr(provider, "parse_auth_output", None) if provider is not None else None
         if callable(parse_output):
             custom = parse_output(cleaned_output) or {}
             if isinstance(custom, dict):
@@ -408,7 +389,8 @@ class AgentAuthService:
         session_status = str(snap.get("status") or "running")
         payload: dict[str, Any] = {
             "session_id": state["session_id"],
-            "agent_id": state["agent_id"],
+            "client_agent_id": state["client_agent_id"],
+            "provider": state["provider_key"],
             "flow": state["flow"],
             "status": session_status,
             "return_code": snap.get("return_code"),
@@ -421,32 +403,50 @@ class AgentAuthService:
             "input_prompt": hints["input_prompt"],
             "hint": hints["hint"],
         }
-        if session_status == "succeeded" and agent is not None and agent.provider is not None:
-            payload["auth_status"] = probe_agent_auth_status(agent, execution)
+        if session_status == "succeeded" and provider is not None:
+            account = AiMachineAccount.objects.filter(
+                client_agent_id=state["client_agent_id"],
+                provider_key=state["provider_key"],
+            ).first()
+            env = resolve_account_env(account) if account is not None else {}
+            metadata = get_provider_metadata(provider, state["provider_key"])
+            payload["auth_status"] = probe_machine_auth_status(
+                provider=provider,
+                metadata=metadata,
+                executable=state["executable"],
+                client_agent_id=state["client_agent_id"],
+                provider_key=state["provider_key"],
+                env=env,
+            )
+            if account is not None and payload["auth_status"]["cli_login"]["logged_in"]:
+                account.status = AiMachineAccount.STATUS_READY
+                account.error = ""
+                account.checked_at = timezone.now()
+                account.save(update_fields=["status", "error", "checked_at", "updated_at"])
         return payload
 
     def send_auth_login_input(self, user, session_id: str, data: str) -> dict[str, Any]:
-        _require_plugin_manage(user, "提交登录输入")
+        require_plugin_manage(user, "提交登录输入")
         state = self._load_owned_session(user, session_id)
         if not isinstance(data, str) or "\x00" in data:
             raise AgentRunError("输入内容不合法。")
         if len(data.encode("utf-8")) > AUTH_SESSION_MAX_INPUT_BYTES:
             raise AgentRunError(f"输入内容不能超过 {AUTH_SESSION_MAX_INPUT_BYTES} 字节。")
-        execution = get_execution_config(include_secrets=True)
+        transport = ClientAgentTransport(state["client_agent_id"], AI_SANDBOX_WORKSPACE, provider_key=state["provider_key"])
         try:
-            return get_transport(execution, state["runner_target"]).send_auth_input(state["session_id"], data=data)
+            return transport.send_auth_input(state["session_id"], data=data)
         except TransportError as exc:
             status_code = exc.status_code if exc.status_code in (400, 404, 409) else 503
-            raise AgentRunError(str(exc), code="invalid" if status_code < 500 else "runner_unavailable", status=status_code)
+            raise AgentRunError(str(exc), code="invalid" if status_code < 500 else "agent_unavailable", status=status_code)
 
     def cancel_auth_login(self, user, session_id: str) -> dict[str, Any]:
-        _require_plugin_manage(user, "取消登录会话")
+        require_plugin_manage(user, "取消登录会话")
         state = self._load_owned_session(user, session_id)
-        execution = get_execution_config(include_secrets=True)
+        transport = ClientAgentTransport(state["client_agent_id"], AI_SANDBOX_WORKSPACE, provider_key=state["provider_key"])
         try:
-            cancelled = get_transport(execution, state["runner_target"]).cancel_auth_session(state["session_id"])
+            cancelled = transport.cancel_auth_session(state["session_id"])
         except TransportError as exc:
-            raise AgentRunError(str(exc), code="runner_unavailable", status=503)
+            raise AgentRunError(str(exc), code="agent_unavailable", status=503)
         return {"cancelled": bool(cancelled)}
 
 

@@ -1,21 +1,9 @@
 import type { ProviderCredentialField, ProviderMeta, ProviderOptionField } from '@/service/ai'
 
-/** Serialized value of a stored secret. Submitting it back keeps the stored value. */
 export const SECRET_MASK = '***'
 
-export type ExecutionMode = 'remote_runner' | 'local'
-
-export type ExecutionRunnerConfig = {
-  label: string
-  url: string
-  vpn: boolean
-}
-
 export type ExecutionConfig = {
-  mode: ExecutionMode
-  runner_url: string
-  runner_token: string
-  runners: Record<string, ExecutionRunnerConfig>
+  node_version: string
   default_timeout_seconds: number
   max_timeout_seconds: number
   max_concurrency: number
@@ -27,16 +15,12 @@ export type GlobalAgentConfig = {
   name: string
   provider: string
   enabled: boolean
-  runner: string
   executable: string
   default_model: string
   available_models: string[]
-  home_dir: string
   timeout_seconds: number
   extra_args: string[]
   env: Record<string, string>
-  credentials: Record<string, string>
-  secret_env: Record<string, string>
   options: Record<string, unknown>
 }
 
@@ -45,8 +29,6 @@ export type AiGlobalConfig = { execution: ExecutionConfig; agents: GlobalAgentCo
 export type AgentOverride = {
   default_model: string
   timeout_seconds: number
-  credentials: Record<string, string>
-  secret_env: Record<string, string>
   default_options: Record<string, unknown>
 }
 
@@ -54,6 +36,7 @@ export type AiProjectConfig = {
   inherit_global_agents: boolean
   bound_agent_ids: string[]
   default_agent_id: string
+  execution_agent_ids: number[]
   agent_overrides: Record<string, AgentOverride>
   allow_workspace_dangerous_mode: boolean
 }
@@ -63,10 +46,7 @@ export type ProjectConfigHints = { max_timeout_seconds: number }
 export const DEFAULT_MAX_TIMEOUT_SECONDS = 7200
 
 export const defaultExecution: ExecutionConfig = {
-  mode: 'remote_runner',
-  runner_url: 'http://ai-agent-runner:8790',
-  runner_token: '',
-  runners: {},
+  node_version: '',
   default_timeout_seconds: 1800,
   max_timeout_seconds: DEFAULT_MAX_TIMEOUT_SECONDS,
   max_concurrency: 4,
@@ -97,7 +77,7 @@ export const FORBIDDEN_ENV_KEYS = new Set([
 
 const ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]*$/
 const AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
-const RUNNER_KEY_PATTERN = /^[a-z0-9][a-z0-9-]{0,24}$/
+const VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/
 const CREDENTIAL_URL_PATTERN = /^https?:\/\/[^\s'"`]+$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -117,6 +97,16 @@ function stringList(value: unknown) {
   return Array.isArray(value) ? value.map(text) : []
 }
 
+function positiveIntList(value: unknown) {
+  if (!Array.isArray(value)) return []
+  const result: number[] = []
+  for (const item of value) {
+    const parsed = toInt(item, 0)
+    if (parsed > 0 && !result.includes(parsed)) result.push(parsed)
+  }
+  return result
+}
+
 function stringRecord(value: unknown) {
   const result: Record<string, string> = {}
   if (!isRecord(value)) return result
@@ -131,16 +121,12 @@ export function normalizeAgent(raw: unknown): GlobalAgentConfig {
     name: text(item.name),
     provider: text(item.provider),
     enabled: item.enabled !== false,
-    runner: text(item.runner),
     executable: text(item.executable),
     default_model: text(item.default_model),
     available_models: stringList(item.available_models),
-    home_dir: text(item.home_dir),
     timeout_seconds: toInt(item.timeout_seconds, 0),
     extra_args: stringList(item.extra_args),
     env: stringRecord(item.env),
-    credentials: stringRecord(item.credentials),
-    secret_env: stringRecord(item.secret_env),
     options: isRecord(item.options) ? { ...item.options } : {},
   }
 }
@@ -148,23 +134,9 @@ export function normalizeAgent(raw: unknown): GlobalAgentConfig {
 export function normalizeGlobalConfig(raw: unknown): AiGlobalConfig {
   const config = isRecord(raw) ? raw : {}
   const execution = isRecord(config.execution) ? config.execution : {}
-  const runners: Record<string, ExecutionRunnerConfig> = {}
-  if (isRecord(execution.runners)) {
-    for (const [key, entry] of Object.entries(execution.runners)) {
-      if (!isRecord(entry)) continue
-      runners[key] = {
-        label: text(entry.label) || key,
-        url: text(entry.url),
-        vpn: Boolean(entry.vpn),
-      }
-    }
-  }
   return {
     execution: {
-      mode: execution.mode === 'local' ? 'local' : 'remote_runner',
-      runner_url: text(execution.runner_url ?? defaultExecution.runner_url),
-      runner_token: text(execution.runner_token),
-      runners,
+      node_version: text(execution.node_version),
       default_timeout_seconds: toInt(
         execution.default_timeout_seconds,
         defaultExecution.default_timeout_seconds,
@@ -187,26 +159,15 @@ export function suggestAgentId(provider: string, existingIds: string[]) {
   }
 }
 
-export function createAgent(
-  provider: ProviderMeta | undefined,
-  existingIds: string[],
-  availableRunners?: Record<string, ExecutionRunnerConfig>,
-) {
+export function createAgent(provider: ProviderMeta | undefined, existingIds: string[]) {
   const providerKey = provider?.provider ?? ''
-  const preferredRunner =
-    provider?.default_runner && availableRunners && provider.default_runner in availableRunners
-      ? provider.default_runner
-      : ''
   return normalizeAgent({
     id: suggestAgentId(providerKey, existingIds),
     name: provider?.display_name ?? '',
     provider: providerKey,
     enabled: true,
-    runner: preferredRunner,
   })
 }
-
-// ---------- provider options ----------
 
 function sameValue(left: unknown, right: unknown) {
   return text(left) === text(right)
@@ -223,7 +184,6 @@ export function optionValue(field: ProviderOptionField, options: Record<string, 
   return field.key in options ? options[field.key] : fieldDefault(field)
 }
 
-/** `dangerous_values` lists dangerous values; `dangerous: true` means any non-default value. */
 export function isDangerousValue(field: ProviderOptionField, value: unknown) {
   const current = value === undefined ? fieldDefault(field) : value
   if (field.dangerous_values?.some((item) => sameValue(item, current))) return true
@@ -254,8 +214,6 @@ function coerceOption(field: ProviderOptionField, value: unknown) {
   if (field.type === 'bool') return value === true || value === 'true'
   return text(value)
 }
-
-// ---------- validation ----------
 
 export function envKeyProblem(key: string): 'invalid' | 'forbidden' | null {
   if (!ENV_KEY_PATTERN.test(key)) return 'invalid'
@@ -321,49 +279,25 @@ export function credentialFieldsProblem(
 
 export type GlobalConfigProblem = { agentIndex: number | null; code: string }
 
-export function validateGlobalConfig(
-  config: AiGlobalConfig,
-  providers?: Map<string, ProviderMeta>,
-): GlobalConfigProblem | null {
-  const execution = config.execution
-  if (execution.mode === 'remote_runner' && !execution.runner_url.trim()) {
-    return { agentIndex: null, code: 'runnerUrlRequired' }
-  }
-  for (const [runnerKey, runnerEntry] of Object.entries(execution.runners)) {
-    const cleanKey = runnerKey.trim()
-    if (!RUNNER_KEY_PATTERN.test(cleanKey) || cleanKey === 'default') {
-      return { agentIndex: null, code: 'extraRunnerKeyInvalid' }
-    }
-    if (!CREDENTIAL_URL_PATTERN.test(runnerEntry.url.trim())) {
-      return { agentIndex: null, code: 'extraRunnerUrlInvalid' }
-    }
+export function validateGlobalConfig(config: AiGlobalConfig): GlobalConfigProblem | null {
+  const nodeVersion = config.execution.node_version.trim()
+  if (nodeVersion && !VERSION_PATTERN.test(nodeVersion)) {
+    return { agentIndex: null, code: 'nodeVersionInvalid' }
   }
   const ids = config.agents.map((agent) => agent.id)
   for (const [index, agent] of config.agents.entries()) {
     const idProblem = agentIdProblem(agent.id, ids)
     if (idProblem) return { agentIndex: index, code: `agentId.${idProblem}` }
     if (!agent.provider) return { agentIndex: index, code: 'providerRequired' }
-    if (agent.runner && !(agent.runner in execution.runners)) {
-      return { agentIndex: index, code: 'agentRunnerMissing' }
-    }
     for (const key of Object.keys(agent.env)) {
       if (!key.trim()) continue
       const problem = envKeyProblem(key.trim())
       if (problem) return { agentIndex: index, code: `env.${problem}` }
     }
-    const fields = providerCredentialFields(providers?.get(agent.provider))
-    const credentialProblem = credentialFieldsProblem(fields, agent.credentials, agent.secret_env, [])
-    if (credentialProblem) return { agentIndex: index, code: `credentials.${credentialProblem}` }
   }
   return null
 }
 
-// ---------- serialization ----------
-
-/**
- * Builds the secret_env payload: SECRET_MASK keeps a stored value, a new value replaces it,
- * and a stored key the user removed is sent as "" (delete) when the key is still allowed.
- */
 export function secretEnvPayload(
   draft: Record<string, string>,
   savedKeys: string[],
@@ -405,11 +339,7 @@ function cleanList(values: string[]) {
   return Array.from(new Set(values.map((value) => value.trim()).filter(Boolean)))
 }
 
-export function serializeAgent(
-  agent: GlobalAgentConfig,
-  baseline: GlobalAgentConfig | undefined,
-  provider: ProviderMeta | undefined,
-) {
+export function serializeAgent(agent: GlobalAgentConfig, provider: ProviderMeta | undefined) {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(agent.env)) {
     if (key.trim()) env[key.trim()] = value
@@ -421,62 +351,33 @@ export function serializeAgent(
       if (field.key in agent.options) options[field.key] = coerceOption(field, agent.options[field.key])
     }
   }
-  const fields = providerCredentialFields(provider)
-  const credentialKeys = provider
-    ? fields.filter((field) => field.type !== 'secret').map((field) => field.key)
-    : undefined
-  const secretKeys = provider
-    ? fields.filter((field) => field.type === 'secret').map((field) => field.key)
-    : undefined
-  const savedKeys = baseline ? Object.keys(baseline.secret_env) : []
   return {
     id: agent.id.trim(),
     name: agent.name.trim() || agent.id.trim(),
     provider: agent.provider,
     enabled: agent.enabled,
-    runner: agent.runner.trim(),
     executable: agent.executable.trim(),
     default_model:
       provider && !provider.supports_model_override ? '' : agent.default_model.trim(),
     available_models:
       provider && !provider.supports_model_override ? [] : cleanList(agent.available_models),
-    home_dir: agent.home_dir.trim(),
     timeout_seconds: Math.max(0, agent.timeout_seconds),
     extra_args: agent.extra_args.map((arg) => arg.trim()).filter(Boolean),
     env,
-    credentials: credentialsPayload(agent.credentials, credentialKeys),
-    secret_env: secretEnvPayload(agent.secret_env, savedKeys, secretKeys),
     options,
   }
 }
 
 export function serializeGlobalConfig(
   config: AiGlobalConfig,
-  baseline: AiGlobalConfig,
   providers: Map<string, ProviderMeta>,
-  runnerTokenDraft: string,
 ) {
-  const baselineAgents = new Map(baseline.agents.map((agent) => [agent.id, agent]))
-  const runners: Record<string, ExecutionRunnerConfig> = {}
-  for (const [runnerKey, entry] of Object.entries(config.execution.runners)) {
-    const cleanKey = runnerKey.trim()
-    if (!cleanKey) continue
-    runners[cleanKey] = {
-      label: entry.label.trim() || cleanKey,
-      url: entry.url.trim(),
-      vpn: Boolean(entry.vpn),
-    }
-  }
   return {
     execution: {
       ...config.execution,
-      runner_url: config.execution.runner_url.trim(),
-      runner_token: runnerTokenDraft.trim() || baseline.execution.runner_token || '',
-      runners,
+      node_version: config.execution.node_version.trim(),
     },
-    agents: config.agents.map((agent) =>
-      serializeAgent(agent, baselineAgents.get(agent.id), providers.get(agent.provider)),
-    ),
+    agents: config.agents.map((agent) => serializeAgent(agent, providers.get(agent.provider))),
   }
 }
 
@@ -485,8 +386,6 @@ function normalizeOverride(raw: unknown): AgentOverride {
   return {
     default_model: text(item.default_model),
     timeout_seconds: toInt(item.timeout_seconds, 0),
-    credentials: stringRecord(item.credentials),
-    secret_env: stringRecord(item.secret_env),
     default_options: isRecord(item.default_options) ? { ...item.default_options } : {},
   }
 }
@@ -495,8 +394,6 @@ export function emptyOverride(): AgentOverride {
   return {
     default_model: '',
     timeout_seconds: 0,
-    credentials: {},
-    secret_env: {},
     default_options: {},
   }
 }
@@ -513,6 +410,7 @@ export function normalizeProjectConfig(raw: unknown): AiProjectConfig {
     inherit_global_agents: config.inherit_global_agents !== false,
     bound_agent_ids: cleanList(stringList(config.bound_agent_ids)),
     default_agent_id: text(config.default_agent_id),
+    execution_agent_ids: positiveIntList(config.execution_agent_ids),
     agent_overrides: overrides,
     allow_workspace_dangerous_mode: config.allow_workspace_dangerous_mode === true,
   }
@@ -527,26 +425,18 @@ export function projectConfigHints(raw: unknown): ProjectConfigHints {
 
 export function serializeProjectConfig(
   config: AiProjectConfig,
-  baseline: AiProjectConfig,
   options: {
     knownAgentIds?: string[]
-    secretKeysFor: (agentId: string) => string[] | undefined
-    credentialKeysFor?: (agentId: string) => string[] | undefined
     runtimeOptionFieldsFor?: (agentId: string) => ProviderOptionField[] | undefined
-  },
+  } = {},
 ) {
   const known = options.knownAgentIds ? new Set(options.knownAgentIds) : null
   const overrides: Record<string, Partial<AgentOverride>> = {}
   for (const [agentId, override] of Object.entries(config.agent_overrides)) {
     if (known && !known.has(agentId)) continue
-    const savedKeys = Object.keys(baseline.agent_overrides[agentId]?.secret_env ?? {})
-    const secretEnv = secretEnvPayload(override.secret_env, savedKeys, options.secretKeysFor(agentId))
-    const credentials = credentialsPayload(override.credentials, options.credentialKeysFor?.(agentId))
     const entry: Partial<AgentOverride> = {}
     if (override.default_model.trim()) entry.default_model = override.default_model.trim()
     if (override.timeout_seconds > 0) entry.timeout_seconds = override.timeout_seconds
-    if (Object.keys(credentials).length > 0) entry.credentials = credentials
-    if (Object.keys(secretEnv).length > 0) entry.secret_env = secretEnv
     const runtimeFields = options.runtimeOptionFieldsFor?.(agentId)
     const defaultOptions: Record<string, unknown> = {}
     if (runtimeFields) {
@@ -565,6 +455,7 @@ export function serializeProjectConfig(
     inherit_global_agents: config.inherit_global_agents,
     bound_agent_ids: cleanList(config.bound_agent_ids),
     default_agent_id: config.default_agent_id,
+    execution_agent_ids: positiveIntList(config.execution_agent_ids),
     agent_overrides: overrides,
     allow_workspace_dangerous_mode: Boolean(config.allow_workspace_dangerous_mode),
   }
