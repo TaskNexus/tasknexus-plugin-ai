@@ -136,11 +136,19 @@ class _Collector:
 
     @property
     def text(self) -> str:
-        # message 只是最后一段回答（Claude result / Codex 最后一条 agent_message），正文以全部 delta 为准
         joined = "".join(self.deltas)
-        if joined.strip():
-            return joined
-        return self.message_text or ""
+        message_text = self.message_text or ""
+        if not joined.strip():
+            return message_text
+        if message_text:
+            if message_text.startswith(joined) and len(message_text) > len(joined):
+                return message_text
+            last_delta = self.deltas[-1]
+            stripped_tail = last_delta.lstrip("\r\n")
+            if stripped_tail and message_text.startswith(stripped_tail) and len(message_text) > len(stripped_tail):
+                leading_whitespace = last_delta[: len(last_delta) - len(stripped_tail)]
+                return "".join(self.deltas[:-1]) + leading_whitespace + message_text
+        return joined
 
 
 def _payload(event: dict[str, Any]) -> dict[str, Any]:

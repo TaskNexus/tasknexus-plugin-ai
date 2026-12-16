@@ -1996,3 +1996,23 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         self.assertNotIn("custom-header-secret", script)
         self.assertIn("Bearer tnpat_secret_xyz", dispatch_env.values())
         self.assertIn("custom-header-secret", dispatch_env.values())
+
+    def test_collector_prefers_complete_message_when_delta_was_truncated(self):
+        from tasknexus_ai.services.executor import _Collector
+
+        single_step = _Collector()
+        single_step.add({"type": "delta", "text": '{"overall_grade": "C", "summary": "part'})
+        single_step.add({"type": "message", "text": '{"overall_grade": "C", "summary": "part complete"}'})
+        self.assertEqual(single_step.text, '{"overall_grade": "C", "summary": "part complete"}')
+
+        multi_step = _Collector()
+        multi_step.add({"type": "delta", "text": "正在分析"})
+        multi_step.add({"type": "delta", "text": "\n\n" + '{"overall_grade": "C", "summary": "part'})
+        multi_step.add({"type": "message", "text": '{"overall_grade": "C", "summary": "part complete"}'})
+        self.assertEqual(multi_step.text, '正在分析\n\n{"overall_grade": "C", "summary": "part complete"}')
+
+        untruncated_multi_step = _Collector()
+        untruncated_multi_step.add({"type": "delta", "text": "第一步说明"})
+        untruncated_multi_step.add({"type": "delta", "text": "\n\n最终结论"})
+        untruncated_multi_step.add({"type": "message", "text": "最终结论"})
+        self.assertEqual(untruncated_multi_step.text, "第一步说明\n\n最终结论")
