@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import json
 from unittest.mock import patch
 
 from asgiref.sync import async_to_sync
@@ -161,6 +162,9 @@ class FakeTransport:
     def check(self, **kwargs):
         return {"ok": True, "return_code": 0, "stdout": "fake 1.0\n", "stderr": "", "error": ""}
 
+    def http_get(self, **kwargs):
+        return {"ok": False, "status": 0, "body": "", "error": "未配置模拟 HTTP 响应。"}
+
 
 class FakeModulesService:
     def __init__(self, agents=None):
@@ -264,6 +268,12 @@ class AiTestMixin:
         )
         check_patcher.start()
         self.addCleanup(check_patcher.stop)
+        http_get_patcher = patch(
+            "tasknexus_ai.runners.client_agent.ClientAgentTransport.http_get",
+            side_effect=lambda *args, **kwargs: self.transport.http_get(*args, **kwargs),
+        )
+        http_get_patcher.start()
+        self.addCleanup(http_get_patcher.stop)
         enqueue = patch(
             "tasknexus_ai.tasks.execute_agent_run.apply_async",
             side_effect=lambda args, **kwargs: executor_module.execute_agent_run(args[0]),
@@ -1112,6 +1122,145 @@ class AgentModelsDiscoveryTests(AiTestMixin, APITestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"models": ["cli-model-1", "cli-model-2"], "source": "cli", "error": ""})
+
+    def test_models_from_provider_http_probe_via_agent(self):
+        captured = {}
+        self.provider.build_list_models_http_request = lambda env: {
+            "url": "https://api.example.com/v1/models",
+            "headers": {"Authorization": f"Bearer {env.get('FAKE_API_KEY', 'sk-demo')}"},
+            "timeout_seconds": 12,
+        }
+        self.provider.parse_models_http_response = lambda body: [
+            item["id"] for item in json.loads(body).get("data", [])
+        ]
+
+        def fake_http_get(**kwargs):
+            captured.update(kwargs)
+            return {
+                "ok": True,
+                "status": 200,
+                "body": json.dumps({"data": [{"id": "deepseek-flash"}, {"id": "deepseek-chat"}]}),
+                "error": "",
+            }
+
+        self.transport.http_get = fake_http_get
+        from .providers import get_provider_metadata
+
+        self.assertTrue(get_provider_metadata(self.provider, "fake")["supports_dynamic_models"])
+
+        response = self.client.post(
+            "/api/ai/agents/models/",
+            {"agent_id": "fake-main", "client_agent_id": 1},
+            format="json",
+            **self._auth_headers(self.owner),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"models": ["deepseek-flash", "deepseek-chat"], "source": "api", "error": ""},
+        )
+        self.assertEqual(captured["url"], "https://api.example.com/v1/models")
+        self.assertEqual(captured["timeout_seconds"], 12)
+        self.machine_account.refresh_from_db()
+        self.assertEqual(self.machine_account.available_models, ["deepseek-flash", "deepseek-chat"])
+
+    def test_models_http_probe_missing_credential_returns_error(self):
+        def require_key(env):
+            raise ValueError("未配置 DEEPSEEK_API_KEY，无法从 DeepSeek 接口拉取模型列表。")
+
+        self.provider.build_list_models_http_request = require_key
+        self.provider.parse_models_http_response = lambda body: []
+        response = self.client.post(
+            "/api/ai/agents/models/",
+            {"agent_id": "fake-main", "client_agent_id": 1},
+            format="json",
+            **self._auth_headers(self.owner),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "models": [],
+                "source": "none",
+                "error": "未配置 DEEPSEEK_API_KEY，无法从 DeepSeek 接口拉取模型列表。",
+            },
+        )
+
+    def test_http_probe_launcher_scrubs_secrets_and_executes(self):
+        import os
+        import subprocess
+        import sys
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from .runners.client_agent import (
+            _parse_event_line,
+            build_client_agent_http_probe_launcher,
+        )
+
+        received_headers = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received_headers["authorization"] = self.headers.get("Authorization")
+                received_headers["x-api-key"] = self.headers.get("x-api-key")
+                body = json.dumps({"data": [{"id": "deepseek-flash"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            script, dispatch_env = build_client_agent_http_probe_launcher(
+                url=f"http://127.0.0.1:{port}/v1/models",
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": "Bearer sk-super-secret",
+                    "x-api-key": "sk-super-secret",
+                },
+                env={
+                    "DEEPSEEK_API_KEY": "sk-super-secret",
+                    "NO_PROXY": "127.0.0.1,localhost",
+                    "HTTPS_PROXY": "http://agent:proxy-pass@127.0.0.1:7890",
+                },
+                timeout_seconds=10,
+            )
+            self.assertNotIn("sk-super-secret", script)
+            self.assertNotIn("proxy-pass", script)
+
+            proc_env = dict(os.environ)
+            proc_env.update(dispatch_env)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=proc_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            events = []
+            for raw_line in proc.stdout.splitlines():
+                event, _ = _parse_event_line(raw_line)
+                if event is not None:
+                    events.append(event)
+            http_events = [item for item in events if item.get("type") == "http_response"]
+            self.assertEqual(len(http_events), 1)
+            self.assertTrue(http_events[0]["ok"], http_events[0])
+            self.assertEqual(http_events[0]["status"], 200)
+            self.assertEqual(json.loads(http_events[0]["body"]), {"data": [{"id": "deepseek-flash"}]})
+            self.assertEqual(received_headers["authorization"], "Bearer sk-super-secret")
+            self.assertEqual(received_headers["x-api-key"], "sk-super-secret")
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_models_failure_never_falls_back_to_suggested_models(self):
         self.provider.build_list_models_command = lambda executable: [executable, "--list-models"]

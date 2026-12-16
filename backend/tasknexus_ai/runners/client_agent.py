@@ -20,6 +20,7 @@ RUN_TASK_CACHE_PREFIX = "ai_run_agent_task:"
 SECRET_ENV_KEY_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_AUTH")
 SECRET_ENV_KEY_PREFIXES = ("TN_MCP_",)
 PROXY_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"})
+PROXY_ENV_ALL_KEYS = PROXY_ENV_KEYS | frozenset({"NO_PROXY", "no_proxy"})
 SECRET_VALUE_PATTERN = re.compile(
     r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|tnpat_[A-Za-z0-9_-]{8,})"
 )
@@ -138,6 +139,56 @@ def build_client_agent_launcher(
     }
     payload_json = json.dumps(payload, ensure_ascii=False)
     launcher = _LAUNCHER_TEMPLATE.replace("__TN_CONFIG_JSON__", json.dumps(payload_json, ensure_ascii=True))
+    return launcher, extractor.dispatch_env
+
+
+def build_client_agent_http_probe_launcher(
+    *,
+    url: str,
+    headers: dict[str, str],
+    env: dict[str, str],
+    timeout_seconds: int,
+) -> tuple[str, dict[str, str]]:
+    clean_url = str(url or "").strip()
+    if not clean_url.startswith(("http://", "https://")) or any(ch in clean_url for ch in "\r\n\x00 "):
+        raise TransportError("模型探测请求 URL 无效。", status_code=400)
+    extractor = _SecretExtractor()
+    sanitized_url = clean_url
+    secret_values = sorted(
+        {value for key, value in env.items() if value and _is_secret_env_entry(key, value)},
+        key=len,
+        reverse=True,
+    )
+    for secret_value in secret_values:
+        if secret_value in sanitized_url:
+            sanitized_url = sanitized_url.replace(secret_value, extractor.register(secret_value))
+    sanitized_url = extractor.scrub_text(sanitized_url)
+
+    sanitized_headers: dict[str, str] = {}
+    for raw_key, raw_value in headers.items():
+        header_key = str(raw_key or "").strip()
+        header_value = str(raw_value or "")
+        if not header_key or any(ch in header_key for ch in "\r\n\x00:") or any(ch in header_value for ch in "\r\n\x00"):
+            raise TransportError(f"模型探测请求头不合法：{header_key!r}", status_code=400)
+        sanitized_headers[header_key] = extractor.register(header_value) if header_value else ""
+
+    sanitized_proxy_env: dict[str, str] = {}
+    for key, value in env.items():
+        if key not in PROXY_ENV_ALL_KEYS or not value:
+            continue
+        if _is_secret_env_entry(key, value):
+            sanitized_proxy_env[key] = extractor.register(value)
+        else:
+            sanitized_proxy_env[key] = extractor.scrub_text(value)
+
+    payload = {
+        "url": sanitized_url,
+        "headers": sanitized_headers,
+        "proxy_env": sanitized_proxy_env,
+        "timeout_seconds": max(3, int(timeout_seconds or 15)),
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False)
+    launcher = _HTTP_PROBE_TEMPLATE.replace("__TN_CONFIG_JSON__", json.dumps(payload_json, ensure_ascii=True))
     return launcher, extractor.dispatch_env
 
 
@@ -415,6 +466,67 @@ if __name__ == "__main__":
 '''
 
 
+_HTTP_PROBE_TEMPLATE = r'''import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+CONFIG = json.loads(__TN_CONFIG_JSON__)
+EVENT_PREFIX = "__TN_AI_EVT__ "
+SECRET_PLACEHOLDER_RE = re.compile(r"\$\{(TASKNEXUS_AI_SECRET_\d+)\}")
+
+
+def emit(event):
+    sys.stdout.write(EVENT_PREFIX + json.dumps(event, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    secrets_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.startswith("TASKNEXUS_AI_SECRET_")
+    }
+
+    def expand(text):
+        return SECRET_PLACEHOLDER_RE.sub(lambda match: secrets_env.get(match.group(1), ""), str(text))
+
+    for key, value in CONFIG["proxy_env"].items():
+        os.environ[key] = expand(value)
+    for key in list(os.environ.keys()):
+        if key.startswith("TASKNEXUS_AI_SECRET_"):
+            del os.environ[key]
+
+    url = expand(CONFIG["url"])
+    headers = {key: expand(value) for key, value in CONFIG["headers"].items()}
+    if not any(key.lower() == "user-agent" for key in headers):
+        headers["User-Agent"] = "TaskNexus-AI"
+    timeout = float(CONFIG["timeout_seconds"])
+    http_request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(http_request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", "replace")
+            emit({"type": "http_response", "ok": True, "status": int(response.status), "body": body, "error": ""})
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace").strip()[:500]
+        except OSError:
+            pass
+        error = f"HTTP {exc.code}: {detail}" if detail else f"HTTP {exc.code}"
+        emit({"type": "http_response", "ok": False, "status": int(exc.code), "body": "", "error": error})
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        emit({"type": "http_response", "ok": False, "status": 0, "body": "", "error": str(exc)})
+    emit({"type": "exit", "return_code": 0, "timed_out": False, "cancelled": False, "stderr_tail": ""})
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
 def _parse_event_line(raw_line: str) -> tuple[dict[str, Any] | None, str]:
     stripped = LOG_TIMESTAMP_PREFIX_RE.sub("", raw_line.rstrip("\r"))
     if stripped.startswith(EVENT_FRAME_PREFIX):
@@ -531,40 +643,64 @@ class ClientAgentTransport(Transport):
         ok = return_code == 0 and not timed_out and not cancelled and not error_text
         return check_result(ok, return_code, stdout_text, stderr_text, error_text)
 
-    def run(
+    def http_get(
         self,
         *,
-        run_id: str,
-        argv: list[str],
-        stdin: str | None,
-        cwd: str,
-        home: str,
-        env: dict[str, str],
+        url: str,
+        headers: dict[str, str] | None = None,
+        env: dict[str, str] | None = None,
+        timeout_seconds: int = 15,
+    ) -> dict:
+        clean_env = validate_env(env)
+        effective_timeout = max(3, int(timeout_seconds or 15))
+        code_content, dispatch_env = build_client_agent_http_probe_launcher(
+            url=url,
+            headers=dict(headers or {}),
+            env=clean_env,
+            timeout_seconds=effective_timeout,
+        )
+        run_key = f"http-{uuid4().hex[:12]}"
+        response_event: dict[str, Any] | None = None
+        exit_error = ""
+        timed_out = False
+        cancelled = False
+        for event in self._dispatch_launcher(
+            run_key=run_key,
+            code_content=code_content,
+            dispatch_env=dispatch_env,
+            timeout_seconds=effective_timeout,
+        ):
+            event_type = event.get("type")
+            if event_type == "http_response":
+                response_event = event
+            elif event_type == "exit":
+                timed_out = bool(event.get("timed_out"))
+                cancelled = bool(event.get("cancelled"))
+                exit_error = str(event.get("stderr_tail") or "").strip()
+        if response_event is not None:
+            return {
+                "ok": bool(response_event.get("ok")),
+                "status": int(response_event.get("status") or 0),
+                "body": str(response_event.get("body") or ""),
+                "error": str(response_event.get("error") or ""),
+            }
+        if timed_out:
+            error = "构建机模型接口探测超时。"
+        elif cancelled:
+            error = "构建机模型接口探测已取消。"
+        else:
+            error = exit_error or "构建机模型接口探测未返回结果。"
+        return {"ok": False, "status": 0, "body": "", "error": error}
+
+    def _dispatch_launcher(
+        self,
+        *,
+        run_key: str,
+        code_content: str,
+        dispatch_env: dict[str, str],
         timeout_seconds: int,
-        temp_files: list[dict] | None = None,
     ) -> Iterator[dict]:
         from django.core.cache import cache
-
-        run_key = str(run_id)
-        clean_argv = validate_argv(argv)
-        clean_env = validate_env(env)
-        clean_temp_files = validate_temp_files(temp_files)
-        effective_timeout = max(5, int(timeout_seconds or 1800))
-        resolved_home_mode = "provider_auth" if (home == "provider_auth" or self.home_mode == "provider_auth") else "session"
-
-        code_content, dispatch_env = build_client_agent_launcher(
-            run_id=run_key,
-            session_id=self.session_id or run_key,
-            workspace_name=self.workspace_name,
-            provider_key=self.provider_key,
-            argv=clean_argv,
-            stdin=stdin,
-            env=clean_env,
-            temp_files=clean_temp_files,
-            timeout_seconds=effective_timeout,
-            cwd_mode=self.cwd_mode,
-            home_mode=resolved_home_mode,
-        )
 
         task_runner = self._task_runner()
         try:
@@ -576,14 +712,14 @@ class ClientAgentTransport(Transport):
                 language="python",
                 code_content=code_content,
                 environment=dispatch_env,
-                timeout=max(30, effective_timeout + 60),
+                timeout=max(30, timeout_seconds + 60),
                 command_label="[ai_cli_run]",
             )
         except Exception as exc:
             raise TransportError(f"下发构建机本地 CLI 任务失败：{exc}") from exc
 
         agent_task_id = int(dispatched["task_id"])
-        cache.set(self._cache_key(run_key), agent_task_id, effective_timeout + 600)
+        cache.set(self._cache_key(run_key), agent_task_id, timeout_seconds + 600)
 
         line_buffer = ""
         fallback_lines: list[str] = []
@@ -591,7 +727,7 @@ class ClientAgentTransport(Transport):
         eof_info: dict[str, Any] = {}
 
         try:
-            for item in task_runner.iter_task_stream(agent_task_id, timeout_seconds=max(30, effective_timeout)):
+            for item in task_runner.iter_task_stream(agent_task_id, timeout_seconds=max(30, timeout_seconds)):
                 item_type = item.get("type")
                 if item_type == "chunk":
                     line_buffer += str(item.get("text") or "")
@@ -632,6 +768,45 @@ class ClientAgentTransport(Transport):
                 }
         finally:
             cache.delete(self._cache_key(run_key))
+
+    def run(
+        self,
+        *,
+        run_id: str,
+        argv: list[str],
+        stdin: str | None,
+        cwd: str,
+        home: str,
+        env: dict[str, str],
+        timeout_seconds: int,
+        temp_files: list[dict] | None = None,
+    ) -> Iterator[dict]:
+        run_key = str(run_id)
+        clean_argv = validate_argv(argv)
+        clean_env = validate_env(env)
+        clean_temp_files = validate_temp_files(temp_files)
+        effective_timeout = max(5, int(timeout_seconds or 1800))
+        resolved_home_mode = "provider_auth" if (home == "provider_auth" or self.home_mode == "provider_auth") else "session"
+
+        code_content, dispatch_env = build_client_agent_launcher(
+            run_id=run_key,
+            session_id=self.session_id or run_key,
+            workspace_name=self.workspace_name,
+            provider_key=self.provider_key,
+            argv=clean_argv,
+            stdin=stdin,
+            env=clean_env,
+            temp_files=clean_temp_files,
+            timeout_seconds=effective_timeout,
+            cwd_mode=self.cwd_mode,
+            home_mode=resolved_home_mode,
+        )
+        yield from self._dispatch_launcher(
+            run_key=run_key,
+            code_content=code_content,
+            dispatch_env=dispatch_env,
+            timeout_seconds=effective_timeout,
+        )
 
     def cancel(self, run_id: str) -> bool:
         from django.core.cache import cache

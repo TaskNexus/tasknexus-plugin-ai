@@ -224,7 +224,7 @@ export type AuthLoginPollResponse = {
   auth_status?: AgentAuthStatusResult
 }
 
-export type AgentModelsSource = 'cli' | 'unsupported' | 'none'
+export type AgentModelsSource = 'cli' | 'api' | 'unsupported' | 'none'
 
 export type AgentModelsResult = {
   models: string[]

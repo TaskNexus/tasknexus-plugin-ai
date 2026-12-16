@@ -455,6 +455,20 @@ def list_machine_account_models(user, account_id: int, *, executable: str = "") 
     return run_account_list_models(account, executable=executable)
 
 
+def _clean_discovered_models(raw_models: Any) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_models or []:
+        try:
+            name = validate_model_name(str(item or ""), "model")
+        except AgentConfigError:
+            continue
+        if name and name not in seen:
+            seen.add(name)
+            cleaned.append(name)
+    return cleaned
+
+
 def run_account_list_models(account: AiMachineAccount, *, executable: str = "") -> dict[str, Any]:
     provider = get_provider(account.provider_key)
     if provider is None:
@@ -464,8 +478,12 @@ def run_account_list_models(account: AiMachineAccount, *, executable: str = "") 
         return {"models": [], "source": "unsupported", "error": ""}
     build_list_cmd = getattr(provider, "build_list_models_command", None)
     parse_output = getattr(provider, "parse_models_output", None)
-    if not callable(build_list_cmd) or not callable(parse_output):
-        return {"models": [], "source": "none", "error": "该厂商插件未提供 CLI 模型列表命令。"}
+    has_cli = callable(build_list_cmd) and callable(parse_output)
+    build_http_request = getattr(provider, "build_list_models_http_request", None)
+    parse_http_response = getattr(provider, "parse_models_http_response", None)
+    has_http = callable(build_http_request) and callable(parse_http_response)
+    if not has_cli and not has_http:
+        return {"models": [], "source": "none", "error": "该厂商插件未提供模型列表探测能力。"}
     agent_info = get_modules_service().get_agent_info(account.client_agent_id)
     if agent_info is None or agent_info.get("status") != "ONLINE":
         return {"models": [], "source": "none", "error": "构建机当前离线。"}
@@ -474,10 +492,6 @@ def run_account_list_models(account: AiMachineAccount, *, executable: str = "") 
         if not healthy:
             return {"models": [], "source": "none", "error": reason}
 
-    resolved_executable = str(executable or metadata.get("default_executable") or account.provider_key).strip()
-    argv = build_list_cmd(resolved_executable)
-    if not argv:
-        return {"models": [], "source": "none", "error": "该厂商插件未返回模型列表命令。"}
     env = resolve_account_env(account)
     home_mode = account_home_mode(account)
     transport = ClientAgentTransport(
@@ -487,26 +501,58 @@ def run_account_list_models(account: AiMachineAccount, *, executable: str = "") 
         cwd_mode="session_sandbox",
         home_mode=home_mode,
     )
-    try:
-        result = transport.check(argv=list(argv), home=home_mode, env=env, timeout_seconds=30)
-    except TransportError as exc:
-        return {"models": [], "source": "none", "error": str(exc)}
-    if not result.get("ok"):
-        detail = str(result.get("error") or result.get("stderr") or "").strip()[-500:]
-        return {"models": [], "source": "none", "error": detail or "CLI 查询模型列表失败。"}
-    raw_models = parse_output(str(result.get("stdout") or ""), str(result.get("stderr") or "")) or []
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for item in raw_models:
+    errors: list[str] = []
+
+    if has_http:
+        http_spec = None
         try:
-            name = validate_model_name(str(item or ""), "model")
-        except AgentConfigError:
-            continue
-        if name and name not in seen:
-            seen.add(name)
-            cleaned.append(name)
-    if cleaned:
-        account.available_models = cleaned
-        account.save(update_fields=["available_models", "updated_at"])
-        return {"models": cleaned, "source": "cli", "error": ""}
-    return {"models": [], "source": "none", "error": "CLI 未返回可用模型列表。"}
+            http_spec = build_http_request(dict(env))
+        except ValueError as exc:
+            errors.append(str(exc))
+        if isinstance(http_spec, dict) and http_spec.get("url"):
+            try:
+                http_result = transport.http_get(
+                    url=str(http_spec["url"]),
+                    headers=dict(http_spec.get("headers") or {}),
+                    env=env,
+                    timeout_seconds=int(http_spec.get("timeout_seconds") or 15),
+                )
+            except TransportError as exc:
+                errors.append(str(exc))
+            else:
+                if http_result.get("ok"):
+                    cleaned = _clean_discovered_models(parse_http_response(str(http_result.get("body") or "")))
+                    if cleaned:
+                        account.available_models = cleaned
+                        account.save(update_fields=["available_models", "updated_at"])
+                        return {"models": cleaned, "source": "api", "error": ""}
+                    errors.append("模型列表接口未返回可用模型。")
+                else:
+                    detail = str(http_result.get("error") or "").strip()[-500:]
+                    errors.append(detail or "构建机查询模型列表接口失败。")
+
+    if has_cli:
+        resolved_executable = str(executable or metadata.get("default_executable") or account.provider_key).strip()
+        argv = build_list_cmd(resolved_executable)
+        if not argv:
+            errors.append("该厂商插件未返回模型列表命令。")
+        else:
+            try:
+                result = transport.check(argv=list(argv), home=home_mode, env=env, timeout_seconds=30)
+            except TransportError as exc:
+                errors.append(str(exc))
+            else:
+                if not result.get("ok"):
+                    detail = str(result.get("error") or result.get("stderr") or "").strip()[-500:]
+                    errors.append(detail or "CLI 查询模型列表失败。")
+                else:
+                    cleaned = _clean_discovered_models(
+                        parse_output(str(result.get("stdout") or ""), str(result.get("stderr") or ""))
+                    )
+                    if cleaned:
+                        account.available_models = cleaned
+                        account.save(update_fields=["available_models", "updated_at"])
+                        return {"models": cleaned, "source": "cli", "error": ""}
+                    errors.append("CLI 未返回可用模型列表。")
+
+    return {"models": [], "source": "none", "error": errors[0] if errors else "未查询到可用模型列表。"}

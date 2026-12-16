@@ -69,6 +69,16 @@ class Transport:
         """-> {"ok": bool, "return_code": int | None, "stdout": str, "stderr": str, "error": str}"""
         raise NotImplementedError
 
+    def http_get(
+        self,
+        *,
+        url: str,
+        headers: dict[str, str] | None = None,
+        env: dict[str, str] | None = None,
+        timeout_seconds: int = 15,
+    ) -> dict:
+        raise NotImplementedError
+
     def run(
         self,
         *,
