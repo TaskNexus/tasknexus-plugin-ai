@@ -410,6 +410,7 @@ class AiAgentRunService(Service):
         site_url = str(get_site_url() or "").strip().rstrip("/")
         backend_node_id = str(getattr(self, "id", "") or "")
         requested_agent_id = _as_str(data.get_one_of_inputs("agent_id"))
+        resolved_agent = None
 
         try:
             if run_in_workspace:
@@ -520,6 +521,28 @@ class AiAgentRunService(Service):
                 execution_mode = "read_only"
             reasoning_effort = _as_str(data.get_one_of_inputs("reasoning_effort"))
 
+            filtered_runtime_options = runtime_options
+            if isinstance(runtime_options, dict) and runtime_options:
+                if resolved_agent is None:
+                    try:
+                        resolved_agent = resolve_project_agent(project.id, requested_agent_id)
+                    except AgentConfigError as exc:
+                        raise AgentRunError(str(exc), code="provider_unavailable", status=503) from exc
+                declared_keys = {
+                    field["key"]
+                    for field in (resolved_agent.metadata.get("option_fields") or [])
+                    if isinstance(field, dict) and field.get("key")
+                }
+                filtered_runtime_options = {}
+                ignored_options: list[str] = []
+                for option_key, option_value in runtime_options.items():
+                    if option_key in declared_keys:
+                        filtered_runtime_options[option_key] = option_value
+                    else:
+                        ignored_options.append(str(option_key))
+                if ignored_options:
+                    caller_meta["ignored_options"] = ignored_options
+
             run, session = runtime_service.start_run(
                 user=user,
                 project_id=project.id,
@@ -528,7 +551,7 @@ class AiAgentRunService(Service):
                 model=_as_str(data.get_one_of_inputs("model")),
                 execution_mode=execution_mode,
                 reasoning_effort=reasoning_effort,
-                options=runtime_options,
+                options=filtered_runtime_options,
                 external_session_key=_as_str(data.get_one_of_inputs("external_session_key")),
                 source="pipeline",
                 quota_pool="automation",

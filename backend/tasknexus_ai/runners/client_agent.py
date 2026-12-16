@@ -89,6 +89,32 @@ class _SecretExtractor:
                             changed = True
                 if changed:
                     content = json.dumps(parsed, ensure_ascii=False)
+        elif rel_path.endswith((".yaml", ".yml")):
+            lines = content.splitlines(keepends=True)
+            in_headers_indent: int | None = None
+            rewritten: list[str] = []
+            for raw_line in lines:
+                stripped = raw_line.strip()
+                indent = len(raw_line) - len(raw_line.lstrip(" "))
+                if in_headers_indent is not None:
+                    if stripped and indent <= in_headers_indent:
+                        in_headers_indent = None
+                    elif stripped and ":" in stripped:
+                        prefix, value_part = raw_line.split(":", 1)
+                        trailing = "\n" if raw_line.endswith("\n") else ""
+                        raw_value = value_part.strip()
+                        try:
+                            decoded = json.loads(raw_value)
+                        except ValueError:
+                            decoded = None
+                        if isinstance(decoded, str) and decoded:
+                            placeholder = self.register(decoded)
+                            rewritten.append(f"{prefix}: {json.dumps(placeholder, ensure_ascii=False)}{trailing}")
+                            continue
+                if stripped == "headers:":
+                    in_headers_indent = indent
+                rewritten.append(raw_line)
+            content = "".join(rewritten)
         return self.scrub_text(content)
 
 

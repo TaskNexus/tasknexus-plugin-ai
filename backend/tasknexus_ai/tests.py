@@ -1922,3 +1922,77 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         node_session = PipelineNodeSession.objects.get(session_id=session_id)
         self.assertEqual(node_session.state, PipelineNodeSession.STATE_CANCELLED)
         self.assertEqual(revoked, ["c-1"])
+
+    def test_pipeline_node_ignores_unknown_cross_provider_options(self):
+        from pipeline.core.data.base import DataObject
+
+        from .components.collections.ai_agent import AiAgentRunService
+        from .models import AgentRun
+        from .runners.client_agent import build_client_agent_launcher
+
+        task = self._create_task("pipe-cross-provider-options")
+        service = AiAgentRunService()
+        service.root_pipeline_id = task.pipeline_id
+        service.id = "node-ai-hitl"
+        data = DataObject(
+            inputs={
+                "agent_id": "fake-main",
+                "prompt": "执行性能分析",
+                "options": {
+                    "effort": "high",
+                    "disable_tool_search": True,
+                    "disable_slash_commands": True,
+                },
+            },
+            outputs={},
+        )
+        parent_data = DataObject(inputs={}, outputs={})
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertTrue(service.execute(data, parent_data))
+
+        run = AgentRun.objects.get(id=data.get_one_of_outputs("run_id"))
+        self.assertEqual(run.options["effort"], "high")
+        self.assertNotIn("disable_tool_search", run.options)
+        self.assertEqual(
+            sorted(run.caller_meta.get("ignored_options") or []),
+            ["disable_slash_commands", "disable_tool_search"],
+        )
+
+        scope_data = DataObject(
+            inputs={
+                "agent_id": "fake-main",
+                "prompt": "禁止覆写 agent 作用域选项",
+                "options": {"channel_route": "direct"},
+            },
+            outputs={},
+        )
+        self.assertFalse(service.execute(scope_data, parent_data))
+        self.assertIn("通道级配置", str(scope_data.outputs.ex_data))
+
+        yaml_content = (
+            "- insert:\n"
+            '    - id: "tn-mcp-0"\n'
+            '      name: "@deepseek-ai/dsh-mcp-client"\n'
+            "      config:\n"
+            '        transport: "streamable-http"\n'
+            '        serverName: "tasknexus"\n'
+            '        url: "https://tn.example.com/mcp"\n'
+            "        headers:\n"
+            '          "Authorization": "Bearer tnpat_secret_xyz"\n'
+            '          "X-Custom-Key": "custom-header-secret"\n'
+        )
+        script, dispatch_env = build_client_agent_launcher(
+            run_id="run-mcp-yaml",
+            session_id="sess-1",
+            workspace_name="ai-sandbox",
+            provider_key="deepseek",
+            argv=["dsh", "--profile", "headless", "--patch", "__TN_RUNTIME_DIR__/dsh_mcp_patch.yaml", "--json", "-"],
+            stdin="hi",
+            env={},
+            temp_files=[{"rel_path": "dsh_mcp_patch.yaml", "content": yaml_content, "mode": "0600"}],
+            timeout_seconds=60,
+        )
+        self.assertNotIn("tnpat_secret_xyz", script)
+        self.assertNotIn("custom-header-secret", script)
+        self.assertIn("Bearer tnpat_secret_xyz", dispatch_env.values())
+        self.assertIn("custom-header-secret", dispatch_env.values())
