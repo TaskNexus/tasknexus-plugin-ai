@@ -84,10 +84,24 @@ def _title_from_prompt(prompt: str) -> str:
 
 def _cancel_on_runner(run_id: int) -> None:
     try:
-        target = AgentRun.objects.filter(id=run_id).values_list("execution_target", flat=True).first() or ""
+        row = (
+            AgentRun.objects.filter(id=run_id)
+            .values("execution_target", "caller_meta")
+            .first()
+        )
+        if not row:
+            return
+        target = str(row.get("execution_target") or "")
         if not target.startswith(CLIENT_AGENT_TARGET_PREFIX):
             return
-        get_transport({}, target).cancel(str(run_id))
+        caller_meta = row.get("caller_meta") if isinstance(row.get("caller_meta"), dict) else {}
+        raw_task_id = caller_meta.get("_agent_task_id")
+        agent_task_id = int(raw_task_id) if raw_task_id else None
+        transport = get_transport({}, target)
+        if agent_task_id is not None:
+            transport.cancel(str(run_id), agent_task_id=agent_task_id)
+        else:
+            transport.cancel(str(run_id))
     except TransportError:
         logger.warning("AI run %s cancel on agent failed", run_id, exc_info=True)
     except Exception:

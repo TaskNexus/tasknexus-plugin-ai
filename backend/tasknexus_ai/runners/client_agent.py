@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from .base import (
@@ -764,38 +764,22 @@ class ClientAgentTransport(Transport):
             error = exit_error or "构建机模型接口探测未返回结果。"
         return {"ok": False, "status": 0, "body": "", "error": error}
 
-    def _dispatch_launcher(
+    def _stream_task_events(
         self,
         *,
         run_key: str,
-        code_content: str,
-        dispatch_env: dict[str, str],
+        agent_task_id: int,
         timeout_seconds: int,
     ) -> Iterator[dict]:
         from django.core.cache import cache
 
         task_runner = self._task_runner()
-        try:
-            dispatched = task_runner.dispatch_streaming_code_task(
-                agent_id=self.agent_id,
-                workspace_name=self.workspace_name,
-                workspace_id=self.workspace_id,
-                pipeline_id=self.pipeline_id,
-                language="python",
-                code_content=code_content,
-                environment=dispatch_env,
-                timeout=max(30, timeout_seconds + 60),
-                command_label="[ai_cli_run]",
-            )
-        except Exception as exc:
-            raise TransportError(f"下发构建机本地 CLI 任务失败：{exc}") from exc
-
-        agent_task_id = int(dispatched["task_id"])
         cache.set(self._cache_key(run_key), agent_task_id, timeout_seconds + 600)
 
         line_buffer = ""
         fallback_lines: list[str] = []
         saw_exit = False
+        reached_terminal = False
         eof_info: dict[str, Any] = {}
 
         try:
@@ -816,6 +800,7 @@ class ClientAgentTransport(Transport):
                                 fallback_lines = fallback_lines[-200:]
                 elif item_type == "eof":
                     eof_info = item
+                    reached_terminal = True
                     break
 
             if line_buffer.strip():
@@ -831,6 +816,7 @@ class ClientAgentTransport(Transport):
                 eof_status = str(eof_info.get("status") or "").upper()
                 eof_error = str(eof_info.get("error") or "").strip()
                 fallback_tail = "\n".join(fallback_lines[-40:]).strip()
+                reached_terminal = True
                 yield {
                     "type": "exit",
                     "return_code": eof_info.get("exit_code") if eof_info.get("exit_code") is not None else -1,
@@ -838,8 +824,46 @@ class ClientAgentTransport(Transport):
                     "cancelled": eof_status == "CANCELLED",
                     "stderr_tail": eof_error or fallback_tail,
                 }
+            else:
+                reached_terminal = True
         finally:
-            cache.delete(self._cache_key(run_key))
+            if reached_terminal:
+                cache.delete(self._cache_key(run_key))
+
+    def _dispatch_launcher(
+        self,
+        *,
+        run_key: str,
+        code_content: str,
+        dispatch_env: dict[str, str],
+        timeout_seconds: int,
+        on_task_dispatched: Callable[[int], None] | None = None,
+    ) -> Iterator[dict]:
+        task_runner = self._task_runner()
+        try:
+            dispatched = task_runner.dispatch_streaming_code_task(
+                agent_id=self.agent_id,
+                workspace_name=self.workspace_name,
+                workspace_id=self.workspace_id,
+                pipeline_id=self.pipeline_id,
+                language="python",
+                code_content=code_content,
+                environment=dispatch_env,
+                timeout=max(30, timeout_seconds + 60),
+                command_label="[ai_cli_run]",
+            )
+        except Exception as exc:
+            raise TransportError(f"下发构建机本地 CLI 任务失败：{exc}") from exc
+
+        agent_task_id = int(dispatched["task_id"])
+        if on_task_dispatched is not None:
+            on_task_dispatched(agent_task_id)
+
+        yield from self._stream_task_events(
+            run_key=run_key,
+            agent_task_id=agent_task_id,
+            timeout_seconds=timeout_seconds,
+        )
 
     def run(
         self,
@@ -852,6 +876,7 @@ class ClientAgentTransport(Transport):
         env: dict[str, str],
         timeout_seconds: int,
         temp_files: list[dict] | None = None,
+        on_task_dispatched: Callable[[int], None] | None = None,
     ) -> Iterator[dict]:
         run_key = str(run_id)
         clean_argv = validate_argv(argv)
@@ -878,15 +903,41 @@ class ClientAgentTransport(Transport):
             code_content=code_content,
             dispatch_env=dispatch_env,
             timeout_seconds=effective_timeout,
+            on_task_dispatched=on_task_dispatched,
         )
 
-    def cancel(self, run_id: str) -> bool:
+    def attach(
+        self,
+        *,
+        run_id: str,
+        agent_task_id: int,
+        timeout_seconds: int,
+    ) -> Iterator[dict]:
+        effective_timeout = max(30, int(timeout_seconds or 1800))
+        task_runner = self._task_runner()
+        refresh_flag = getattr(task_runner, "refresh_task_stream_flag", None)
+        if callable(refresh_flag):
+            refresh_flag(int(agent_task_id), ttl_seconds=effective_timeout + 600)
+        yield from self._stream_task_events(
+            run_key=str(run_id),
+            agent_task_id=int(agent_task_id),
+            timeout_seconds=effective_timeout,
+        )
+
+    def get_task_stream_state(self, agent_task_id: int) -> dict[str, Any] | None:
+        task_runner = self._task_runner()
+        getter = getattr(task_runner, "get_task_stream_state", None)
+        if not callable(getter):
+            return None
+        return getter(int(agent_task_id))
+
+    def cancel(self, run_id: str, *, agent_task_id: int | None = None) -> bool:
         from django.core.cache import cache
 
-        agent_task_id = cache.get(self._cache_key(str(run_id)))
-        if not agent_task_id:
+        target_task_id = agent_task_id or cache.get(self._cache_key(str(run_id)))
+        if not target_task_id:
             return False
-        return bool(self._task_runner().cancel_task(int(agent_task_id)))
+        return bool(self._task_runner().cancel_task(int(target_task_id)))
 
     def start_auth_session(
         self,

@@ -11,6 +11,7 @@ import logging
 import time
 from typing import Any
 
+from django.db import transaction
 from django.utils import timezone
 
 from .models import AgentRun, AgentRunEvent
@@ -50,16 +51,31 @@ def publish_run_update(run_id: int, seq: int) -> None:
         logger.debug("AI run %s publish failed", run_id, exc_info=True)
 
 
+class WorkerSupersededError(Exception):
+    pass
+
+
 class RunEventWriter:
-    def __init__(self, run: AgentRun, *, flush_interval: float = FLUSH_INTERVAL_SECONDS):
+    def __init__(
+        self,
+        run: AgentRun,
+        *,
+        flush_interval: float = FLUSH_INTERVAL_SECONDS,
+        expected_epoch: int | None = None,
+        initial_event_index: int = 0,
+    ):
         self.run_id = run.id
         self.seq = run.last_seq
         self.flush_interval = flush_interval
+        self.expected_epoch = expected_epoch
+        self.event_index = int(initial_event_index)
         self._pending: list[tuple[str, dict[str, Any]]] = []
         self._last_flush = time.monotonic()
         self.flush_count = 0
 
-    def add(self, event_type: str, payload: dict[str, Any]) -> None:
+    def add(self, event_type: str, payload: dict[str, Any], *, event_index: int | None = None) -> None:
+        if event_index is not None and event_index > self.event_index:
+            self.event_index = int(event_index)
         if event_type in MERGEABLE_TYPES:
             text = str(payload.get("text") or "")
             if not text:
@@ -84,13 +100,38 @@ class RunEventWriter:
         self._last_flush = time.monotonic()
         if not self._pending:
             return
-        rows = []
-        for event_type, payload in self._pending:
-            self.seq += 1
-            rows.append(AgentRunEvent(run_id=self.run_id, seq=self.seq, type=event_type, payload=payload))
+        pending = self._pending
         self._pending = []
-        AgentRunEvent.objects.bulk_create(rows)
-        AgentRun.objects.filter(id=self.run_id).update(last_seq=self.seq, heartbeat_at=timezone.now())
+        with transaction.atomic():
+            locked = (
+                AgentRun.objects.select_for_update()
+                .only("id", "status", "last_seq", "caller_meta")
+                .filter(id=self.run_id)
+                .first()
+            )
+            if locked is None:
+                return
+            current_meta = dict(locked.caller_meta) if isinstance(locked.caller_meta, dict) else {}
+            if self.expected_epoch is not None:
+                if locked.status != AgentRun.STATUS_RUNNING:
+                    raise WorkerSupersededError("运行已结束，停止写入事件。")
+                if int(current_meta.get("_worker_epoch") or 0) != self.expected_epoch:
+                    raise WorkerSupersededError("运行已被新的执行节点接管。")
+            next_seq = max(self.seq, int(locked.last_seq or 0))
+            rows = []
+            for event_type, payload in pending:
+                next_seq += 1
+                rows.append(AgentRunEvent(run_id=self.run_id, seq=next_seq, type=event_type, payload=payload))
+            AgentRunEvent.objects.bulk_create(rows)
+            update_kwargs: dict[str, Any] = {
+                "last_seq": next_seq,
+                "heartbeat_at": timezone.now(),
+            }
+            if self.event_index > int(current_meta.get("_flushed_event_index") or 0):
+                current_meta["_flushed_event_index"] = self.event_index
+                update_kwargs["caller_meta"] = current_meta
+            AgentRun.objects.filter(id=self.run_id).update(**update_kwargs)
+            self.seq = next_seq
         self.flush_count += 1
         publish_run_update(self.run_id, self.seq)
 

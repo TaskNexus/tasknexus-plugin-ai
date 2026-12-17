@@ -2016,3 +2016,164 @@ class PipelineNodeSessionTests(AiTestMixin, APITestCase):
         untruncated_multi_step.add({"type": "delta", "text": "\n\n最终结论"})
         untruncated_multi_step.add({"type": "message", "text": "最终结论"})
         self.assertEqual(untruncated_multi_step.text, "第一步说明\n\n最终结论")
+
+    def test_reaper_resumes_orphan_run_from_stream_without_duplicating_events(self):
+        from tasknexus_ai.events import WorkerSupersededError
+        from tasknexus_ai.runners.client_agent import ClientAgentTransport
+
+        session = ChatSession.objects.create(
+            project_id=self.project.id,
+            user=self.owner,
+            agent_id="fake-main",
+            provider="fake",
+            title="断点续接测试",
+        )
+        user_message = ChatMessage.objects.create(session=session, role="user", content="分析性能")
+        stale_time = timezone.now() - timedelta(seconds=180)
+        run = AgentRun.objects.create(
+            session=session,
+            user=self.owner,
+            project_id=self.project.id,
+            agent_id="fake-main",
+            provider="fake",
+            model="m1",
+            status=AgentRun.STATUS_RUNNING,
+            execution_target="client_agent:1:android_1",
+            user_message=user_message,
+            started_at=stale_time,
+            heartbeat_at=stale_time,
+            last_seq=2,
+            caller_meta={
+                "_agent_task_id": 9001,
+                "_worker_epoch": 1,
+                "_flushed_event_index": 2,
+            },
+        )
+        AgentRunEvent.objects.create(run=run, seq=1, type="status", payload={"status": "running"})
+        AgentRunEvent.objects.create(run=run, seq=2, type="delta", payload={"text": "前半段"})
+
+        class FakeResumeTransport(ClientAgentTransport):
+            def get_task_stream_state(self, agent_task_id: int):
+                return {
+                    "task_id": agent_task_id,
+                    "status": "RUNNING",
+                    "exit_code": None,
+                    "error_message": "",
+                    "agent_status": "ONLINE",
+                    "stream_length": 4,
+                    "stream_enabled": True,
+                }
+
+            def attach(self, *, run_id: str, agent_task_id: int, timeout_seconds: int):
+                yield {"type": "stdout", "line": "session:native-resume-1"}
+                yield {"type": "stdout", "line": "delta:前半段"}
+                yield {"type": "stdout", "line": "delta:后半段"}
+                yield {"type": "exit", "return_code": 0, "timed_out": False, "cancelled": False, "stderr_tail": ""}
+
+        fake_transport = FakeResumeTransport(agent_id=1, workspace_name="android_1")
+        dispatched: list[tuple[int, int]] = []
+
+        with (
+            patch("tasknexus_ai.reaper.get_transport", return_value=fake_transport),
+            patch(
+                "tasknexus_ai.tasks.resume_agent_run.delay",
+                side_effect=lambda rid, ep: dispatched.append((rid, ep)),
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            reaped = reap_orphan_runs()
+
+        self.assertEqual(reaped, [])
+        self.assertEqual(dispatched, [(run.id, 2)])
+        run.refresh_from_db()
+        self.assertEqual(run.status, AgentRun.STATUS_RUNNING)
+        self.assertEqual(run.caller_meta["_worker_epoch"], 2)
+        self.assertEqual(run.caller_meta["_resume_count"], 1)
+
+        stale_writer = RunEventWriter(run, expected_epoch=1)
+        with self.assertRaises(WorkerSupersededError):
+            stale_writer.add("tool_call", {"id": "stale", "name": "noop"})
+
+        with patch("tasknexus_ai.services.executor.get_transport", return_value=fake_transport):
+            executor_module.resume_agent_run(run.id, 2)
+
+        run.refresh_from_db()
+        session.refresh_from_db()
+        self.assertEqual(run.status, AgentRun.STATUS_SUCCEEDED)
+        self.assertEqual(session.native_session_id, "native-resume-1")
+        self.assertEqual(run.assistant_message.content, "前半段后半段")
+        delta_texts = [
+            ev.payload.get("text")
+            for ev in AgentRunEvent.objects.filter(run=run, type="delta").order_by("seq")
+        ]
+        self.assertEqual(delta_texts, ["前半段", "后半段"])
+
+    def test_reaper_marks_worker_lost_when_remote_task_unresumable_or_exhausted(self):
+        from tasknexus_ai.reaper import MAX_RESUME_ATTEMPTS
+        from tasknexus_ai.runners.client_agent import ClientAgentTransport
+
+        session = ChatSession.objects.create(
+            project_id=self.project.id,
+            user=self.owner,
+            agent_id="fake",
+            provider="fake",
+            title="不可恢复测试",
+        )
+        stale_time = timezone.now() - timedelta(seconds=180)
+        exhausted_run = AgentRun.objects.create(
+            session=session,
+            user=self.owner,
+            project_id=self.project.id,
+            agent_id="fake",
+            provider="fake",
+            model="m1",
+            status=AgentRun.STATUS_RUNNING,
+            execution_target="client_agent:1:android_1",
+            started_at=stale_time,
+            heartbeat_at=stale_time,
+            caller_meta={"_agent_task_id": 9002, "_worker_epoch": 6, "_resume_count": MAX_RESUME_ATTEMPTS},
+        )
+        empty_terminal_run = AgentRun.objects.create(
+            session=session,
+            user=self.owner,
+            project_id=self.project.id,
+            agent_id="fake",
+            provider="fake",
+            model="m1",
+            status=AgentRun.STATUS_RUNNING,
+            execution_target="client_agent:1:android_1",
+            started_at=stale_time,
+            heartbeat_at=stale_time,
+            caller_meta={"_agent_task_id": 9003, "_worker_epoch": 1, "_resume_count": 0},
+        )
+
+        class DeadStreamTransport(ClientAgentTransport):
+            def get_task_stream_state(self, agent_task_id: int):
+                return {
+                    "task_id": agent_task_id,
+                    "status": "FAILED",
+                    "exit_code": -1,
+                    "error_message": "lost",
+                    "agent_status": "OFFLINE",
+                    "stream_length": 0,
+                    "stream_enabled": False,
+                }
+
+            def cancel(self, run_id: str, *, agent_task_id: int | None = None):
+                return True
+
+        dead_transport = DeadStreamTransport(agent_id=1, workspace_name="android_1")
+        with (
+            patch("tasknexus_ai.reaper.get_transport", return_value=dead_transport),
+            patch("tasknexus_ai.services.runtime.get_transport", return_value=dead_transport),
+        ):
+            reaped = reap_orphan_runs()
+
+        self.assertIn(exhausted_run.id, reaped)
+        self.assertIn(empty_terminal_run.id, reaped)
+        exhausted_run.refresh_from_db()
+        empty_terminal_run.refresh_from_db()
+        self.assertEqual(exhausted_run.status, AgentRun.STATUS_FAILED)
+        self.assertIn("worker_lost", exhausted_run.error)
+        self.assertEqual(empty_terminal_run.status, AgentRun.STATUS_FAILED)
+        self.assertIn("worker_lost", empty_terminal_run.error)
