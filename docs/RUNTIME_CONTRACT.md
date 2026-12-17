@@ -108,6 +108,7 @@ AI 底座插件同时注册 `agent.module_provider.ai_runtime`，在全局配置
 
 - **prompt 默认通过 stdin 传入**；若 CLI 不支持 stdin，必须把 prompt 放在 `--` 之后并将 `stdin` 设为 `None`。
 - `argv[0]` 必须是 `request["executable"]`。
+- `temp_files` 每项结构为 `{"rel_path": str, "content": str, "mode"?: "0600" | "0644", "scope"?: "runtime" | "workspace"}`：`scope="runtime"`（默认）写入 `runtime_dir` 并在退出后整目录清除；`scope="workspace"` 写入执行工作区（`effective_cwd`）对应相对路径（校验防符号链接穿越，若原文件存在则自动备份），进程退出后无条件删除新建文件、还原原文件并清理本次新建的空父目录。
 - 选项值非法时抛 `ValueError`，底座将运行置为 `failed`。
 - 平台不再在服务端调用 `provider.list_models()`；模型探测一律在构建机完成，支持两类可选能力：
   - CLI 探测：`build_list_models_command(executable)` + `parse_models_output(stdout, stderr)`。

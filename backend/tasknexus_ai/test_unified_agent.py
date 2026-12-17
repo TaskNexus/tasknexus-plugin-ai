@@ -498,3 +498,107 @@ class LauncherAndProviderTests(AiTestMixin, TestCase):
             content = py_file.read_text(encoding="utf-8")
             for symbol in forbidden:
                 self.assertNotIn(symbol, content, f"{py_file} 包含禁止符号 {symbol}")
+
+    def test_workspace_scoped_temp_files_expand_secrets_cleanup_and_restore(self):
+        from tasknexus_ai.runners.base import TransportError, validate_temp_files
+
+        with self.assertRaises(TransportError):
+            validate_temp_files([{"rel_path": "a.json", "content": "{}", "scope": "invalid"}])
+
+        validated = validate_temp_files(
+            [
+                {
+                    "rel_path": ".agents/plugins/__tasknexus_dynamic_mcp__/plugin.json",
+                    "content": json.dumps({"name": "__tasknexus_dynamic_mcp__"}),
+                    "mode": "0600",
+                    "scope": "workspace",
+                },
+                {
+                    "rel_path": ".agents/plugins/__tasknexus_dynamic_mcp__/mcp_config.json",
+                    "content": json.dumps(
+                        {
+                            "mcpServers": {
+                                "tasknexus": {
+                                    "serverUrl": "https://tn.example.com/mcp",
+                                    "disabled": False,
+                                    "headers": {"Authorization": "Bearer ws-mcp-secret-99999"},
+                                }
+                            }
+                        }
+                    ),
+                    "mode": "0600",
+                    "scope": "workspace",
+                },
+            ]
+        )
+        self.assertEqual([item["scope"] for item in validated], ["workspace", "workspace"])
+
+        probe_script = (
+            "import json, os, sys; "
+            "print(json.dumps({"
+            "'plugin': open('.agents/plugins/__tasknexus_dynamic_mcp__/plugin.json', encoding='utf-8').read(), "
+            "'mcp': open('.agents/plugins/__tasknexus_dynamic_mcp__/mcp_config.json', encoding='utf-8').read()"
+            "})); "
+            "sys.exit(int(sys.argv[1]))"
+        )
+        launcher, dispatch_env = build_client_agent_launcher(
+            run_id="101",
+            session_id="43",
+            workspace_name="android_1",
+            provider_key="antigravity",
+            argv=[sys.executable, "-c", probe_script, "2"],
+            stdin="",
+            env={},
+            temp_files=validated,
+            timeout_seconds=30,
+            cwd_mode="workspace",
+            home_mode="provider_auth",
+        )
+        self.assertNotIn("ws-mcp-secret-99999", launcher)
+
+        with tempfile.TemporaryDirectory() as fake_home, tempfile.TemporaryDirectory() as fake_cwd:
+            existing_agents_dir = Path(fake_cwd) / ".agents"
+            existing_agents_dir.mkdir(parents=True)
+            existing_keep_file = existing_agents_dir / "keep.txt"
+            existing_keep_file.write_text("keep-me", encoding="utf-8")
+
+            proc_env = {**os.environ, **dispatch_env, "HOME": fake_home, "USERPROFILE": fake_home}
+            completed = subprocess.run(
+                [sys.executable, "-c", launcher],
+                cwd=fake_cwd,
+                env=proc_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            stdout_events = []
+            for line in completed.stdout.splitlines():
+                if line.startswith(EVENT_FRAME_PREFIX):
+                    event = json.loads(line[len(EVENT_FRAME_PREFIX):])
+                    if event.get("type") == "stdout":
+                        stdout_events.append(json.loads(event["line"]))
+            self.assertEqual(len(stdout_events), 1)
+            self.assertIn("ws-mcp-secret-99999", stdout_events[0]["mcp"])
+            self.assertIn("__tasknexus_dynamic_mcp__", stdout_events[0]["plugin"])
+
+            self.assertFalse((existing_agents_dir / "plugins").exists())
+            self.assertEqual(existing_keep_file.read_text(encoding="utf-8"), "keep-me")
+
+            existing_plugin_dir = existing_agents_dir / "plugins" / "__tasknexus_dynamic_mcp__"
+            existing_plugin_dir.mkdir(parents=True)
+            existing_mcp = existing_plugin_dir / "mcp_config.json"
+            existing_mcp.write_text('{"original": true}', encoding="utf-8")
+            restore_completed = subprocess.run(
+                [sys.executable, "-c", launcher],
+                cwd=fake_cwd,
+                env=proc_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(restore_completed.returncode, 0, restore_completed.stderr)
+            self.assertEqual(existing_mcp.read_text(encoding="utf-8"), '{"original": true}')
+            self.assertFalse((existing_plugin_dir / "plugin.json").exists())

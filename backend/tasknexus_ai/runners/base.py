@@ -43,6 +43,7 @@ DEFAULT_CHECK_TIMEOUT_SECONDS = 20
 MAX_TEMP_FILES = 32
 MAX_TEMP_FILES_BYTES = 2 * 1024 * 1024
 ALLOWED_TEMP_FILE_MODES = ("0600", "0644")
+ALLOWED_TEMP_FILE_SCOPES = ("runtime", "workspace")
 RUNTIME_TEMP_DIR_NAME = ".tn_runtime"
 
 
@@ -157,11 +158,14 @@ def validate_temp_files(temp_files) -> list[dict[str, str]]:
     if len(temp_files) > MAX_TEMP_FILES:
         raise TransportError(f"temp_files 最多 {MAX_TEMP_FILES} 个文件", status_code=400)
     total_bytes = 0
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     result: list[dict[str, str]] = []
     for item in temp_files:
         if not isinstance(item, dict):
             raise TransportError("temp_files 元素必须是字典", status_code=400)
+        scope = str(item.get("scope") or "runtime").strip()
+        if scope not in ALLOWED_TEMP_FILE_SCOPES:
+            raise TransportError(f"temp_files.scope 仅支持 runtime 或 workspace：{scope}", status_code=400)
         rel_path = item.get("rel_path")
         if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path or rel_path.startswith("/") or "\\" in rel_path:
             raise TransportError("temp_files.rel_path 必须是合法的相对 POSIX 路径", status_code=400)
@@ -169,9 +173,10 @@ def validate_temp_files(temp_files) -> list[dict[str, str]]:
         if any(part in ("", ".", "..") for part in parts):
             raise TransportError("temp_files.rel_path 不能包含空段、'.' 或 '..'", status_code=400)
         normalized = "/".join(parts)
-        if normalized in seen:
+        dedup_key = (scope, normalized)
+        if dedup_key in seen:
             raise TransportError(f"temp_files 路径重复：{normalized}", status_code=400)
-        seen.add(normalized)
+        seen.add(dedup_key)
         content = item.get("content")
         if not isinstance(content, str) or "\x00" in content:
             raise TransportError(f"temp_files[{normalized}] 内容必须是字符串", status_code=400)
@@ -181,7 +186,7 @@ def validate_temp_files(temp_files) -> list[dict[str, str]]:
         mode = str(item.get("mode") or "0600").strip()
         if mode not in ALLOWED_TEMP_FILE_MODES:
             raise TransportError(f"temp_files[{normalized}] 权限仅支持 0600 或 0644", status_code=400)
-        result.append({"rel_path": normalized, "content": content, "mode": mode})
+        result.append({"rel_path": normalized, "content": content, "mode": mode, "scope": scope})
     return result
 
 

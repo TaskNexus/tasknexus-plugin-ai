@@ -145,6 +145,7 @@ def build_client_agent_launcher(
             "rel_path": item["rel_path"],
             "content": extractor.scrub_temp_file_content(item["rel_path"], item["content"]),
             "mode": item["mode"],
+            "scope": item.get("scope") or "runtime",
         }
         for item in temp_files
     ]
@@ -354,11 +355,37 @@ def main():
     except (ValueError, OSError, AttributeError):
         pass
 
+    created_workspace_files = []
+    created_workspace_dirs = []
+    workspace_backups = []
+    effective_cwd_real = os.path.realpath(effective_cwd)
+
     try:
         for entry in CONFIG.get("temp_files") or []:
             rel_parts = entry["rel_path"].split("/")
-            target_path = os.path.join(runtime_dir, *rel_parts)
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            scope = entry.get("scope") or "runtime"
+            if scope == "workspace":
+                current_dir = effective_cwd
+                for segment in rel_parts[:-1]:
+                    next_dir = os.path.join(current_dir, segment)
+                    if not os.path.exists(next_dir):
+                        os.mkdir(next_dir)
+                        created_workspace_dirs.append(next_dir)
+                    current_dir = next_dir
+                target_path = os.path.join(effective_cwd, *rel_parts)
+                resolved_target = os.path.realpath(target_path)
+                if resolved_target != effective_cwd_real and not resolved_target.startswith(effective_cwd_real + os.sep):
+                    raise ValueError("工作区临时文件路径越界：" + entry["rel_path"])
+                if os.path.exists(target_path):
+                    with open(target_path, "rb") as existing_handle:
+                        original_bytes = existing_handle.read()
+                    original_mode = os.stat(target_path).st_mode & 0o777
+                    workspace_backups.append((target_path, original_bytes, original_mode))
+                else:
+                    created_workspace_files.append(target_path)
+            else:
+                target_path = os.path.join(runtime_dir, *rel_parts)
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
             with open(target_path, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(expand(entry["content"]))
             if os.name == "posix":
@@ -484,6 +511,25 @@ def main():
             }
         )
     finally:
+        for file_path in reversed(created_workspace_files):
+            try:
+                if os.path.exists(file_path):
+                    os.unlink(file_path)
+            except OSError:
+                pass
+        for file_path, original_bytes, original_mode in reversed(workspace_backups):
+            try:
+                with open(file_path, "wb") as restore_handle:
+                    restore_handle.write(original_bytes)
+                if os.name == "posix":
+                    os.chmod(file_path, original_mode)
+            except OSError:
+                pass
+        for dir_path in reversed(created_workspace_dirs):
+            try:
+                os.rmdir(dir_path)
+            except OSError:
+                pass
         shutil.rmtree(runtime_dir, ignore_errors=True)
 
 

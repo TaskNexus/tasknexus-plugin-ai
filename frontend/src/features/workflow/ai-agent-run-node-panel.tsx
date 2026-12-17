@@ -160,6 +160,16 @@ export function AiAgentRunNodePanel({
     return list
   }, [agents, agentIdValue])
 
+  const requiresDynamicMcp =
+    enablePlatformMcp ||
+    Boolean(autotestDeviceIdValue.trim()) ||
+    (Array.isArray(inputs.mcp_servers) && inputs.mcp_servers.length > 0)
+  const selectedAgentUnsupportedDynamicMcp =
+    requiresDynamicMcp &&
+    !agentTemplateMode &&
+    Boolean(selectedAgent) &&
+    selectedAgent!.supports_dynamic_mcp === false
+
   const showInteractiveOptions =
     interactiveTemplateMode || interactiveModeValue !== 'auto'
 
@@ -199,6 +209,14 @@ export function AiAgentRunNodePanel({
               if (!modelTemplateMode) onInputChange('model', '')
             }}
           />
+        )}
+        {selectedAgentUnsupportedDynamicMcp && (
+          <div className="mt-1.5 flex items-center gap-1.5 rounded-md border border-state-warning-border bg-state-warning-hover px-2.5 py-1.5 text-text-warning system-xs-regular">
+            <span className="icon-[ri--alert-line] size-3.5 shrink-0" />
+            <span>
+              当前选中的 {selectedAgent!.name}（{selectedAgent!.provider_display_name}）暂不支持按次动态挂载 MCP，请切换支持动态 MCP 的 Agent 或关闭动态 MCP 配置。
+            </span>
+          </div>
         )}
       </Field>
 
