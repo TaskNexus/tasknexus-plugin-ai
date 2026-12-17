@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Alert, Badge, Button, Field, IconButton, Input, Select, Switch } from '@tasknexus/plugin-sdk'
+import { Alert, Badge, Button, Field, IconButton, Input, Select, Switch, copyToClipboard } from '@tasknexus/plugin-sdk'
 import type { ProviderCredentialField, ProviderOptionField } from '@/service/ai'
 import {
   SECRET_MASK,
@@ -483,7 +483,7 @@ export function CopyableCode({ code, label }: { code: string; label?: string }) 
   const [copied, setCopied] = useState(false)
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(code)
+      await copyToClipboard(code)
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
     } catch {

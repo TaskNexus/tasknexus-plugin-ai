@@ -11,6 +11,7 @@ import {
   Spinner,
   Tooltip,
   confirm,
+  copyToClipboard,
   toast,
   useCurrentProjectId,
   usePermission,
@@ -43,7 +44,7 @@ function NativeSessionChip({ id }: { id: string }) {
   const { t } = useTranslation('chat')
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(id)
+      await copyToClipboard(id)
       toast.success(t('copied'))
     } catch {
       toast.error(t('copyFailed'))

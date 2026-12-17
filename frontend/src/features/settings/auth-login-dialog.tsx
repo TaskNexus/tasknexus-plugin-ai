@@ -11,6 +11,7 @@ import {
   Select,
   Spinner,
   cn,
+  copyToClipboard,
   errorMessage,
   toast,
 } from '@tasknexus/plugin-sdk'
@@ -196,7 +197,7 @@ export function AuthLoginDialog({
 
   const copyText = async (value: string, key: 'url' | 'code') => {
     try {
-      await navigator.clipboard.writeText(value)
+      await copyToClipboard(value)
       setCopiedKey(key)
       window.setTimeout(() => setCopiedKey(null), 1500)
     } catch {
