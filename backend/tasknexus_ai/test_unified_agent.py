@@ -406,6 +406,46 @@ class LauncherAndProviderTests(AiTestMixin, TestCase):
             self.assertEqual(os.path.realpath(reported_home), os.path.realpath(os.path.join(fake_home, ".tasknexus", "ai-auth", "fake")))
             self.assertEqual(os.path.realpath(reported_cwd), os.path.realpath(fake_cwd))
 
+            legacy_bin = Path(fake_home) / ".tasknexus" / "modules" / "bin"
+            legacy_bin.mkdir(parents=True, exist_ok=True)
+            agent_bin = Path(fake_cwd) / "agent_modules_bin"
+            agent_bin.mkdir(parents=True, exist_ok=True)
+            path_launcher, _ = build_client_agent_launcher(
+                run_id="101",
+                session_id="43",
+                workspace_name="ws-real",
+                provider_key="fake",
+                argv=[sys.executable, "-c", "import os; print(os.environ.get('PATH', ''))"],
+                stdin=None,
+                env={},
+                temp_files=[],
+                timeout_seconds=30,
+                cwd_mode="workspace",
+                home_mode="session",
+            )
+            path_done = subprocess.run(
+                [sys.executable, "-c", path_launcher],
+                cwd=fake_cwd,
+                env={
+                    **os.environ,
+                    "HOME": fake_home,
+                    "USERPROFILE": fake_home,
+                    "TASKNEXUS_MODULES_BIN": str(agent_bin),
+                },
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(path_done.returncode, 0, path_done.stderr)
+            path_lines = [
+                json.loads(line[len(EVENT_FRAME_PREFIX):])["line"]
+                for line in path_done.stdout.splitlines()
+                if line.startswith(EVENT_FRAME_PREFIX) and json.loads(line[len(EVENT_FRAME_PREFIX):]).get("type") == "stdout"
+            ]
+            effective_parts = path_lines[0].split(os.pathsep)
+            self.assertEqual(effective_parts[0], str(agent_bin))
+
     def test_runtime_module_provider_and_after_save(self):
         provider = AiRuntimeModuleProvider()
         self.assertEqual(provider.get_module_specs({"features": ["autotest"], "os": "linux"}), [])

@@ -250,7 +250,11 @@ def safe_segment(text):
 
 
 def build_effective_path(real_home):
-    candidates = [os.path.join(real_home, ".tasknexus", "modules", "bin")]
+    candidates = []
+    explicit_modules_bin = (os.environ.get("TASKNEXUS_MODULES_BIN") or "").strip()
+    if explicit_modules_bin:
+        candidates.append(explicit_modules_bin)
+    candidates.append(os.path.join(real_home, ".tasknexus", "modules", "bin"))
     if os.name != "nt":
         candidates.extend(["/opt/homebrew/bin", "/usr/local/bin"])
     current_parts = [part for part in (os.environ.get("PATH") or "").split(os.pathsep) if part]
