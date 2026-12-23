@@ -1,4 +1,3 @@
-// Test double for '@tasknexus/plugin-sdk' (aliased by @tasknexus/vite-plugin in test mode).
 import React from 'react'
 
 export function definePlugin<T>(plugin: T): T {
@@ -66,8 +65,15 @@ const passthrough = (name: string) => {
   return Component
 }
 
-export const Alert = ({ title, children }: { title?: React.ReactNode; children?: React.ReactNode }) =>
-  React.createElement('div', { role: 'alert' }, title, children)
+export const Alert = ({
+  title,
+  children,
+  action,
+}: {
+  title?: React.ReactNode
+  children?: React.ReactNode
+  action?: React.ReactNode
+}) => React.createElement('div', { role: 'alert' }, title, children, action)
 export const Badge = passthrough('Badge')
 export const Button = ({
   children,
@@ -78,6 +84,19 @@ export const Button = ({
   onClick?: () => void
   disabled?: boolean
 }) => React.createElement('button', { type: 'button', onClick, disabled }, children)
+export const CodeSnippet = ({
+  label,
+  code,
+}: {
+  label?: React.ReactNode
+  code: string
+}) =>
+  React.createElement(
+    'div',
+    { 'data-mock': 'CodeSnippet' },
+    label,
+    React.createElement('pre', null, code),
+  )
 export const Dialog = ({
   open,
   title,
@@ -112,6 +131,42 @@ export const Drawer = ({
   open
     ? React.createElement('div', { 'data-testid': 'drawer' }, title, description, actions, children, footer)
     : null
+export const DropdownMenu = ({
+  trigger,
+  items = [],
+}: {
+  trigger: React.ReactElement
+  items?: Array<
+    | { type?: 'item'; label: React.ReactNode; disabled?: boolean; onSelect: () => void }
+    | { type: 'separator' }
+    | { type: 'label'; label: React.ReactNode }
+    | { type: 'custom'; render: React.ReactNode }
+  >
+}) =>
+  React.createElement(
+    'div',
+    { 'data-mock': 'DropdownMenu' },
+    trigger,
+    React.createElement(
+      'div',
+      { role: 'menu' },
+      items.map((item, index) => {
+        if ('type' in item && item.type && item.type !== 'item') return null
+        const entry = item as { label: React.ReactNode; disabled?: boolean; onSelect: () => void }
+        return React.createElement(
+          'button',
+          {
+            key: index,
+            type: 'button',
+            role: 'menuitem',
+            disabled: entry.disabled,
+            onClick: entry.onSelect,
+          },
+          entry.label,
+        )
+      }),
+    ),
+  )
 export const EmptyState = ({
   title,
   description,
@@ -120,9 +175,23 @@ export const EmptyState = ({
   title?: React.ReactNode
   description?: React.ReactNode
   action?: React.ReactNode
-}) => React.createElement('div', null, title, description, action)
-export const Field = ({ label, children, error }: { label?: React.ReactNode; children?: React.ReactNode; error?: React.ReactNode }) =>
-  React.createElement('div', null, label, children, error)
+}) =>
+  React.createElement(
+    'div',
+    { 'data-mock': 'EmptyState' },
+    React.createElement('div', null, title),
+    description ? React.createElement('p', null, description) : null,
+    action,
+  )
+export const Field = ({
+  label,
+  children,
+  error,
+}: {
+  label?: React.ReactNode
+  children?: React.ReactNode
+  error?: React.ReactNode
+}) => React.createElement('div', null, label, children, error)
 export const FieldGroup = ({
   title,
   action,
@@ -132,9 +201,19 @@ export const FieldGroup = ({
   action?: React.ReactNode
   children?: React.ReactNode
 }) => React.createElement('div', null, title, action, children)
-export const IconButton = ({ label, onClick, disabled }: { label?: string; onClick?: () => void; disabled?: boolean }) =>
-  React.createElement('button', { type: 'button', 'aria-label': label, onClick, disabled })
-export const Input = ({ invalid: _invalid, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean }) =>
+export const IconButton = ({
+  label,
+  onClick,
+  disabled,
+}: {
+  label?: string
+  onClick?: () => void
+  disabled?: boolean
+}) => React.createElement('button', { type: 'button', 'aria-label': label, onClick, disabled })
+export const Input = ({
+  invalid: _invalid,
+  ...props
+}: React.InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean }) =>
   React.createElement('input', props)
 export const SearchInput = ({
   value,
@@ -153,22 +232,200 @@ export const SearchInput = ({
 export const Loading = passthrough('Loading')
 export const MultiSelect = passthrough('MultiSelect')
 export const Panel = passthrough('Panel')
-export const SaveBar = ({ dirty, label, onSave }: { dirty?: boolean; label?: string; onSave?: () => void }) =>
-  dirty ? React.createElement('button', { type: 'button', onClick: onSave }, label) : null
+export const PanelCollapse = ({
+  title,
+  actions,
+  defaultOpen = true,
+  open: controlledOpen,
+  onOpenChange,
+  children,
+}: {
+  title?: React.ReactNode
+  actions?: React.ReactNode
+  defaultOpen?: boolean
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  children?: React.ReactNode
+}) => {
+  const [internalOpen, setInternalOpen] = React.useState(defaultOpen)
+  const isOpen = controlledOpen ?? internalOpen
+  const toggle = () => {
+    const next = !isOpen
+    if (controlledOpen === undefined) setInternalOpen(next)
+    onOpenChange?.(next)
+  }
+  return React.createElement(
+    'div',
+    { 'data-mock': 'PanelCollapse' },
+    React.createElement(
+      'div',
+      null,
+      React.createElement(
+        'button',
+        { type: 'button', 'aria-expanded': isOpen, onClick: toggle },
+        title,
+      ),
+      actions,
+    ),
+    isOpen ? React.createElement('div', null, children) : null,
+  )
+}
+export const ResourceToolbar = ({
+  search,
+  onSearchChange,
+  searchPlaceholder,
+  filters,
+  summary,
+  actions,
+}: {
+  search?: string
+  onSearchChange?: (value: string) => void
+  searchPlaceholder?: string
+  filters?: React.ReactNode
+  summary?: React.ReactNode
+  actions?: React.ReactNode
+}) =>
+  React.createElement(
+    'div',
+    { 'data-mock': 'ResourceToolbar' },
+    onSearchChange
+      ? React.createElement(SearchInput, {
+          value: search,
+          placeholder: searchPlaceholder,
+          onChange: onSearchChange,
+        })
+      : null,
+    filters,
+    summary,
+    actions,
+  )
+export const SaveBar = ({
+  dirty,
+  loading,
+  label,
+  resetLabel = '重置',
+  onSave,
+  onReset,
+}: {
+  dirty?: boolean
+  loading?: boolean
+  label?: string
+  resetLabel?: string
+  onSave?: () => void
+  onReset?: () => void
+}) =>
+  React.createElement(
+    'div',
+    { 'data-mock': 'SaveBar' },
+    dirty && onReset
+      ? React.createElement('button', { type: 'button', disabled: loading, onClick: onReset }, resetLabel)
+      : null,
+    dirty
+      ? React.createElement('button', { type: 'button', disabled: loading, onClick: onSave }, label)
+      : null,
+  )
 export const SecretField = passthrough('SecretField')
+export const SettingSwitch = ({
+  title,
+  description,
+  badge,
+  checked,
+  disabled,
+  onChange,
+}: {
+  title: React.ReactNode
+  description?: React.ReactNode
+  badge?: React.ReactNode
+  checked: boolean
+  disabled?: boolean
+  onChange: (checked: boolean) => void
+}) =>
+  React.createElement(
+    'label',
+    { 'data-mock': 'SettingSwitch' },
+    React.createElement('span', null, title),
+    badge,
+    description ? React.createElement('span', null, description) : null,
+    React.createElement('button', {
+      type: 'button',
+      role: 'switch',
+      'aria-checked': checked,
+      disabled,
+      onClick: () => onChange(!checked),
+    }),
+  )
+export const SettingsQueryGuard = ({
+  isLoading,
+  isError,
+  error,
+  errorTitle,
+  onRetry,
+  children,
+}: {
+  isLoading: boolean
+  isError: boolean
+  error?: unknown
+  errorTitle?: React.ReactNode
+  onRetry?: () => void
+  children: React.ReactNode
+}) => {
+  if (isLoading) return React.createElement(Loading, null)
+  if (isError) {
+    return React.createElement(
+      Alert,
+      {
+        title: errorTitle,
+        action: onRetry
+          ? React.createElement('button', { type: 'button', onClick: onRetry }, '重试')
+          : undefined,
+      },
+      errorMessage(error),
+    )
+  }
+  return React.createElement(React.Fragment, null, children)
+}
+export const SettingsSection = ({
+  title,
+  description,
+  badge,
+  actions,
+  children,
+}: {
+  title: React.ReactNode
+  description?: React.ReactNode
+  badge?: React.ReactNode
+  actions?: React.ReactNode
+  children?: React.ReactNode
+}) =>
+  React.createElement(
+    'section',
+    { 'data-mock': 'SettingsSection' },
+    React.createElement(
+      'div',
+      null,
+      React.createElement('h3', null, title),
+      badge,
+      description ? React.createElement('p', null, description) : null,
+      actions,
+    ),
+    children,
+  )
 export const Select = ({
   value,
   options = [],
   onChange,
+  disabled,
 }: {
   value?: string | null
   options?: Array<{ value: string; label: string }>
   onChange?: (value: string) => void
+  disabled?: boolean
 }) =>
   React.createElement(
     'select',
     {
       value: value ?? '',
+      disabled,
       onChange: (event: React.ChangeEvent<HTMLSelectElement>) => onChange?.(event.target.value),
     },
     options.map((option) =>

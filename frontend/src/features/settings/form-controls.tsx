@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Alert, Badge, Button, Field, IconButton, Input, Select, Switch, copyToClipboard } from '@tasknexus/plugin-sdk'
+import { Alert, Badge, Button, Field, IconButton, Input, Select, Switch } from '@tasknexus/plugin-sdk'
 import type { ProviderCredentialField, ProviderOptionField } from '@/service/ai'
 import {
   SECRET_MASK,
@@ -113,7 +113,6 @@ function recordToRows(record: Record<string, string>): Row[] {
   return Object.entries(record).map(([key, value]) => ({ id: ++rowCounter, key, value }))
 }
 
-/** Plain environment variables (not secret). Keys are validated against the runner rules. */
 export function EnvEditor({
   value,
   onChange,
@@ -148,10 +147,10 @@ export function EnvEditor({
         const duplicate = key !== '' && keys.filter((item) => item === key).length > 1
         return (
           <div key={row.id} className="flex flex-col gap-1">
-            <div className="flex items-center gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] sm:items-center">
               <Input
                 size="small"
-                className="w-56"
+                className="w-full"
                 value={row.key}
                 invalid={Boolean(problem) || duplicate}
                 placeholder="KEY"
@@ -165,7 +164,7 @@ export function EnvEditor({
               />
               <Input
                 size="small"
-                className="grow"
+                className="w-full"
                 value={row.value}
                 placeholder={t('common.value')}
                 onChange={(event) =>
@@ -205,10 +204,6 @@ export function EnvEditor({
   )
 }
 
-/**
- * Secret environment variables. Keys are limited to `allowedKeys` (the provider's secret_env_keys);
- * stored values arrive as SECRET_MASK and stay masked until replaced.
- */
 export function SecretEnvEditor({
   value,
   savedKeys,
@@ -473,37 +468,6 @@ export function CredentialFieldsEditor({
             </Field>
           )
         })}
-      </div>
-    </div>
-  )
-}
-
-export function CopyableCode({ code, label }: { code: string; label?: string }) {
-  const { t } = useTranslation('aiSettings')
-  const [copied, setCopied] = useState(false)
-  const copy = async () => {
-    try {
-      await copyToClipboard(code)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1500)
-    } catch {
-      setCopied(false)
-    }
-  }
-  return (
-    <div className="flex flex-col gap-1">
-      {label && <span className="text-text-secondary system-xs-medium">{label}</span>}
-      <div className="relative">
-        <pre className="overflow-x-auto whitespace-pre rounded-lg bg-background-section-burn p-3 pr-10 text-text-secondary code-xs-regular">
-          {code}
-        </pre>
-        <IconButton
-          size="sm"
-          className="absolute right-2 top-2"
-          icon={copied ? 'icon-[ri--check-line]' : 'icon-[ri--file-copy-line]'}
-          label={t('common.copy')}
-          onClick={() => void copy()}
-        />
       </div>
     </div>
   )

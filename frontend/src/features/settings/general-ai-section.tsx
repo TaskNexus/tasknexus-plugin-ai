@@ -7,11 +7,11 @@ import {
   Badge,
   Button,
   EmptyState,
-  Loading,
   Panel,
+  ResourceToolbar,
   SaveBar,
-  SearchInput,
   Select,
+  SettingsQueryGuard,
   Tabs,
   confirm,
   errorMessage,
@@ -81,9 +81,9 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
     setBaseline(next)
     const keys = next.agents.map((agent) => {
       if (preserveKeyOrder) {
-        const prevIndex = preserveKeyOrder.previousIds.indexOf(agent.id)
-        if (prevIndex >= 0 && preserveKeyOrder.previousKeys[prevIndex]) {
-          return preserveKeyOrder.previousKeys[prevIndex]
+        const previousIndex = preserveKeyOrder.previousIds.indexOf(agent.id)
+        if (previousIndex >= 0 && preserveKeyOrder.previousKeys[previousIndex]) {
+          return preserveKeyOrder.previousKeys[previousIndex]
         }
       }
       return nextAgentKey()
@@ -145,13 +145,22 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
     saveMutation.mutate()
   }
 
-  if (configQuery.isPending) return <Loading className="py-12" />
-  if (configQuery.isError) {
-    return (
-      <Alert tone="error" title={t('loadFailed')}>
-        {errorMessage(configQuery.error)}
-      </Alert>
-    )
+  const reset = () => {
+    const previousIds = form.agents.map((agent) => agent.id)
+    const previousKeys = [...agentKeys]
+    const nextKeys = baseline.agents.map((agent) => {
+      const previousIndex = previousIds.indexOf(agent.id)
+      if (previousIndex >= 0 && previousKeys[previousIndex]) {
+        return previousKeys[previousIndex]
+      }
+      return nextAgentKey()
+    })
+    setForm(baseline)
+    setAgentKeys(nextKeys)
+    setPersisted(Object.fromEntries(nextKeys.map((key, index) => [key, baseline.agents[index].id])))
+    if (editingKey && !nextKeys.includes(editingKey)) {
+      setEditingKey(null)
+    }
   }
 
   const execution = form.execution
@@ -223,12 +232,17 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
   ]
 
   return (
-    <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <SettingsQueryGuard
+      isLoading={configQuery.isPending}
+      isError={configQuery.isError}
+      error={configQuery.error}
+      errorTitle={t('loadFailed')}
+      onRetry={() => void configQuery.refetch()}
+    >
+      <div className="flex flex-col gap-5">
         <Tabs<SettingsTab>
           value={activeTab}
           onChange={setActiveTab}
-          className="grow"
           items={[
             {
               value: 'agents',
@@ -243,40 +257,15 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
             },
           ]}
         />
-        <Button
-          size="small"
-          variant="secondary"
-          onClick={() => void navigate('/client-agents?tab=settings&section=plugin:ai:machine-accounts')}
-        >
-          <span className="icon-[ri--shield-keyhole-line] size-3.5" />
-          {t('accounts.manageInAgents')}
-        </Button>
-      </div>
 
-      {activeTab === 'agents' && (
-        <div className="flex flex-col gap-4">
-          <Panel className="flex flex-wrap items-center justify-between gap-3 p-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2 text-text-primary system-sm-semibold">
-                <span className="icon-[ri--sparkling-2-line] size-4 text-text-accent" />
-                <span className="tabular-nums">
-                  {t('overview.enabledSummary', { enabled: enabledCount, total: form.agents.length })}
-                </span>
-              </div>
-              <Badge tone="gray">
-                {t('overview.agentPoolSummary', { count: clientAgents.length })}
-              </Badge>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {form.agents.length > 0 && (
-                <>
-                  <SearchInput
-                    size="small"
-                    className="w-52"
-                    value={searchQuery}
-                    placeholder={t('overview.searchPlaceholder')}
-                    onChange={setSearchQuery}
-                  />
+        {activeTab === 'agents' && (
+          <div className="flex flex-col gap-4">
+            <ResourceToolbar
+              search={form.agents.length > 0 ? searchQuery : undefined}
+              onSearchChange={form.agents.length > 0 ? setSearchQuery : undefined}
+              searchPlaceholder={t('overview.searchPlaceholder')}
+              filters={
+                form.agents.length > 0 ? (
                   <div className="w-40">
                     <Select
                       size="small"
@@ -285,121 +274,152 @@ export function GeneralAiSection({ onDirtyChange }: PluginGeneralSettingsSection
                       onChange={setProviderFilter}
                     />
                   </div>
-                </>
-              )}
-              <Button
-                variant="primary"
-                size="small"
-                disabled={providers.length === 0}
-                onClick={() => setAddDialogOpen(true)}
-              >
-                <span className="icon-[ri--add-line] size-4" />
-                {t('agents.add')}
-              </Button>
-            </div>
-          </Panel>
-
-          {providersQuery.isError && (
-            <Alert tone="error" title={t('agents.providersFailed')}>
-              {errorMessage(providersQuery.error)}
-            </Alert>
-          )}
-          {providersQuery.isSuccess && providers.length === 0 && (
-            <Alert tone="warning" title={t('agents.noProvidersTitle')}>
-              {t('agents.noProviders')}
-            </Alert>
-          )}
-
-          {form.agents.length === 0 ? (
-            <Panel className="py-6">
-              <EmptyState
-                icon="icon-[ri--robot-2-line]"
-                title={t('agents.empty')}
-                description={t('agents.emptyHint')}
-                action={
-                  providers.length > 0 ? (
-                    <Button variant="primary" onClick={() => setAddDialogOpen(true)}>
-                      <span className="icon-[ri--add-line] size-4" />
-                      {t('overview.addFirst')}
-                    </Button>
-                  ) : undefined
-                }
-              />
-            </Panel>
-          ) : filteredAgents.length === 0 ? (
-            <Panel className="py-6">
-              <EmptyState
-                icon="icon-[ri--search-line]"
-                title={t('overview.noMatches')}
-                description={t('overview.noMatchesHint')}
-                action={
+                ) : undefined
+              }
+              summary={
+                <span className="inline-flex flex-wrap items-center gap-2">
+                  <span className="tabular-nums">
+                    {t('overview.enabledSummary', { enabled: enabledCount, total: form.agents.length })}
+                  </span>
+                  <Badge tone="gray">
+                    <span className="tabular-nums">
+                      {t('overview.agentPoolSummary', { count: clientAgents.length })}
+                    </span>
+                  </Badge>
+                </span>
+              }
+              actions={
+                <>
                   <Button
                     size="small"
-                    onClick={() => {
-                      setSearchQuery('')
-                      setProviderFilter('')
-                    }}
+                    variant="secondary"
+                    onClick={() => void navigate('/client-agents?tab=settings&section=plugin:ai:machine-accounts')}
                   >
-                    {t('overview.clearFilter')}
+                    <span className="icon-[ri--shield-keyhole-line] size-3.5" />
+                    {t('accounts.manageInAgents')}
                   </Button>
-                }
-              />
-            </Panel>
-          ) : (
-            <div className="flex flex-col gap-3">
-              {filteredAgents.map(({ agent, index, key }) => (
-                <AgentCard
-                  key={key}
-                  agent={agent}
-                  provider={providersByKey.get(agent.provider)}
-                  onToggleEnabled={(enabled) => updateAgent(index, { ...agent, enabled })}
-                  onConfigure={() => {
-                    setDrawerInitialTab('basic')
-                    setEditingKey(key)
-                  }}
-                  onRemove={() => void removeAgent(index)}
+                  <Button
+                    variant="primary"
+                    size="small"
+                    disabled={providers.length === 0}
+                    onClick={() => setAddDialogOpen(true)}
+                  >
+                    <span className="icon-[ri--add-line] size-4" />
+                    {t('agents.add')}
+                  </Button>
+                </>
+              }
+            />
+
+            {providersQuery.isError && (
+              <Alert tone="error" title={t('agents.providersFailed')}>
+                {errorMessage(providersQuery.error)}
+              </Alert>
+            )}
+            {providersQuery.isSuccess && providers.length === 0 && (
+              <Alert tone="warning" title={t('agents.noProvidersTitle')}>
+                {t('agents.noProviders')}
+              </Alert>
+            )}
+
+            {form.agents.length === 0 ? (
+              <Panel className="py-6">
+                <EmptyState
+                  icon="icon-[ri--robot-2-line]"
+                  title={t('agents.empty')}
+                  description={t('agents.emptyHint')}
+                  action={
+                    providers.length > 0 ? (
+                      <Button variant="primary" onClick={() => setAddDialogOpen(true)}>
+                        <span className="icon-[ri--add-line] size-4" />
+                        {t('overview.addFirst')}
+                      </Button>
+                    ) : undefined
+                  }
                 />
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+              </Panel>
+            ) : filteredAgents.length === 0 ? (
+              <Panel className="py-6">
+                <EmptyState
+                  icon="icon-[ri--search-line]"
+                  title={t('overview.noMatches')}
+                  description={t('overview.noMatchesHint')}
+                  action={
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        setSearchQuery('')
+                        setProviderFilter('')
+                      }}
+                    >
+                      {t('overview.clearFilter')}
+                    </Button>
+                  }
+                />
+              </Panel>
+            ) : (
+              <div className="flex flex-col gap-3">
+                {filteredAgents.map(({ agent, index, key }) => (
+                  <AgentCard
+                    key={key}
+                    agent={agent}
+                    provider={providersByKey.get(agent.provider)}
+                    onToggleEnabled={(enabled) => updateAgent(index, { ...agent, enabled })}
+                    onConfigure={() => {
+                      setDrawerInitialTab('basic')
+                      setEditingKey(key)
+                    }}
+                    onRemove={() => void removeAgent(index)}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
-      {activeTab === 'execution' && (
-        <ExecutionSettingsPanel
-          execution={execution}
-          onUpdateExecution={updateExecution}
+        {activeTab === 'execution' && (
+          <ExecutionSettingsPanel
+            execution={execution}
+            onUpdateExecution={updateExecution}
+          />
+        )}
+
+        <AddAgentDialog
+          open={addDialogOpen}
+          providers={providers}
+          existingIds={allIds}
+          onOpenChange={setAddDialogOpen}
+          onCreate={handleCreateAgent}
         />
-      )}
 
-      <AddAgentDialog
-        open={addDialogOpen}
-        providers={providers}
-        existingIds={allIds}
-        onOpenChange={setAddDialogOpen}
-        onCreate={handleCreateAgent}
-      />
+        <AgentEditorDrawer
+          open={Boolean(editingAgent)}
+          initialTab={drawerInitialTab}
+          agent={editingAgent}
+          saved={editingSaved}
+          providers={providers}
+          clientAgents={clientAgents}
+          allIds={allIds}
+          unsaved={dirty}
+          saving={saveMutation.isPending}
+          onOpenChange={(open) => {
+            if (!open) setEditingKey(null)
+          }}
+          onChange={(next) => {
+            if (editingIndex >= 0) updateAgent(editingIndex, next)
+          }}
+          onSave={save}
+        />
 
-      <AgentEditorDrawer
-        open={Boolean(editingAgent)}
-        initialTab={drawerInitialTab}
-        agent={editingAgent}
-        saved={editingSaved}
-        providers={providers}
-        clientAgents={clientAgents}
-        allIds={allIds}
-        unsaved={dirty}
-        saving={saveMutation.isPending}
-        onOpenChange={(open) => {
-          if (!open) setEditingKey(null)
-        }}
-        onChange={(next) => {
-          if (editingIndex >= 0) updateAgent(editingIndex, next)
-        }}
-        onSave={save}
-      />
-
-      <SaveBar dirty={dirty} loading={saveMutation.isPending} label={t('save')} onSave={save} />
-    </div>
+        <SaveBar
+          dirty={dirty}
+          loading={saveMutation.isPending}
+          label={t('save')}
+          resetLabel={t('common.reset')}
+          onSave={save}
+          onReset={reset}
+        />
+      </div>
+    </SettingsQueryGuard>
   )
 }

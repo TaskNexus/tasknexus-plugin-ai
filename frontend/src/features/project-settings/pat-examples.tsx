@@ -1,6 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import { FieldGroup, Panel } from '@tasknexus/plugin-sdk'
-import { CopyableCode } from '@/features/settings/form-controls'
+import { CodeSnippet, PanelCollapse, SettingsSection } from '@tasknexus/plugin-sdk'
 
 export function buildPatExamples(origin: string, projectId: string, agentId: string) {
   const body = (extra: Record<string, unknown>) =>
@@ -37,14 +36,41 @@ export function PatExamples({ projectId, agentId }: { projectId: string; agentId
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
   const examples = buildPatExamples(origin, projectId, agentId)
   return (
-    <Panel className="p-5">
-      <FieldGroup title={t('pat.title')} description={t('pat.description')}>
-        <CopyableCode label={t('pat.agents')} code={examples.agents} />
-        <CopyableCode label={t('pat.invoke')} code={examples.invoke} />
-        <p className="text-text-tertiary system-xs-regular">{t('pat.invokeHint')}</p>
-        <CopyableCode label={t('pat.runs')} code={examples.runs} />
-        <p className="text-text-tertiary system-xs-regular">{t('pat.runsHint')}</p>
-      </FieldGroup>
-    </Panel>
+    <SettingsSection
+      icon="icon-[ri--terminal-box-line]"
+      iconTone="neutral"
+      title={t('pat.title')}
+      description={t('pat.description')}
+      noPadding
+    >
+      <PanelCollapse
+        defaultOpen={false}
+        title={<span className="normal-case">{t('pat.examplesToggle')}</span>}
+        className="px-1 py-3"
+        contentClassName="flex flex-col gap-4 pt-3"
+      >
+        <CodeSnippet
+          label={t('pat.agents')}
+          code={examples.agents}
+          copyMessage={t('common.copied')}
+        />
+        <div className="flex flex-col gap-1.5">
+          <CodeSnippet
+            label={t('pat.invoke')}
+            code={examples.invoke}
+            copyMessage={t('common.copied')}
+          />
+          <p className="text-text-tertiary system-xs-regular">{t('pat.invokeHint')}</p>
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <CodeSnippet
+            label={t('pat.runs')}
+            code={examples.runs}
+            copyMessage={t('common.copied')}
+          />
+          <p className="text-text-tertiary system-xs-regular">{t('pat.runsHint')}</p>
+        </div>
+      </PanelCollapse>
+    </SettingsSection>
   )
 }

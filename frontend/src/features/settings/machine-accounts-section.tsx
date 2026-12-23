@@ -6,16 +6,18 @@ import {
   Badge,
   Button,
   Dialog,
+  DropdownMenu,
   EmptyState,
   Field,
   IconButton,
-  Loading,
-  Panel,
+  ResourceToolbar,
   Select,
+  SettingsQueryGuard,
   StatusDot,
   confirm,
   errorMessage,
   toast,
+  type MenuEntry,
   type PluginClientAgentSummary,
 } from '@tasknexus/plugin-sdk'
 import {
@@ -32,6 +34,7 @@ import {
 import { AuthLoginDialog, type AuthLoginTarget } from './auth-login-dialog'
 import {
   SECRET_MASK,
+  credentialFieldsProblem,
   credentialsPayload,
   providerCredentialFields,
   secretEnvPayload,
@@ -231,15 +234,6 @@ export function MachineAccountsSection({
     return options
   }, [agentId, agentName, clientAgents, isSingleAgent])
 
-  if (accountsQuery.isPending) return <Loading className="py-12" />
-  if (accountsQuery.isError) {
-    return (
-      <Alert tone="error" title={t('loadFailed')}>
-        {errorMessage(accountsQuery.error)}
-      </Alert>
-    )
-  }
-
   const accounts = accountsQuery.data ?? []
   const filtered = accounts.filter((account) => {
     if (isSingleAgent && account.client_agent_id !== agentId) return false
@@ -251,269 +245,329 @@ export function MachineAccountsSection({
   const draftProvider = draft ? providerByKey.get(draft.provider_key) : undefined
   const draftAuthModes = draftProvider?.auth?.modes ?? ['api_key', 'browser_oauth']
   const draftFields = providerCredentialFields(draftProvider)
+  const draftCredentialProblem =
+    draft && draft.auth_mode !== 'browser_oauth'
+      ? credentialFieldsProblem(
+          draftFields,
+          draft.credentials,
+          draft.secret_env,
+          draft.saved_secret_keys,
+        )
+      : null
 
   return (
-    <div className="flex flex-col gap-4">
-      <Panel className="flex flex-wrap items-center justify-between gap-3 p-4">
-        <div className="flex flex-col gap-0.5">
-          <span className="text-text-primary system-sm-semibold">{t('accounts.title')}</span>
-          <span className="text-text-tertiary system-xs-regular">{t('accounts.description')}</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {!isSingleAgent && (
-            <div className="w-44">
-              <Select
-                size="small"
-                value={filterAgentId}
-                options={[
-                  { value: '', label: t('accounts.allAgents') },
-                  ...clientAgents.map((item) => ({ value: String(item.id), label: item.name })),
-                ]}
-                onChange={setFilterAgentId}
-              />
-            </div>
-          )}
-          <div className="w-40">
-            <Select
-              size="small"
-              value={filterProvider}
-              options={[
-                { value: '', label: t('overview.filterProvider') },
-                ...providers.map((item) => ({
-                  value: item.provider,
-                  label: item.display_name || item.provider,
-                })),
-              ]}
-              onChange={setFilterProvider}
-            />
-          </div>
-          <Button
-            variant="primary"
-            size="small"
-            disabled={(!isSingleAgent && clientAgents.length === 0) || providers.length === 0}
-            onClick={openCreate}
-          >
-            <span className="icon-[ri--add-line] size-4" />
-            {t('accounts.add')}
-          </Button>
-        </div>
-      </Panel>
-
-      {!isSingleAgent && clientAgents.length === 0 && (
-        <Alert tone="warning" title={t('accounts.noAgentsTitle')}>
-          {t('accounts.noAgentsHint')}
-        </Alert>
-      )}
-
-      {filtered.length === 0 ? (
-        <Panel className="py-6">
-          <EmptyState
-            icon="icon-[ri--shield-keyhole-line]"
-            title={t('accounts.empty')}
-            description={t('accounts.emptyHint')}
-          />
-        </Panel>
-      ) : (
-        <div className="flex flex-col gap-3">
-          {filtered.map((account) => {
-            const provider = providerByKey.get(account.provider_key)
-            const supportsBrowserLogin = Boolean(provider?.auth?.browser_login?.supported)
-            const supportsLogout = Boolean(provider?.auth?.browser_login?.supports_logout)
-            const statusTone =
-              account.status === 'ready' ? 'green' : account.status === 'error' ? 'red' : 'gray'
-            const moduleTone =
-              account.module_state?.state === 'installed' || account.module_state?.state === 'running'
-                ? 'green'
-                : account.module_state?.state === 'failed'
-                  ? 'red'
-                  : 'gray'
-            return (
-              <Panel key={account.id} className="flex flex-col gap-2.5 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex min-w-0 flex-col gap-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <StatusDot tone={account.agent_status === 'ONLINE' ? 'success' : 'error'} size="sm" />
-                      <span className="text-text-primary system-sm-semibold">{account.agent_name}</span>
-                      <span className="text-text-tertiary system-xs-regular tabular-nums">
-                        {account.agent_os && account.agent_arch
-                          ? `${account.agent_os}-${account.agent_arch}`
-                          : `#${account.client_agent_id}`}
-                      </span>
-                      <Badge tone="gray">{account.provider_display_name}</Badge>
-                      <Badge tone={moduleTone}>
-                        {account.module_state
-                          ? `${account.module_state.version || '-'} · ${account.module_state.state}`
-                          : t('accounts.moduleMissing')}
-                      </Badge>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-text-tertiary system-xs-regular tabular-nums">
-                      <Badge tone="gray">{t(`drawer.authModes.${account.auth_mode}`)}</Badge>
-                      <Badge tone={account.egress === 'vpn' ? 'blue' : 'gray'}>
-                        {account.egress === 'vpn' ? t('accounts.egressVpn') : t('accounts.egressDirect')}
-                      </Badge>
-                      <Badge tone={statusTone}>{t(`accounts.status.${account.status}`)}</Badge>
-                      <span>{t('accounts.concurrency', { count: account.max_concurrency })}</span>
-                      {account.cli_version && <span>CLI: {account.cli_version}</span>}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <Button
-                      size="small"
-                      loading={checkingId === account.id}
-                      onClick={() => checkMutation.mutate(account.id)}
-                    >
-                      <span className="icon-[ri--pulse-line] size-3.5" />
-                      {t('agent.check')}
-                    </Button>
-                    {supportsBrowserLogin && (
-                      <Button
-                        size="small"
-                        variant="secondary-accent"
-                        onClick={() =>
-                          onOpenLogin({
-                            clientAgentId: account.client_agent_id,
-                            clientAgentName: account.agent_name,
-                            providerKey: account.provider_key,
-                            label: `${account.agent_name} · ${account.provider_display_name}`,
-                          })
-                        }
-                      >
-                        <span className="icon-[ri--login-box-line] size-3.5" />
-                        {t('agent.browserLoginAction')}
-                      </Button>
-                    )}
-                    {account.auth_mode === 'browser_oauth' && supportsLogout && (
-                      <Button
-                        size="small"
-                        variant="ghost"
-                        loading={loggingOutId === account.id}
-                        onClick={() => logoutMutation.mutate(account)}
-                      >
-                        {t('drawer.authPanel.logout')}
-                      </Button>
-                    )}
-                    <Button size="small" onClick={() => openEdit(account)}>
-                      {t('drawer.configure')}
-                    </Button>
-                    <IconButton
-                      variant="destructive"
-                      icon="icon-[ri--delete-bin-line]"
-                      label={t('common.remove')}
-                      onClick={() => void handleDelete(account)}
-                    />
-                  </div>
+    <SettingsQueryGuard
+      isLoading={accountsQuery.isPending}
+      isError={accountsQuery.isError}
+      error={accountsQuery.error}
+      errorTitle={t('loadFailed')}
+      onRetry={() => void accountsQuery.refetch()}
+    >
+      <div className="flex flex-col gap-4">
+        <ResourceToolbar
+          filters={
+            <>
+              {!isSingleAgent && (
+                <div className="w-44">
+                  <Select
+                    size="small"
+                    value={filterAgentId}
+                    options={[
+                      { value: '', label: t('accounts.allAgents') },
+                      ...clientAgents.map((item) => ({ value: String(item.id), label: item.name })),
+                    ]}
+                    onChange={setFilterAgentId}
+                  />
                 </div>
-                {account.error && (
-                  <Alert tone="error" title={t('agent.checkFailed')}>
-                    <span className="whitespace-pre-wrap break-words system-xs-regular">{account.error}</span>
-                  </Alert>
-                )}
-              </Panel>
-            )
-          })}
-        </div>
-      )}
-
-      <Dialog
-        open={Boolean(draft)}
-        onOpenChange={(open) => {
-          if (!open) setDraft(null)
-        }}
-        width={620}
-        title={draft?.id === null ? t('accounts.addTitle') : t('accounts.editTitle')}
-        footer={
-          <>
-            <Button onClick={() => setDraft(null)}>{t('common.cancel')}</Button>
+              )}
+              <div className="w-40">
+                <Select
+                  size="small"
+                  value={filterProvider}
+                  options={[
+                    { value: '', label: t('overview.filterProvider') },
+                    ...providers.map((item) => ({
+                      value: item.provider,
+                      label: item.display_name || item.provider,
+                    })),
+                  ]}
+                  onChange={setFilterProvider}
+                />
+              </div>
+            </>
+          }
+          summary={
+            filtered.length > 0 ? t('accounts.countSummary', { count: filtered.length }) : undefined
+          }
+          actions={
             <Button
               variant="primary"
-              loading={saveMutation.isPending}
-              disabled={!draft?.client_agent_id || !draft?.provider_key}
-              onClick={() => draft && saveMutation.mutate(draft)}
+              size="small"
+              disabled={(!isSingleAgent && clientAgents.length === 0) || providers.length === 0}
+              onClick={openCreate}
             >
-              {t('save')}
+              <span className="icon-[ri--add-line] size-4" />
+              {t('accounts.add')}
             </Button>
-          </>
-        }
-      >
-        {draft && (
-          <div className="flex flex-col gap-4">
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <Field label={t('accounts.agentLabel')} required>
-                <Select
-                  value={draft.client_agent_id}
-                  disabled={draft.id !== null || isSingleAgent}
-                  options={agentSelectOptions}
-                  onChange={(client_agent_id) => setDraft({ ...draft, client_agent_id })}
-                />
-              </Field>
-              <Field label={t('agent.provider')} required>
-                <Select
-                  value={draft.provider_key}
-                  disabled={draft.id !== null}
-                  options={providers.map((item) => ({
-                    value: item.provider,
-                    label: item.display_name || item.provider,
-                  }))}
-                  onChange={(provider_key) => {
-                    const nextProvider = providerByKey.get(provider_key)
-                    setDraft({
-                      ...draft,
-                      provider_key,
-                      auth_mode: defaultAuthMode(nextProvider),
-                      credentials: {},
-                      secret_env: {},
-                      saved_secret_keys: [],
-                    })
-                  }}
-                />
-              </Field>
-              <Field label={t('accounts.authModeLabel')}>
-                <Select<ProviderAuthMode>
-                  value={draft.auth_mode}
-                  options={draftAuthModes.map((mode) => ({
-                    value: mode,
-                    label: t(`drawer.authModes.${mode}`),
-                  }))}
-                  onChange={(auth_mode) => setDraft({ ...draft, auth_mode })}
-                />
-              </Field>
-              <Field label={t('accounts.egressLabel')}>
-                <Select<AiMachineAccountEgress>
-                  value={draft.egress}
-                  options={[
-                    { value: 'direct', label: t('accounts.egressDirect') },
-                    { value: 'vpn', label: t('accounts.egressVpn') },
-                  ]}
-                  onChange={(egress) => setDraft({ ...draft, egress })}
-                />
-              </Field>
-              <Field label={t('accounts.maxConcurrencyLabel')}>
-                <NumberInput
-                  value={draft.max_concurrency}
-                  min={1}
-                  max={64}
-                  onChange={(max_concurrency) => setDraft({ ...draft, max_concurrency })}
-                />
-              </Field>
-            </div>
-            {draft.auth_mode === 'browser_oauth' ? (
-              <Alert tone="info" title={t('drawer.authModes.browser_oauth')}>
-                {t('accounts.oauthHint')}
-              </Alert>
-            ) : (
-              <CredentialFieldsEditor
-                fields={draftFields}
-                credentials={draft.credentials}
-                secretEnv={draft.secret_env}
-                savedSecretKeys={draft.saved_secret_keys}
-                disabled={!draftProvider}
-                onChange={({ credentials, secret_env }) => setDraft({ ...draft, credentials, secret_env })}
-              />
-            )}
+          }
+        />
+
+        {!isSingleAgent && clientAgents.length === 0 && (
+          <Alert tone="warning" title={t('accounts.noAgentsTitle')}>
+            {t('accounts.noAgentsHint')}
+          </Alert>
+        )}
+
+        {filtered.length === 0 ? (
+          <div className="rounded-xl border-[0.5px] border-divider-subtle bg-background-section py-6">
+            <EmptyState
+              icon="icon-[ri--shield-keyhole-line]"
+              title={t('accounts.empty')}
+              description={t('accounts.emptyHint')}
+            />
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {filtered.map((account) => {
+              const provider = providerByKey.get(account.provider_key)
+              const supportsBrowserLogin = Boolean(provider?.auth?.browser_login?.supported)
+              const supportsLogout = Boolean(provider?.auth?.browser_login?.supports_logout)
+              const statusTone =
+                account.status === 'ready' ? 'green' : account.status === 'error' ? 'red' : 'gray'
+              const moduleLabel = account.module_state
+                ? `${account.module_state.version || '-'} · ${account.module_state.state}`
+                : t('accounts.moduleMissing')
+              const moduleHealthy =
+                account.module_state?.state === 'installed' || account.module_state?.state === 'running'
+              const moduleFailed = account.module_state?.state === 'failed'
+
+              const menuItems: MenuEntry[] = []
+              if (account.auth_mode === 'browser_oauth' && supportsLogout) {
+                menuItems.push({
+                  label: t('drawer.authPanel.logout'),
+                  icon: 'icon-[ri--logout-box-r-line]',
+                  disabled: loggingOutId === account.id,
+                  onSelect: () => logoutMutation.mutate(account),
+                })
+                menuItems.push({ type: 'separator' })
+              }
+              menuItems.push({
+                label: t('common.remove'),
+                icon: 'icon-[ri--delete-bin-line]',
+                destructive: true,
+                onSelect: () => void handleDelete(account),
+              })
+
+              return (
+                <div
+                  key={account.id}
+                  className="flex flex-col gap-2.5 rounded-xl border-[0.5px] border-components-panel-border bg-background-section/50 p-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-0 flex-col gap-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusDot
+                          tone={account.agent_status === 'ONLINE' ? 'success' : 'error'}
+                          size="sm"
+                        />
+                        <span className="text-text-primary system-sm-semibold">
+                          {account.agent_name}
+                        </span>
+                        <span className="text-text-quaternary">·</span>
+                        <span className="text-text-secondary system-sm-medium">
+                          {account.provider_display_name}
+                        </span>
+                        <Badge tone={statusTone}>{t(`accounts.status.${account.status}`)}</Badge>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-text-tertiary system-xs-regular tabular-nums">
+                        <span>
+                          {account.agent_os && account.agent_arch
+                            ? `${account.agent_os}-${account.agent_arch}`
+                            : `#${account.client_agent_id}`}
+                        </span>
+                        <span>{t(`drawer.authModes.${account.auth_mode}`)}</span>
+                        <span className={account.egress === 'vpn' ? 'text-text-accent' : undefined}>
+                          {account.egress === 'vpn'
+                            ? t('accounts.egressVpn')
+                            : t('accounts.egressDirect')}
+                        </span>
+                        <span>{t('accounts.concurrency', { count: account.max_concurrency })}</span>
+                        <span
+                          className={
+                            moduleFailed
+                              ? 'text-text-destructive'
+                              : moduleHealthy
+                                ? 'text-text-secondary'
+                                : undefined
+                          }
+                        >
+                          {moduleLabel}
+                        </span>
+                        {account.cli_version && <span>CLI: {account.cli_version}</span>}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <Button
+                        size="small"
+                        variant="secondary"
+                        loading={checkingId === account.id}
+                        onClick={() => checkMutation.mutate(account.id)}
+                      >
+                        <span className="icon-[ri--pulse-line] size-3.5" />
+                        {t('agent.check')}
+                      </Button>
+                      {supportsBrowserLogin && (
+                        <Button
+                          size="small"
+                          variant="secondary-accent"
+                          onClick={() =>
+                            onOpenLogin({
+                              clientAgentId: account.client_agent_id,
+                              clientAgentName: account.agent_name,
+                              providerKey: account.provider_key,
+                              label: `${account.agent_name} · ${account.provider_display_name}`,
+                            })
+                          }
+                        >
+                          <span className="icon-[ri--login-box-line] size-3.5" />
+                          {t('agent.browserLoginAction')}
+                        </Button>
+                      )}
+                      <Button size="small" variant="secondary" onClick={() => openEdit(account)}>
+                        <span className="icon-[ri--settings-3-line] size-3.5" />
+                        {t('drawer.configure')}
+                      </Button>
+                      <DropdownMenu
+                        align="end"
+                        trigger={
+                          <IconButton
+                            size="sm"
+                            icon="icon-[ri--more-2-fill]"
+                            label={t('common.moreActions')}
+                          />
+                        }
+                        items={menuItems}
+                      />
+                    </div>
+                  </div>
+                  {account.error && (
+                    <Alert tone="error" title={t('agent.checkFailed')}>
+                      <span className="whitespace-pre-wrap break-words system-xs-regular">
+                        {account.error}
+                      </span>
+                    </Alert>
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
-      </Dialog>
-    </div>
+
+        <Dialog
+          open={Boolean(draft)}
+          onOpenChange={(open) => {
+            if (!open) setDraft(null)
+          }}
+          width={620}
+          title={draft?.id === null ? t('accounts.addTitle') : t('accounts.editTitle')}
+          footer={
+            <>
+              <Button onClick={() => setDraft(null)}>{t('common.cancel')}</Button>
+              <Button
+                variant="primary"
+                loading={saveMutation.isPending}
+                disabled={
+                  !draft?.client_agent_id || !draft?.provider_key || Boolean(draftCredentialProblem)
+                }
+                onClick={() => draft && !draftCredentialProblem && saveMutation.mutate(draft)}
+              >
+                {t('save')}
+              </Button>
+            </>
+          }
+        >
+          {draft && (
+            <div className="flex flex-col gap-4">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <Field label={t('accounts.agentLabel')} required>
+                  <Select
+                    value={draft.client_agent_id}
+                    disabled={draft.id !== null || isSingleAgent}
+                    options={agentSelectOptions}
+                    onChange={(client_agent_id) => setDraft({ ...draft, client_agent_id })}
+                  />
+                </Field>
+                <Field label={t('agent.provider')} required>
+                  <Select
+                    value={draft.provider_key}
+                    disabled={draft.id !== null}
+                    options={providers.map((item) => ({
+                      value: item.provider,
+                      label: item.display_name || item.provider,
+                    }))}
+                    onChange={(provider_key) => {
+                      const nextProvider = providerByKey.get(provider_key)
+                      setDraft({
+                        ...draft,
+                        provider_key,
+                        auth_mode: defaultAuthMode(nextProvider),
+                        credentials: {},
+                        secret_env: {},
+                        saved_secret_keys: [],
+                      })
+                    }}
+                  />
+                </Field>
+                <Field label={t('accounts.authModeLabel')}>
+                  <Select<ProviderAuthMode>
+                    value={draft.auth_mode}
+                    options={draftAuthModes.map((mode) => ({
+                      value: mode,
+                      label: t(`drawer.authModes.${mode}`),
+                    }))}
+                    onChange={(auth_mode) => setDraft({ ...draft, auth_mode })}
+                  />
+                </Field>
+                <Field label={t('accounts.egressLabel')}>
+                  <Select<AiMachineAccountEgress>
+                    value={draft.egress}
+                    options={[
+                      { value: 'direct', label: t('accounts.egressDirect') },
+                      { value: 'vpn', label: t('accounts.egressVpn') },
+                    ]}
+                    onChange={(egress) => setDraft({ ...draft, egress })}
+                  />
+                </Field>
+                <Field label={t('accounts.maxConcurrencyLabel')}>
+                  <NumberInput
+                    value={draft.max_concurrency}
+                    min={1}
+                    max={64}
+                    onChange={(max_concurrency) => setDraft({ ...draft, max_concurrency })}
+                  />
+                </Field>
+              </div>
+              {draft.auth_mode === 'browser_oauth' ? (
+                <Alert tone="info" title={t('drawer.authModes.browser_oauth')}>
+                  {t('accounts.oauthHint')}
+                </Alert>
+              ) : (
+                <CredentialFieldsEditor
+                  fields={draftFields}
+                  credentials={draft.credentials}
+                  secretEnv={draft.secret_env}
+                  savedSecretKeys={draft.saved_secret_keys}
+                  disabled={!draftProvider}
+                  onChange={({ credentials, secret_env }) =>
+                    setDraft({ ...draft, credentials, secret_env })
+                  }
+                />
+              )}
+            </div>
+          )}
+        </Dialog>
+      </div>
+    </SettingsQueryGuard>
   )
 }
 

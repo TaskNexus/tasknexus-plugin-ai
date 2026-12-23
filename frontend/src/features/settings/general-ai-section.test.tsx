@@ -5,6 +5,7 @@ import i18next from 'i18next'
 import { I18nextProvider, initReactI18next } from 'react-i18next'
 import { MemoryRouter } from 'react-router'
 import { http, pluginsApi } from '@tasknexus/plugin-sdk'
+import { ProjectAiSection } from '@/features/project-settings/ai-section'
 import { aiSettingsLocale } from './locales'
 import { GeneralAiSection } from './general-ai-section'
 import { MachineAccountsSettingsPanel } from './machine-accounts-section'
@@ -38,7 +39,10 @@ const mockProviders = [
     supports_native_session: true,
     supports_model_override: true,
     suggested_models: ['gemini-4-neon-high'],
-    credential_fields: [{ key: 'GEMINI_API_KEY', label: 'Gemini API Key', type: 'secret' }],
+    credential_fields: [
+      { key: 'GEMINI_API_KEY', label: 'Gemini API Key', type: 'secret' },
+      { key: 'GEMINI_BASE_URL', label: 'API Base URL', type: 'url', placeholder: 'https://example.com' },
+    ],
     secret_env_keys: ['GEMINI_API_KEY'],
     auth: {
       modes: ['browser_oauth', 'adc', 'api_key'],
@@ -101,7 +105,24 @@ const mockMachineAccounts = [
   },
 ]
 
-describe('GeneralAiSection unified agent UI & remote machine login', () => {
+const mockProjectAgents = [
+  {
+    id: 'agy-main',
+    name: 'Antigravity',
+    provider: 'antigravity',
+    provider_display_name: 'Antigravity CLI',
+    icon: 'icon-[ri--planet-line]',
+    available: true,
+    unavailable_reason: '',
+    supports_native_session: true,
+    supports_model_override: true,
+    default_model: 'gemini-4-neon-high',
+    available_models: ['gemini-4-neon-high'],
+    default_options: {},
+  },
+]
+
+describe('GeneralAiSection, MachineAccountsSettingsPanel, and ProjectAiSection', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(pluginsApi.getGlobalConfig).mockResolvedValue({
@@ -131,9 +152,28 @@ describe('GeneralAiSection unified agent UI & remote machine login', () => {
         ],
       },
     } as never)
+    vi.mocked(pluginsApi.getProjectConfig).mockResolvedValue({
+      project_id: 7,
+      plugin_id: 'ai',
+      config: {
+        inherit_global_agents: true,
+        bound_agent_ids: [],
+        default_agent_id: '',
+        execution_agent_ids: [11],
+        agent_overrides: {
+          'agy-main': {
+            default_model: 'gemini-4-neon-high',
+            timeout_seconds: 600,
+            default_options: {},
+          },
+        },
+        allow_workspace_dangerous_mode: false,
+      },
+    } as never)
     vi.mocked(http.get).mockImplementation(async (url: string) => {
       if (url === '/api/ai/providers/') return { data: mockProviders } as never
-      if (url === '/api/ai/machine-accounts/agents/') return { data: mockClientAgents } as never
+      if (url === '/api/ai/agents/') return { data: mockProjectAgents } as never
+      if (url.startsWith('/api/ai/machine-accounts/agents/')) return { data: mockClientAgents } as never
       if (url === '/api/ai/machine-accounts/') return { data: mockMachineAccounts } as never
       if (url.startsWith('/api/ai/agents/auth/login/auth-1/')) {
         return {
@@ -180,7 +220,7 @@ describe('GeneralAiSection unified agent UI & remote machine login', () => {
     })
   })
 
-  it('switches between Agents and Runtime & Quotas tabs with read-only node version', async () => {
+  it('switches tabs, shows EmptyState for empty options, and resets draft via SaveBar', async () => {
     renderWithProviders(<GeneralAiSection onDirtyChange={vi.fn()} />)
     await waitFor(() => expect(screen.getByText('Antigravity')).toBeInTheDocument())
     expect(screen.queryByRole('tab', { name: /构建机账号/ })).not.toBeInTheDocument()
@@ -195,9 +235,18 @@ describe('GeneralAiSection unified agent UI & remote machine login', () => {
     fireEvent.click(screen.getByRole('tab', { name: /Agent 管理/ }))
     fireEvent.click(screen.getByRole('button', { name: /配置/ }))
     await waitFor(() => expect(screen.getByTestId('drawer')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByRole('tab', { name: /运行选项/ }))
+    expect(screen.getByText('该厂商暂无可配置的运行选项')).toBeInTheDocument()
+
+    const switches = screen.getAllByRole('switch')
+    fireEvent.click(switches[0])
+    expect(screen.getByRole('button', { name: '重置' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '重置' }))
+    expect(screen.queryByRole('button', { name: '重置' })).not.toBeInTheDocument()
   })
 
-  it('starts remote browser login for a machine account in standalone and single-agent panels', async () => {
+  it('starts remote browser login and blocks saving invalid credential URLs in MachineAccountsSettingsPanel', async () => {
     renderWithProviders(
       <MachineAccountsSettingsPanel
         agent={{
@@ -214,6 +263,7 @@ describe('GeneralAiSection unified agent UI & remote machine login', () => {
       />,
     )
     await waitFor(() => expect(screen.getByText('1.0.0 · installed')).toBeInTheDocument())
+    expect(screen.queryByText('构建机 AI 账号')).not.toBeInTheDocument()
     expect(screen.queryByText('全部构建机')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /浏览器登录/ }))
@@ -236,5 +286,32 @@ describe('GeneralAiSection unified agent UI & remote machine login', () => {
         data: 'my-oauth-code\n',
       }),
     )
+
+    fireEvent.click(screen.getByRole('button', { name: /配置/ }))
+    const selects = screen.getAllByRole('combobox')
+    fireEvent.change(selects[selects.length - 2], { target: { value: 'api_key' } })
+    const urlInput = screen.getByPlaceholderText('https://example.com')
+    fireEvent.change(urlInput, { target: { value: 'ftp://invalid-url' } })
+    expect(screen.getByRole('button', { name: '保存配置' })).toBeDisabled()
+    fireEvent.change(urlInput, { target: { value: 'https://valid.example.com' } })
+    expect(screen.getByRole('button', { name: '保存配置' })).not.toBeDisabled()
+  })
+
+  it('renders ProjectAiSection with SettingsSection, PanelCollapse overrides, PAT CodeSnippet, and SaveBar reset', async () => {
+    renderWithProviders(<ProjectAiSection projectId="7" onDirtyChange={vi.fn()} />)
+    await waitFor(() => expect(screen.getByText('AI 执行 Agent 池')).toBeInTheDocument())
+    expect(screen.getByText('Agent 绑定')).toBeInTheDocument()
+    expect(screen.getByText('项目级覆写')).toBeInTheDocument()
+    expect(screen.getByText('通过个人访问令牌（PAT）调用')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Antigravity/ }))
+    expect(screen.getByRole('button', { name: /恢复继承/ })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /恢复继承/ }))
+    expect(screen.getByRole('button', { name: '重置' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '重置' }))
+    expect(screen.queryByRole('button', { name: '重置' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /查看 curl 调用示例/ }))
+    expect(screen.getByText(/\/api\/public\/ai\/agents\/\?project_id=7/)).toBeInTheDocument()
   })
 })

@@ -1,5 +1,3 @@
-// Interpolation uses single braces ({name}); literal placeholders such as {project_id}
-// are passed in as values so i18next does not swallow them.
 export const aiSettingsLocale = {
   zh: {
     nav: { general: 'AI Agent', project: 'AI Agent', machineAccounts: 'AI 构建机账号' },
@@ -25,6 +23,8 @@ export const aiSettingsLocale = {
       done: '完成',
       all: '全部',
       refresh: '刷新',
+      reset: '重置',
+      moreActions: '更多操作',
     },
     tabs: {
       agents: 'Agent 管理',
@@ -253,6 +253,8 @@ export const aiSettingsLocale = {
       timeout: '超时（秒）',
       timeoutHint: '0 表示使用默认超时',
       options: '默认运行选项',
+      noOptionsTitle: '该厂商暂无可配置的运行选项',
+      noOptionsDescription: '当前厂商 CLI 未声明额外的通道级或默认运行选项。',
       agentOptions: '通道级选项',
       agentOptionsHint: '绑定上游通道与路由行为，仅可在全局配置中修改，调用方不可覆写。',
       runtimeOptionsHint: '仅作为中转站默认值，Web 对话、工作流、自动化测试与外部 PAT 调用方可按次自由覆盖。',
@@ -290,6 +292,7 @@ export const aiSettingsLocale = {
       noAgentsHint: '请先在「TaskNexus Agent → Agent 实例」中注册构建机并勾选 AI 功能。',
       empty: '尚未配置构建机账号',
       emptyHint: '点击右上角添加账号，为在线构建机绑定 API Key 或发起远程终端登录。',
+      countSummary: '共 {count} 个账号',
       moduleMissing: '模块未安装',
       egressDirect: '直连',
       egressVpn: '本机 VPN',
@@ -362,13 +365,14 @@ export const aiSettingsLocale = {
         '填写任意项目级凭证后将整包替换该 Agent 的全局密钥与 Base URL；若设置自定义 Base URL，必须同时提供项目自己的 API Key',
       secretEnv: '项目密钥',
       secretEnvHint: '例如项目自己的 API Key，加密保存，只能使用厂商声明的变量名',
-      resetOverride: '清除覆写',
+      resetOverride: '恢复继承',
       fixOverride: '请修正 Agent「{name}」的覆写配置',
     },
     pat: {
       title: '通过个人访问令牌（PAT）调用',
       description:
         '外部系统可以用个人访问令牌调用该项目的 Agent。令牌在「个人设置」中创建，调用者需要该项目的「发起 AI Agent 运行」权限。',
+      examplesToggle: '查看 curl 调用示例',
       agents: '查询可用 Agent',
       invoke: '同步调用',
       invokeHint:
@@ -403,6 +407,8 @@ export const aiSettingsLocale = {
       done: 'Done',
       all: 'All',
       refresh: 'Refresh',
+      reset: 'Reset',
+      moreActions: 'More actions',
     },
     tabs: {
       agents: 'Agents',
@@ -635,6 +641,8 @@ export const aiSettingsLocale = {
       timeout: 'Timeout (s)',
       timeoutHint: '0 uses the default timeout',
       options: 'Default runtime options',
+      noOptionsTitle: 'No runtime options for this provider',
+      noOptionsDescription: 'This provider CLI does not declare additional channel or default runtime options.',
       agentOptions: 'Channel options',
       agentOptionsHint: 'Bound to the upstream channel routing and editable only in global settings.',
       runtimeOptionsHint: 'Used as relay defaults; Web chat, workflows, autotest, and PAT callers can override them per run.',
@@ -673,6 +681,7 @@ export const aiSettingsLocale = {
       noAgentsHint: 'Enroll a TaskNexus Agent with the AI feature enabled in TaskNexus Agent -> Instances first.',
       empty: 'No machine accounts yet',
       emptyHint: 'Add an account to bind an API key or start a remote terminal OAuth login on a build agent.',
+      countSummary: '{count} accounts',
       moduleMissing: 'Module missing',
       egressDirect: 'Direct',
       egressVpn: 'Local VPN',
@@ -745,13 +754,14 @@ export const aiSettingsLocale = {
         'Setting any project credential replaces the global credential bundle for this agent; overriding Base URL requires a project-level API key',
       secretEnv: 'Project secrets',
       secretEnvHint: "For example the project's own API key. Stored encrypted; provider-declared names only",
-      resetOverride: 'Clear overrides',
+      resetOverride: 'Restore inherited',
       fixOverride: 'Fix the overrides of agent "{name}"',
     },
     pat: {
       title: 'Call with a personal access token (PAT)',
       description:
         'External systems can call the agents of this project with a personal access token. Create the token in your personal settings; the caller needs the "Run AI agents" permission in this project.',
+      examplesToggle: 'View curl examples',
       agents: 'List agents',
       invoke: 'Synchronous call',
       invokeHint:

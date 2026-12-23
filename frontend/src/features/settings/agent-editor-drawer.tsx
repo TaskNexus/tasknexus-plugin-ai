@@ -6,6 +6,7 @@ import {
   Badge,
   Button,
   Drawer,
+  EmptyState,
   Field,
   Input,
   MultiSelect,
@@ -355,9 +356,11 @@ export function AgentEditorDrawer({
             )}
 
             {provider && agentFields.length === 0 && runtimeFields.length === 0 && (
-              <div className="rounded-xl bg-background-section p-6 text-center text-text-tertiary system-xs-regular">
-                -
-              </div>
+              <EmptyState
+                icon="icon-[ri--equalizer-line]"
+                title={t('agent.noOptionsTitle')}
+                description={t('agent.noOptionsDescription')}
+              />
             )}
           </div>
         )}

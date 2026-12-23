@@ -7,14 +7,13 @@ import {
   Button,
   EmptyState,
   Field,
-  FieldGroup,
-  IconButton,
-  Loading,
   MultiSelect,
-  Panel,
+  PanelCollapse,
   SaveBar,
   Select,
-  Switch,
+  SettingSwitch,
+  SettingsQueryGuard,
+  SettingsSection,
   cn,
   errorMessage,
   pluginKeys,
@@ -65,7 +64,6 @@ function OverrideCard({
   onChange: (next: AgentOverride) => void
 }) {
   const { t } = useTranslation('aiSettings')
-  const [open, setOpen] = useState(false)
   const timeoutTooLong = override.timeout_seconds > maxTimeout
   const supportsModelOverride = agent.supports_model_override !== false
   const configuredModels = agent.available_models ?? []
@@ -96,30 +94,24 @@ function OverrideCard({
   const invalid = timeoutTooLong || modelInvalid
 
   return (
-    <div
+    <PanelCollapse
+      defaultOpen={false}
       className={cn(
-        'overflow-hidden rounded-xl border-[0.5px] bg-components-panel-bg',
+        'rounded-xl border-[0.5px] bg-components-panel-bg',
         invalid ? 'border-state-destructive-border' : 'border-components-panel-border',
       )}
-    >
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
-        className="flex h-11 w-full items-center gap-2 px-3 text-left hover:bg-state-base-hover"
-      >
-        <span
-          className={cn(
-            'icon-[ri--arrow-right-s-line] size-4 shrink-0 text-text-quaternary transition-transform',
-            open && 'rotate-90',
-          )}
-        />
-        <span className={cn(agentIconClass(agent.icon), 'size-4 shrink-0')} />
-        <span className="min-w-0 truncate text-text-primary system-sm-semibold">
-          {agent.name || agent.id}
+      contentClassName="mt-2 flex flex-col gap-4 border-t-[0.5px] border-divider-regular pt-4"
+      title={
+        <span className="inline-flex min-w-0 items-center gap-2 normal-case">
+          <span className={cn(agentIconClass(agent.icon), 'size-4 shrink-0 text-text-secondary')} />
+          <span className="truncate text-text-primary system-sm-semibold">
+            {agent.name || agent.id}
+          </span>
+          <span className="truncate text-text-tertiary system-xs-regular">{agent.id}</span>
         </span>
-        <span className="truncate text-text-tertiary system-xs-regular">{agent.id}</span>
-        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+      }
+      actions={
+        <>
           {!agent.available && (
             <Badge tone="orange" icon="icon-[ri--error-warning-line]">
               {agent.unavailable_reason || t('project.unavailable')}
@@ -131,100 +123,97 @@ function OverrideCard({
               {t('project.invalid')}
             </Badge>
           )}
-        </span>
-      </button>
-      {open && (
-        <div className="flex flex-col gap-4 border-t-[0.5px] border-divider-regular p-4">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {supportsModelOverride && (
-              <Field
-                label={t('project.defaultModel')}
-                hint={
-                  agent.default_model
-                    ? t('project.defaultModelInherit', { model: agent.default_model })
-                    : t('project.defaultModelHint')
-                }
-                error={modelInvalid ? t('project.modelNotAllowed') : modelLoadError || undefined}
-              >
-                <div className="flex items-center gap-2">
-                  <Select
-                    className="min-w-0 grow"
-                    value={override.default_model}
-                    options={[
-                      { value: '', label: t('project.inherit') },
-                      ...selectableModels.map((model) => ({ value: model, label: model })),
-                    ]}
-                    onChange={(default_model) => update({ default_model })}
-                  />
-                  {configuredModels.length === 0 && (
-                    <Button
-                      size="small"
-                      loading={dynamicModelsQuery.isFetching}
-                      onClick={() => void dynamicModelsQuery.refetch()}
-                    >
-                      <span className="icon-[ri--refresh-line] size-3.5" />
-                      {t('agent.refreshModels')}
-                    </Button>
-                  )}
-                </div>
-              </Field>
-            )}
-            <Field
-              label={t('project.timeout')}
-              hint={t('project.timeoutHint', { max: maxTimeout })}
-              error={timeoutTooLong ? t('project.timeoutTooLong', { max: maxTimeout }) : undefined}
-            >
-              <NumberInput
-                value={override.timeout_seconds}
-                max={maxTimeout}
-                invalid={timeoutTooLong}
-                onChange={(timeout_seconds) => update({ timeout_seconds })}
+        </>
+      }
+    >
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        {supportsModelOverride && (
+          <Field
+            label={t('project.defaultModel')}
+            hint={
+              agent.default_model
+                ? t('project.defaultModelInherit', { model: agent.default_model })
+                : t('project.defaultModelHint')
+            }
+            error={modelInvalid ? t('project.modelNotAllowed') : modelLoadError || undefined}
+          >
+            <div className="flex items-center gap-2">
+              <Select
+                className="min-w-0 grow"
+                value={override.default_model}
+                options={[
+                  { value: '', label: t('project.inherit') },
+                  ...selectableModels.map((model) => ({ value: model, label: model })),
+                ]}
+                onChange={(default_model) => update({ default_model })}
               />
-            </Field>
-          </div>
-          {runtimeFields.length > 0 && (
-            <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
-              <div className="flex flex-col gap-0.5">
-                <span className="text-text-tertiary system-xs-medium-uppercase">
-                  {t('project.defaultOptions')}
-                </span>
-                <span className="text-text-tertiary system-xs-regular">
-                  {t('project.defaultOptionsHint')}
-                </span>
-              </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {runtimeFields.map((field) => (
-                  <OptionField
-                    key={field.key}
-                    field={field}
-                    value={optionValue(field, {
-                      ...(agent.default_options ?? {}),
-                      ...(override.default_options ?? {}),
-                    })}
-                    onChange={(value) =>
-                      update({
-                        default_options: {
-                          ...(override.default_options ?? {}),
-                          [field.key]: value,
-                        },
-                      })
-                    }
-                  />
-                ))}
-              </div>
+              {configuredModels.length === 0 && (
+                <Button
+                  size="small"
+                  loading={dynamicModelsQuery.isFetching}
+                  onClick={() => void dynamicModelsQuery.refetch()}
+                >
+                  <span className="icon-[ri--refresh-line] size-3.5" />
+                  {t('agent.refreshModels')}
+                </Button>
+              )}
             </div>
-          )}
-          {overridden && (
-            <IconButton
-              icon="icon-[ri--arrow-go-back-line]"
-              label={t('project.resetOverride')}
-              className="self-end"
-              onClick={() => onChange(emptyOverride())}
-            />
-          )}
+          </Field>
+        )}
+        <Field
+          label={t('project.timeout')}
+          hint={t('project.timeoutHint', { max: maxTimeout })}
+          error={timeoutTooLong ? t('project.timeoutTooLong', { max: maxTimeout }) : undefined}
+        >
+          <NumberInput
+            value={override.timeout_seconds}
+            max={maxTimeout}
+            invalid={timeoutTooLong}
+            onChange={(timeout_seconds) => update({ timeout_seconds })}
+          />
+        </Field>
+      </div>
+      {runtimeFields.length > 0 && (
+        <div className="flex flex-col gap-3 rounded-lg bg-background-section p-3">
+          <div className="flex flex-col gap-0.5">
+            <span className="text-text-tertiary system-xs-medium-uppercase">
+              {t('project.defaultOptions')}
+            </span>
+            <span className="text-text-tertiary system-xs-regular">
+              {t('project.defaultOptionsHint')}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {runtimeFields.map((field) => (
+              <OptionField
+                key={field.key}
+                field={field}
+                value={optionValue(field, {
+                  ...(agent.default_options ?? {}),
+                  ...(override.default_options ?? {}),
+                })}
+                onChange={(value) =>
+                  update({
+                    default_options: {
+                      ...(override.default_options ?? {}),
+                      [field.key]: value,
+                    },
+                  })
+                }
+              />
+            ))}
+          </div>
         </div>
       )}
-    </div>
+      {overridden && (
+        <div className="flex justify-end border-t-[0.5px] border-divider-subtle pt-3">
+          <Button size="small" variant="ghost" onClick={() => onChange(emptyOverride())}>
+            <span className="icon-[ri--arrow-go-back-line] size-3.5" />
+            {t('project.resetOverride')}
+          </Button>
+        </div>
+      )}
+    </PanelCollapse>
   )
 }
 
@@ -309,15 +298,6 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
     onError: (error) => toast.error(errorMessage(error, t('saveFailed'))),
   })
 
-  if (configQuery.isPending || agentsQuery.isPending) return <Loading className="py-12" />
-  if (configQuery.isError) {
-    return (
-      <Alert tone="error" title={t('loadFailed')}>
-        {errorMessage(configQuery.error)}
-      </Alert>
-    )
-  }
-
   const save = () => {
     for (const agent of effectiveAgents) {
       const override = form.agent_overrides[agent.id]
@@ -347,14 +327,33 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
     }))
 
   return (
-    <div className="flex flex-col gap-6">
-      {agentsQuery.isError && (
-        <Alert tone="error" title={t('project.agentsFailed')}>
-          {errorMessage(agentsQuery.error)}
-        </Alert>
-      )}
-      <Panel className="p-5">
-        <FieldGroup title={t('project.executionPoolTitle')} description={t('project.executionPoolDescription')}>
+    <SettingsQueryGuard
+      isLoading={configQuery.isPending || agentsQuery.isPending}
+      isError={configQuery.isError}
+      error={configQuery.error}
+      errorTitle={t('loadFailed')}
+      onRetry={() => void configQuery.refetch()}
+    >
+      <div className="flex flex-col gap-5">
+        {agentsQuery.isError && (
+          <Alert tone="error" title={t('project.agentsFailed')}>
+            {errorMessage(agentsQuery.error)}
+          </Alert>
+        )}
+
+        <SettingsSection
+          icon="icon-[ri--server-line]"
+          iconTone="accent"
+          title={t('project.executionPoolTitle')}
+          description={t('project.executionPoolDescription')}
+          badge={
+            form.execution_agent_ids.length > 0 ? (
+              <Badge tone="gray">
+                <span className="tabular-nums">{form.execution_agent_ids.length}</span>
+              </Badge>
+            ) : undefined
+          }
+        >
           <Field label={t('project.executionPoolLabel')} hint={t('project.executionPoolHint')}>
             <MultiSelect
               value={form.execution_agent_ids.map(String)}
@@ -382,27 +381,22 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
               {t('project.executionPoolEmptyHint')}
             </Alert>
           )}
-        </FieldGroup>
-      </Panel>
+        </SettingsSection>
 
-      <Panel className="p-5">
-        <FieldGroup title={t('project.bindingTitle')} description={t('project.bindingDescription')}>
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-text-primary system-sm-medium">
-                {t('project.inheritGlobal')}
-              </span>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('project.inheritHint')}
-              </span>
-            </div>
-            <Switch
-              checked={form.inherit_global_agents}
-              onChange={(inherit_global_agents) =>
-                setForm((current) => ({ ...current, inherit_global_agents }))
-              }
-            />
-          </div>
+        <SettingsSection
+          icon="icon-[ri--robot-2-line]"
+          iconTone="accent"
+          title={t('project.bindingTitle')}
+          description={t('project.bindingDescription')}
+        >
+          <SettingSwitch
+            title={t('project.inheritGlobal')}
+            description={t('project.inheritHint')}
+            checked={form.inherit_global_agents}
+            onChange={(inherit_global_agents) =>
+              setForm((current) => ({ ...current, inherit_global_agents }))
+            }
+          />
           {!form.inherit_global_agents && (
             <Field label={t('project.boundAgents')} hint={t('project.boundAgentsHint')}>
               <MultiSelect
@@ -443,36 +437,35 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
               }
             />
           </Field>
-          <div className="flex items-center justify-between gap-4 border-t-[0.5px] border-divider-subtle pt-3">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <div className="flex items-center gap-1.5">
-                <span className="text-text-primary system-sm-medium">
-                  {t('project.allowWorkspaceDangerousMode')}
-                </span>
-                {form.allow_workspace_dangerous_mode && (
-                  <Badge tone="orange" icon="icon-[ri--shield-flash-line]">
-                    {t('agent.dangerValue')}
-                  </Badge>
-                )}
-              </div>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('project.allowWorkspaceDangerousModeHint')}
-              </span>
-            </div>
-            <Switch
-              checked={form.allow_workspace_dangerous_mode}
-              onChange={(allow_workspace_dangerous_mode) =>
-                setForm((current) => ({ ...current, allow_workspace_dangerous_mode }))
-              }
-            />
-          </div>
-        </FieldGroup>
-      </Panel>
+          <SettingSwitch
+            title={t('project.allowWorkspaceDangerousMode')}
+            description={t('project.allowWorkspaceDangerousModeHint')}
+            badge={
+              form.allow_workspace_dangerous_mode ? (
+                <Badge tone="orange" icon="icon-[ri--shield-flash-line]">
+                  {t('agent.dangerValue')}
+                </Badge>
+              ) : undefined
+            }
+            checked={form.allow_workspace_dangerous_mode}
+            onChange={(allow_workspace_dangerous_mode) =>
+              setForm((current) => ({ ...current, allow_workspace_dangerous_mode }))
+            }
+          />
+        </SettingsSection>
 
-      <Panel className="p-5">
-        <FieldGroup
+        <SettingsSection
+          icon="icon-[ri--equalizer-line]"
+          iconTone="neutral"
           title={t('project.overridesTitle')}
           description={t('project.overridesDescription')}
+          badge={
+            effectiveAgents.length > 0 ? (
+              <Badge tone="gray">
+                <span className="tabular-nums">{effectiveAgents.length}</span>
+              </Badge>
+            ) : undefined
+          }
         >
           {effectiveAgents.length === 0 ? (
             <EmptyState
@@ -483,7 +476,7 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
               }
             />
           ) : (
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-2.5">
               {effectiveAgents.map((agent) => (
                 <OverrideCard
                   key={agent.id}
@@ -497,15 +490,22 @@ export function ProjectAiSection({ projectId, onDirtyChange }: PluginProjectSett
               ))}
             </div>
           )}
-        </FieldGroup>
-      </Panel>
+        </SettingsSection>
 
-      <PatExamples
-        projectId={projectId}
-        agentId={form.default_agent_id || effectiveAgents[0]?.id || '<agent_id>'}
-      />
+        <PatExamples
+          projectId={projectId}
+          agentId={form.default_agent_id || effectiveAgents[0]?.id || '<agent_id>'}
+        />
 
-      <SaveBar dirty={dirty} loading={saveMutation.isPending} label={t('save')} onSave={save} />
-    </div>
+        <SaveBar
+          dirty={dirty}
+          loading={saveMutation.isPending}
+          label={t('save')}
+          resetLabel={t('common.reset')}
+          onSave={save}
+          onReset={() => setForm(baseline)}
+        />
+      </div>
+    </SettingsQueryGuard>
   )
 }
