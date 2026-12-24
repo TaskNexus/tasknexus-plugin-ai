@@ -27,7 +27,7 @@ export function AgentCard({
   return (
     <Panel
       className={cn(
-        'flex flex-col gap-3 p-4 transition-colors',
+        'flex h-full flex-col justify-between gap-3 p-4 transition-colors',
         !agent.enabled && 'opacity-75',
       )}
     >
