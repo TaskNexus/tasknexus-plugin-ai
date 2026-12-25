@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import logging
-import threading
 from datetime import timedelta
 
-from django.db import close_old_connections, transaction
+from django.db import transaction
 from django.utils import timezone
 
 from .models import AgentRun, AgentRunEvent
@@ -12,11 +11,9 @@ from .runners import CLIENT_AGENT_TARGET_PREFIX, get_transport
 
 logger = logging.getLogger("django")
 
-SCAN_INTERVAL_SECONDS = 30
 HEARTBEAT_TIMEOUT_SECONDS = 90
 QUEUED_TIMEOUT_SECONDS = 600
 EVENT_RETENTION_HOURS = 24
-EVENT_CLEANUP_INTERVAL_SECONDS = 3600
 MAX_RESUME_ATTEMPTS = 5
 RESUMABLE_ACTIVE_TASK_STATUSES = frozenset({"PENDING", "DISPATCHED", "RUNNING"})
 RESUMABLE_TERMINAL_TASK_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT"})
@@ -146,21 +143,3 @@ def cleanup_old_events(now=None) -> int:
         run__finished_at__lt=now - timedelta(hours=EVENT_RETENTION_HOURS),
     ).delete()
     return deleted
-
-
-def run_reaper(stop_event: threading.Event) -> None:
-    last_cleanup = 0.0
-    elapsed = 0.0
-    while not stop_event.is_set():
-        try:
-            close_old_connections()
-            reap_orphan_runs()
-            if elapsed - last_cleanup >= EVENT_CLEANUP_INTERVAL_SECONDS or last_cleanup == 0.0:
-                cleanup_old_events()
-                last_cleanup = elapsed or 1.0
-        except Exception:
-            logger.exception("AI run reaper iteration failed")
-        finally:
-            close_old_connections()
-        stop_event.wait(SCAN_INTERVAL_SECONDS)
-        elapsed += SCAN_INTERVAL_SECONDS

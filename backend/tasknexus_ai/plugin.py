@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from plugin_system.base import (
-    PluginBackgroundWorker,
+    PluginPeriodicTask,
     PluginPermissionGroup,
     PluginUrlMount,
     PluginWorkflowSpecDoc,
@@ -18,7 +18,7 @@ PLUGIN_ID = "ai"
 class AiPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "TaskNexus AI"
-    version = "3.3.0"
+    version = "3.7.0"
     description = "通过 TaskNexus Agent 调度各平台 CLI Agent（由厂商插件提供），支持构建机账号管理、Agent 池调度、Web 对话、外部 PAT 接口与跨插件服务。"
 
     def get_django_apps(self) -> list[str]:
@@ -39,15 +39,20 @@ class AiPlugin(TaskNexusPlugin):
             PluginUrlMount(prefix="api/stream/public/ai/", urlconf="tasknexus_ai.public_stream_urls"),
         ]
 
-    def get_background_workers(self) -> list[PluginBackgroundWorker]:
-        from .reaper import run_reaper
-
+    def get_periodic_tasks(self) -> list[PluginPeriodicTask]:
         return [
-            PluginBackgroundWorker(
-                name="ai_run_reaper",
-                target=run_reaper,
-                description="回收心跳超时的 AI Agent 运行并清理过期事件",
-            )
+            PluginPeriodicTask(
+                name="reap_orphan_runs",
+                task="ai.reap_orphan_runs",
+                schedule_seconds=30,
+                description="回收心跳超时的 AI Agent 运行",
+            ),
+            PluginPeriodicTask(
+                name="cleanup_old_events",
+                task="ai.cleanup_old_events",
+                schedule_seconds=3600,
+                description="清理过期的 AI Agent 运行事件",
+            ),
         ]
 
     def get_global_config_handler(self):
