@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from plugin_system.base import (
+    PluginCleanupProvider,
     PluginPeriodicTask,
     PluginPermissionGroup,
     PluginUrlMount,
@@ -109,6 +110,16 @@ class AiPlugin(TaskNexusPlugin):
                 ),
             )
         ]
+
+    def get_cleanup_providers(self) -> list[PluginCleanupProvider]:
+        from .cleanup import build_ai_cleanup_providers
+
+        return build_ai_cleanup_providers()
+
+    def on_task_deleted(self, task) -> None:
+        from .cleanup import handle_task_deleted
+
+        handle_task_deleted(task)
 
     def on_task_terminal(self, task, final_status: str) -> None:
         if final_status not in {"REVOKED", "FAILED"} or not getattr(task, "pipeline_id", ""):
