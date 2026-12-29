@@ -34,6 +34,7 @@ export function MessageList({
                 key={item.key}
                 content={item.content}
                 commentedBy={item.commentedBy}
+                commentedByAvatarUrl={item.commentedByAvatarUrl}
               />
             ) : item.kind === 'assistant' ? (
               <AssistantTurnMessage

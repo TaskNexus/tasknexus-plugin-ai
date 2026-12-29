@@ -8,6 +8,7 @@ from typing import Any
 from django.db import transaction
 from django.utils import timezone
 from plugin_system.crypto import decrypt_secret
+from plugin_system.sdk.avatars import get_user_avatar_url
 from rest_framework.exceptions import PermissionDenied
 from tasks.models import TaskInstance
 
@@ -96,6 +97,7 @@ def _user_display(user) -> dict[str, Any] | None:
         "id": user.id,
         "username": user.username,
         "display_name": full_name or user.username,
+        "avatar_url": get_user_avatar_url(user),
     }
 
 

@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router'
 import {
   Alert,
+  Avatar,
   Badge,
   Button,
   Input,
@@ -420,13 +421,25 @@ export default function PipelineSessionChatPage() {
             <Alert
               tone={detail.state === 'APPROVED' ? 'success' : 'error'}
               title={
-                detail.decision_source === 'timeout'
-                  ? detail.state === 'APPROVED'
+                detail.decision_source === 'timeout' ? (
+                  detail.state === 'APPROVED'
                     ? '等待超时，已按当前方案自动通过'
                     : '等待超时，已按策略自动驳回'
-                  : detail.state === 'APPROVED'
-                    ? `已由 ${detail.decided_by?.display_name || '成员'} 确认放行`
-                    : `已由 ${detail.decided_by?.display_name || '成员'} 驳回`
+                ) : (
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <span>已由</span>
+                    {detail.decided_by && (
+                      <Avatar
+                        name={detail.decided_by.display_name || detail.decided_by.username}
+                        src={detail.decided_by.avatar_url}
+                        size={16}
+                        className="rounded-full"
+                      />
+                    )}
+                    <span>{detail.decided_by?.display_name || '成员'}</span>
+                    <span>{detail.state === 'APPROVED' ? '确认放行' : '驳回'}</span>
+                  </span>
+                )
               }
             >
               {detail.decision_comment || '节点已结束，本页面为只读归档记录。'}

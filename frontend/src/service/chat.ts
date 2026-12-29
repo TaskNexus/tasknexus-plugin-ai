@@ -164,6 +164,7 @@ export type PipelineSessionUserBrief = {
   id: number
   username: string
   display_name: string
+  avatar_url?: string
 }
 
 export type PipelineSessionDetail = {

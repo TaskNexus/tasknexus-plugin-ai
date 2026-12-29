@@ -38,7 +38,7 @@ export type AssistantTurn = {
 }
 
 export type ChatItem =
-  | { kind: 'user'; key: string; content: string; commentedBy?: string }
+  | { kind: 'user'; key: string; content: string; commentedBy?: string; commentedByAvatarUrl?: string }
   | { kind: 'assistant'; key: string; turn: AssistantTurn }
   | { kind: 'notice'; key: string; tone: 'error' | 'info'; content: string }
 
@@ -280,10 +280,13 @@ export function itemsFromHistory(messages: ChatHistoryMessage[]): ChatItem[] {
         if (!message.content.trim()) return []
         const metadata = (message.metadata ?? {}) as Record<string, unknown>
         const rawCommenter = metadata.commented_by as
-          | { display_name?: string; username?: string }
+          | { display_name?: string; username?: string; avatar_url?: string }
           | undefined
         const commentedBy = rawCommenter
           ? String(rawCommenter.display_name || rawCommenter.username || '').trim()
+          : ''
+        const commentedByAvatarUrl = rawCommenter
+          ? String(rawCommenter.avatar_url || '').trim()
           : ''
         return [
           {
@@ -291,6 +294,7 @@ export function itemsFromHistory(messages: ChatHistoryMessage[]): ChatItem[] {
             key,
             content: message.content,
             ...(commentedBy ? { commentedBy } : {}),
+            ...(commentedByAvatarUrl ? { commentedByAvatarUrl } : {}),
           },
         ]
       }

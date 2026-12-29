@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Alert, Badge, Spinner, cn } from '@tasknexus/plugin-sdk'
+import { Alert, Avatar, Badge, Spinner, cn } from '@tasknexus/plugin-sdk'
 import type { KnowledgeCitation, RunUsage } from '@/service/chat'
 import { toolShortName } from '../chat-messages'
 import { visibleParts, type AssistantTurn, type ToolCallView } from '../run-reducer'
@@ -28,15 +28,22 @@ function Chevron({ open }: { open: boolean }) {
 export function UserMessage({
   content,
   commentedBy,
+  commentedByAvatarUrl,
 }: {
   content: string
   commentedBy?: string
+  commentedByAvatarUrl?: string
 }) {
   return (
     <div className="flex flex-col items-end gap-1">
       {commentedBy && (
-        <span className="inline-flex items-center gap-1 px-1 text-text-tertiary system-2xs-medium">
-          <span className="icon-[ri--user-3-line] size-3" />
+        <span className="inline-flex items-center gap-1.5 px-1 text-text-tertiary system-2xs-medium">
+          <Avatar
+            name={commentedBy}
+            src={commentedByAvatarUrl}
+            size={16}
+            className="rounded-full"
+          />
           {commentedBy}
         </span>
       )}
