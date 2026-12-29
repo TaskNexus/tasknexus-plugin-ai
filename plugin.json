@@ -1,7 +1,7 @@
 {
   "id": "ai",
   "name": "TaskNexus AI",
-  "version": "3.8.1",
+  "version": "3.8.2",
   "description": "调度各平台 CLI Agent（Claude Code、Codex、Gemini 等，由厂商插件提供），提供 Web 对话、外部 PAT 接口与跨插件服务。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-ai",
@@ -18,12 +18,85 @@
     "entry": "tasknexus_ai.plugin:AiPlugin",
     "app_label": "chat",
     "python_path": "backend",
-    "requirements": "backend/requirements.txt"
+    "requirements": "backend/requirements.txt",
+    "binary": "bin/tasknexus-plugin-ai-worker"
   },
   "frontend": {
     "entry": "frontend/dist/index.js",
     "styles": [
       "frontend/dist/style.css"
     ]
-  }
+  },
+  "runtime": "http_worker",
+  "permissions": {
+    "agent.chat": "REPORTER",
+    "agent.run": "DEVELOPER"
+  },
+  "services": [
+    "ai.agents",
+    "ai.runtime",
+    "ai.pipeline_sessions",
+    "ai.model_groups",
+    "ai.mcp_servers",
+    "agent.module_provider.ai_runtime"
+  ],
+  "api_mounts": [
+    "/api/chat",
+    "/api/ai",
+    "/api/public/ai",
+    "/api/stream/ai",
+    "/api/stream/public/ai"
+  ],
+  "components": [
+    {
+      "code": "ai_agent_run",
+      "name": "AI Agent 执行",
+      "category": "AI",
+      "version": "1.0.0",
+      "description": "在工作流中运行持久化 AI Agent 会话，支持工具调用检查点与人工澄清恢复",
+      "inputs_schema": {
+        "type": "object",
+        "required": [
+          "prompt"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "execution_mode": {
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "type": "string"
+          },
+          "interactive_mode": {
+            "type": "string"
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
 }
