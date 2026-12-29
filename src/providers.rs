@@ -1,0 +1,694 @@
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+use futures::future::join_all;
+use serde_json::{Map, Value, json};
+use sqlx::{PgPool, Row};
+
+pub const KNOWN_WASM_PROVIDERS: [(&str, &str); 8] = [
+    ("ai_antigravity", "antigravity"),
+    ("ai_claude", "claude"),
+    ("ai_codebuddy", "codebuddy"),
+    ("ai_codex", "codex"),
+    ("ai_cursor", "cursor"),
+    ("ai_deepseek", "deepseek"),
+    ("ai_gemini", "gemini"),
+    ("ai_kiro", "kiro"),
+];
+
+const PROVIDER_SERVICE_PREFIX: &str = "ai.provider.";
+const ALLOWED_AUTH_MODES: [&str; 3] = ["browser_oauth", "api_key", "adc"];
+const ALLOWED_AUTH_FLOWS: [&str; 3] = ["browser_code", "browser_poll", "device_code"];
+const ALLOWED_EXECUTION_MODES: [&str; 3] = ["read_only", "workspace_edit", "auto"];
+const ALLOWED_REASONING_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
+
+pub fn default_provider_icon(provider_key: &str) -> &'static str {
+    match provider_key {
+        "antigravity" => "icon-[ri--planet-line]",
+        "claude" => "icon-[ri--claude-line]",
+        "codex" => "icon-[ri--openai-line]",
+        "cursor" => "icon-[ri--cursor-ai-line]",
+        "deepseek" => "icon-[ri--deepseek-line]",
+        "gemini" => "icon-[ri--gemini-line]",
+        "kiro" => "icon-[ri--ghost-line]",
+        _ => "",
+    }
+}
+
+fn default_provider_display_name(provider_key: &str) -> &'static str {
+    match provider_key {
+        "antigravity" => "Antigravity",
+        "claude" => "Claude Code",
+        "codebuddy" => "CodeBuddy",
+        "codex" => "Codex",
+        "cursor" => "Cursor",
+        "deepseek" => "DeepSeek",
+        "gemini" => "Gemini",
+        "kiro" => "Kiro",
+        _ => "",
+    }
+}
+
+fn default_provider_executable(provider_key: &str) -> &'static str {
+    match provider_key {
+        "antigravity" => "agy",
+        "claude" => "claude",
+        "codebuddy" => "codebuddy",
+        "codex" => "codex",
+        "cursor" => "cursor-agent",
+        "deepseek" => "dsh",
+        "gemini" => "gemini",
+        "kiro" => "kiro-cli",
+        _ => "",
+    }
+}
+
+fn default_option_dangerous_values(option_key: &str, values: &[String]) -> Vec<Value> {
+    let mut dangerous = Vec::new();
+    for candidate in values {
+        if matches!(
+            (option_key, candidate.as_str()),
+            ("permission_mode", "danger-full-access")
+                | ("permission_mode", "bypassPermissions")
+                | ("approval_mode", "yolo")
+                | ("sandbox", "danger-full-access")
+        ) {
+            dangerous.push(Value::String(candidate.clone()));
+        }
+    }
+    dangerous
+}
+
+fn normalize_credential_fields(raw_fields: Option<&Value>, legacy_secret_keys: &[String]) -> Vec<Value> {
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(items) = raw_fields.and_then(Value::as_array) {
+        if !items.is_empty() {
+            for item in items {
+                let Some(object) = item.as_object() else {
+                    continue;
+                };
+                let key = object
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if key.is_empty() || !seen.insert(key.clone()) {
+                    continue;
+                }
+                let raw_type = object
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("secret")
+                    .trim();
+                let field_type = match raw_type {
+                    "secret" | "url" | "text" | "select" => raw_type,
+                    _ => "text",
+                };
+                let label = object
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(&key)
+                    .to_string();
+                let placeholder = object
+                    .get("placeholder")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let description = object
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut entry = Map::new();
+                entry.insert("key".to_string(), Value::String(key));
+                entry.insert("label".to_string(), Value::String(label));
+                entry.insert("type".to_string(), Value::String(field_type.to_string()));
+                entry.insert("placeholder".to_string(), Value::String(placeholder));
+                entry.insert("description".to_string(), Value::String(description));
+                if field_type == "select" {
+                    let choices = normalize_choices(object.get("choices"), object.get("options"));
+                    let default_value = object
+                        .get("default")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    entry.insert("choices".to_string(), Value::Array(choices));
+                    entry.insert("default".to_string(), Value::String(default_value));
+                }
+                normalized.push(Value::Object(entry));
+            }
+            return normalized;
+        }
+    }
+    for key in legacy_secret_keys {
+        let cleaned = key.trim();
+        if cleaned.is_empty() || !seen.insert(cleaned.to_string()) {
+            continue;
+        }
+        normalized.push(json!({
+            "key": cleaned,
+            "label": cleaned,
+            "type": "secret",
+            "placeholder": "",
+            "description": ""
+        }));
+    }
+    normalized
+}
+
+fn normalize_choices(raw_choices: Option<&Value>, raw_options: Option<&Value>) -> Vec<Value> {
+    if let Some(items) = raw_choices.and_then(Value::as_array) {
+        let mut choices = Vec::new();
+        for item in items {
+            if let Some(object) = item.as_object() {
+                let value = object
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let label = object
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or(&value)
+                    .to_string();
+                choices.push(json!({ "value": value, "label": label }));
+            }
+        }
+        if !choices.is_empty() {
+            return choices;
+        }
+    }
+    let mut choices = Vec::new();
+    if let Some(items) = raw_options.and_then(Value::as_array) {
+        for item in items {
+            let value = item.as_str().unwrap_or("").to_string();
+            choices.push(json!({ "value": value, "label": value }));
+        }
+    }
+    choices
+}
+
+fn normalize_option_fields(raw_fields: Option<&Value>) -> Vec<Value> {
+    let mut normalized = Vec::new();
+    let Some(items) = raw_fields.and_then(Value::as_array) else {
+        return normalized;
+    };
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let key = object
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let field_type = object
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("string")
+            .trim()
+            .to_string();
+        let label = object
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(&key)
+            .to_string();
+        let scope = match object.get("scope").and_then(Value::as_str).unwrap_or("runtime") {
+            "agent" => "agent",
+            _ => "runtime",
+        };
+        let description = object
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut entry = Map::new();
+        entry.insert("key".to_string(), Value::String(key.clone()));
+        entry.insert("label".to_string(), Value::String(label));
+        entry.insert("type".to_string(), Value::String(field_type.clone()));
+        entry.insert("scope".to_string(), Value::String(scope.to_string()));
+        if field_type == "select" {
+            let choices = normalize_choices(object.get("choices"), object.get("options"));
+            let choice_values: Vec<String> = choices
+                .iter()
+                .filter_map(|choice| choice.get("value").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            let default_value = object.get("default").cloned().unwrap_or_else(|| {
+                choice_values
+                    .first()
+                    .cloned()
+                    .map(Value::String)
+                    .unwrap_or_else(|| Value::String(String::new()))
+            });
+            let dangerous_values = object
+                .get("dangerous_values")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_else(|| default_option_dangerous_values(&key, &choice_values));
+            entry.insert("choices".to_string(), Value::Array(choices));
+            entry.insert("default".to_string(), default_value);
+            entry.insert("dangerous_values".to_string(), Value::Array(dangerous_values));
+        } else if field_type == "bool" {
+            let default_value = object.get("default").cloned().unwrap_or(Value::Bool(false));
+            entry.insert("default".to_string(), default_value);
+            if let Some(dangerous) = object.get("dangerous").and_then(Value::as_bool) {
+                entry.insert("dangerous".to_string(), Value::Bool(dangerous));
+            } else if matches!(key.as_str(), "skip_permissions" | "force" | "trust_all_tools") {
+                entry.insert("dangerous".to_string(), Value::Bool(true));
+            }
+        } else {
+            let default_value = object
+                .get("default")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()));
+            entry.insert("default".to_string(), default_value);
+        }
+        entry.insert("description".to_string(), Value::String(description));
+        normalized.push(Value::Object(entry));
+    }
+    normalized
+}
+
+fn normalize_supported_presets(raw_presets: Option<&Value>) -> Value {
+    let mut result = Map::new();
+    let Some(object) = raw_presets.and_then(Value::as_object) else {
+        return Value::Object(result);
+    };
+    for (preset_key, allowed) in [
+        ("execution_mode", ALLOWED_EXECUTION_MODES.as_slice()),
+        ("reasoning_effort", ALLOWED_REASONING_EFFORTS.as_slice()),
+    ] {
+        let Some(raw_values) = object.get(preset_key).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut values = Vec::new();
+        let mut seen = HashSet::new();
+        for item in raw_values {
+            let Some(text) = item.as_str().map(str::trim) else {
+                continue;
+            };
+            if allowed.contains(&text) && seen.insert(text.to_string()) {
+                values.push(Value::String(text.to_string()));
+            }
+        }
+        if !values.is_empty() {
+            result.insert(preset_key.to_string(), Value::Array(values));
+        }
+    }
+    Value::Object(result)
+}
+
+fn normalize_auth(raw_auth: Option<&Value>, credential_fields: &[Value]) -> Value {
+    let auth_object = raw_auth.and_then(Value::as_object);
+    let mut modes = Vec::new();
+    if let Some(raw_modes) = auth_object
+        .and_then(|object| object.get("modes"))
+        .and_then(Value::as_array)
+    {
+        for mode in raw_modes {
+            let cleaned = mode.as_str().unwrap_or("").trim();
+            if ALLOWED_AUTH_MODES.contains(&cleaned) && !modes.iter().any(|existing| existing == cleaned)
+            {
+                modes.push(cleaned.to_string());
+            }
+        }
+    }
+    let login_argv_present = auth_object
+        .and_then(|object| object.get("login_argv"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    let status_argv_present = auth_object
+        .and_then(|object| object.get("status_argv"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    let logout_argv_present = auth_object
+        .and_then(|object| object.get("logout_argv"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if modes.is_empty() {
+        if login_argv_present {
+            modes.push("browser_oauth".to_string());
+        }
+        if !credential_fields.is_empty() || modes.is_empty() {
+            modes.push("api_key".to_string());
+        }
+    }
+    let raw_default = auth_object
+        .and_then(|object| object.get("default_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let default_mode = if modes.iter().any(|item| item == raw_default) {
+        raw_default.to_string()
+    } else {
+        modes[0].clone()
+    };
+
+    let raw_browser = auth_object
+        .and_then(|object| object.get("browser_login"))
+        .and_then(Value::as_object);
+    let supported = raw_browser
+        .and_then(|object| object.get("supported"))
+        .and_then(Value::as_bool)
+        .unwrap_or(login_argv_present);
+    let raw_flow = raw_browser
+        .and_then(|object| object.get("flow"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            auth_object
+                .and_then(|object| object.get("login_flow"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("browser_code")
+        .trim();
+    let flow = if ALLOWED_AUTH_FLOWS.contains(&raw_flow) {
+        raw_flow
+    } else {
+        "browser_code"
+    };
+    let label = raw_browser
+        .and_then(|object| object.get("label"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let description = raw_browser
+        .and_then(|object| object.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let input_placeholder = raw_browser
+        .and_then(|object| object.get("input_placeholder"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let supports_status = raw_browser
+        .and_then(|object| object.get("supports_status"))
+        .and_then(Value::as_bool)
+        .unwrap_or(status_argv_present);
+    let supports_logout = raw_browser
+        .and_then(|object| object.get("supports_logout"))
+        .and_then(Value::as_bool)
+        .unwrap_or(logout_argv_present);
+    let options = raw_browser
+        .and_then(|object| object.get("options"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    json!({
+        "modes": modes,
+        "default_mode": default_mode,
+        "browser_login": {
+            "supported": supported,
+            "flow": flow,
+            "label": label,
+            "description": description,
+            "input_placeholder": input_placeholder,
+            "supports_status": supports_status,
+            "supports_logout": supports_logout,
+            "options": options
+        }
+    })
+}
+
+pub fn normalize_provider_metadata(raw: &Value, key: &str) -> Value {
+    let object = raw.as_object();
+    let provider_key = object
+        .and_then(|map| map.get("provider"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(key)
+        .trim()
+        .to_string();
+    let fallback_display = default_provider_display_name(&provider_key);
+    let display_name = object
+        .and_then(|map| map.get("display_name"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(if fallback_display.is_empty() {
+            &provider_key
+        } else {
+            fallback_display
+        })
+        .to_string();
+    let icon = object
+        .and_then(|map| map.get("icon"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| default_provider_icon(&provider_key))
+        .to_string();
+    let fallback_executable = default_provider_executable(&provider_key);
+    let default_executable = object
+        .and_then(|map| map.get("default_executable"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(if fallback_executable.is_empty() {
+            &provider_key
+        } else {
+            fallback_executable
+        })
+        .to_string();
+    let default_runner = object
+        .and_then(|map| map.get("default_runner"))
+        .and_then(Value::as_str)
+        .unwrap_or("direct")
+        .to_string();
+    let supports_native_session = object
+        .and_then(|map| map.get("supports_native_session"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_model_override = object
+        .and_then(|map| map.get("supports_model_override"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_dynamic_mcp = object
+        .and_then(|map| map.get("supports_dynamic_mcp"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_dynamic_models = object
+        .and_then(|map| map.get("supports_dynamic_models"))
+        .and_then(Value::as_bool)
+        .unwrap_or(supports_model_override && provider_key != "kiro");
+    let suggested_models: Vec<Value> = object
+        .and_then(|map| map.get("suggested_models"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(|text| Value::String(text.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let legacy_secret_keys: Vec<String> = object
+        .and_then(|map| map.get("secret_env_keys"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let credential_fields = normalize_credential_fields(
+        object.and_then(|map| map.get("credential_fields")),
+        &legacy_secret_keys,
+    );
+    let secret_env_keys: Vec<Value> = credential_fields
+        .iter()
+        .filter(|field| field.get("type").and_then(Value::as_str) == Some("secret"))
+        .filter_map(|field| {
+            field
+                .get("key")
+                .and_then(Value::as_str)
+                .map(|key_name| Value::String(key_name.to_string()))
+        })
+        .collect();
+    let auth = normalize_auth(object.and_then(|map| map.get("auth")), &credential_fields);
+    let option_fields = normalize_option_fields(object.and_then(|map| map.get("option_fields")));
+    let supported_presets =
+        normalize_supported_presets(object.and_then(|map| map.get("supported_presets")));
+
+    json!({
+        "provider": provider_key,
+        "display_name": display_name,
+        "icon": icon,
+        "default_executable": default_executable,
+        "default_runner": default_runner,
+        "supports_native_session": supports_native_session,
+        "supports_model_override": supports_model_override,
+        "supports_dynamic_mcp": supports_dynamic_mcp,
+        "supported_presets": supported_presets,
+        "suggested_models": suggested_models,
+        "credential_fields": credential_fields,
+        "secret_env_keys": secret_env_keys,
+        "auth": auth,
+        "option_fields": option_fields,
+        "supports_dynamic_models": supports_dynamic_models,
+        "enabled": true
+    })
+}
+
+pub fn split_runtime_option_fields(metadata: &Value) -> Vec<Value> {
+    metadata
+        .get("option_fields")
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter(|field| {
+                    field.get("key").and_then(Value::as_str).is_some_and(|k| !k.is_empty())
+                        && field.get("scope").and_then(Value::as_str) != Some("agent")
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn discover_providers(
+    pool: &PgPool,
+    http_client: &reqwest::Client,
+    host_url: &str,
+) -> BTreeMap<String, Value> {
+    let mut enabled_from_database: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut disabled_plugins: HashSet<String> = HashSet::new();
+
+    if let Ok(rows) = sqlx::query(
+        "SELECT plugin_id, enabled, name, manifest
+         FROM public.plugin_system_installedplugin
+         ORDER BY plugin_id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        for row in rows {
+            let plugin_id: String = row.try_get("plugin_id").unwrap_or_default();
+            let enabled: bool = row.try_get("enabled").unwrap_or(false);
+            let display_name: String = row.try_get("name").unwrap_or_default();
+            let manifest: Value = row.try_get("manifest").unwrap_or_else(|_| json!({}));
+            if !enabled {
+                disabled_plugins.insert(plugin_id);
+                continue;
+            }
+            let mut matched_key = None;
+            if let Some(services) = manifest.get("services").and_then(Value::as_array) {
+                for service in services {
+                    if let Some(name) = service.as_str() {
+                        if let Some(provider_key) = name.strip_prefix(PROVIDER_SERVICE_PREFIX) {
+                            if !provider_key.trim().is_empty() {
+                                matched_key = Some(provider_key.trim().to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if matched_key.is_none() {
+                if let Some(provider_key) = plugin_id.strip_prefix("ai_") {
+                    if !provider_key.trim().is_empty() {
+                        matched_key = Some(provider_key.trim().to_string());
+                    }
+                }
+            }
+            if let Some(provider_key) = matched_key {
+                enabled_from_database.insert(provider_key, (plugin_id, display_name));
+            }
+        }
+    }
+
+    let mut candidates: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    for (provider_key, (plugin_id, display_name)) in &enabled_from_database {
+        candidates.insert(
+            provider_key.clone(),
+            (plugin_id.clone(), Some(display_name.clone())),
+        );
+    }
+    for (plugin_id, provider_key) in KNOWN_WASM_PROVIDERS {
+        if !disabled_plugins.contains(plugin_id) && !candidates.contains_key(provider_key) {
+            candidates.insert(provider_key.to_string(), (plugin_id.to_string(), None));
+        }
+    }
+
+    let trimmed_host = host_url.trim().trim_end_matches('/');
+    let probe_futures: Vec<_> = candidates
+        .iter()
+        .map(|(provider_key, (plugin_id, _))| {
+            let client = http_client.clone();
+            let host = trimmed_host.to_string();
+            let key = provider_key.clone();
+            let current_plugin_id = plugin_id.clone();
+            async move {
+                if host.is_empty() {
+                    return (key, None, false);
+                }
+                let service_url = format!("{host}/_internal/host/services/{PROVIDER_SERVICE_PREFIX}{key}/call");
+                match client
+                    .post(&service_url)
+                    .timeout(Duration::from_secs(3))
+                    .json(&json!({ "method": "get_metadata", "payload": {} }))
+                    .send()
+                    .await
+                {
+                    Ok(response) if response.status().is_success() => {
+                        let parsed = response.json::<Value>().await.ok();
+                        return (key, parsed, true);
+                    }
+                    Ok(_) => {
+                        let wasm_url =
+                            format!("{host}/_internal/host/wasm/{current_plugin_id}/get_metadata");
+                        if let Ok(wasm_response) = client
+                            .post(&wasm_url)
+                            .timeout(Duration::from_secs(3))
+                            .json(&json!({}))
+                            .send()
+                            .await
+                        {
+                            if wasm_response.status().is_success() {
+                                let parsed = wasm_response.json::<Value>().await.ok();
+                                return (key, parsed, true);
+                            }
+                        }
+                        return (key, None, true);
+                    }
+                    Err(_) => return (key, None, false),
+                }
+            }
+        })
+        .collect();
+
+    let probe_results = join_all(probe_futures).await;
+    let mut providers = BTreeMap::new();
+    for (provider_key, maybe_raw, host_reachable) in probe_results {
+        if let Some(raw_metadata) = maybe_raw {
+            providers.insert(
+                provider_key.clone(),
+                normalize_provider_metadata(&raw_metadata, &provider_key),
+            );
+        } else if !host_reachable {
+            if let Some((_, display_name)) = enabled_from_database.get(&provider_key) {
+                let fallback = json!({
+                    "provider": provider_key,
+                    "display_name": display_name,
+                    "default_executable": default_provider_executable(&provider_key),
+                    "supports_native_session": true,
+                    "supports_model_override": true,
+                    "supports_dynamic_mcp": provider_key != "kiro",
+                });
+                providers.insert(
+                    provider_key.clone(),
+                    normalize_provider_metadata(&fallback, &provider_key),
+                );
+            }
+        }
+    }
+    providers
+}
