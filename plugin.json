@@ -1,8 +1,8 @@
 {
   "id": "ai",
   "name": "TaskNexus AI",
-  "version": "3.8.3",
-  "description": "调度各平台 CLI Agent（Claude Code、Codex、Gemini 等，由厂商插件提供），提供 Web 对话、外部 PAT 接口与跨插件服务。",
+  "version": "3.8.4",
+  "description": "通过 TaskNexus Agent 调度各平台 CLI Agent（由厂商插件提供），支持构建机账号管理、Agent 池调度、Web 对话、外部 PAT 接口与跨插件服务。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-ai",
   "icon": "_assets/icon.svg",
@@ -32,12 +32,32 @@
     "agent.chat": "REPORTER",
     "agent.run": "DEVELOPER"
   },
+  "permission_groups": [
+    {
+      "key": "agent",
+      "label_zh": "AI 助手",
+      "label_en": "AI Assistant",
+      "permissions": [
+        {
+          "key": "agent.chat",
+          "default_role": "REPORTER",
+          "label_zh": "访问 AI 对话",
+          "label_en": "Access AI chat"
+        },
+        {
+          "key": "agent.run",
+          "default_role": "DEVELOPER",
+          "label_zh": "发起 AI Agent 运行",
+          "label_en": "Run AI agents"
+        }
+      ]
+    }
+  ],
   "services": [
     "ai.agents",
     "ai.runtime",
     "ai.pipeline_sessions",
-    "ai.model_groups",
-    "ai.mcp_servers",
+    "ai.run_cleanup.pipeline_platform_token",
     "agent.module_provider.ai_runtime"
   ],
   "api_mounts": [
@@ -47,13 +67,69 @@
     "/api/stream/ai",
     "/api/stream/public/ai"
   ],
+  "pat_only_routes": [
+    "/api/public/ai",
+    "/api/stream/public/ai"
+  ],
+  "periodic_tasks": [
+    {
+      "name": "reap_orphan_runs",
+      "task": "ai.reap_orphan_runs",
+      "schedule_seconds": 30,
+      "description": "回收心跳超时的 AI Agent 运行"
+    },
+    {
+      "name": "cleanup_old_events",
+      "task": "ai.cleanup_old_events",
+      "schedule_seconds": 3600,
+      "description": "清理过期的 AI Agent 运行事件"
+    }
+  ],
+  "cleanup_providers": [
+    {
+      "key": "agent_runs",
+      "name_zh": "历史 AI Agent 运行与事件流",
+      "name_en": "Historical AI Agent Runs & Events",
+      "description_zh": "清理超过保留天数的终态 AgentRun 及其关联事件流，释放数据库存储空间。",
+      "description_en": "Delete terminal AgentRun records and cascaded AgentRunEvent streams past retention.",
+      "default_enabled": true,
+      "default_retention_days": 60,
+      "min_retention_days": 7,
+      "max_retention_days": 3650,
+      "supports_keep_min": false,
+      "guard_note_zh": "排队中、运行中以及关联活跃工作流人工确认节点的 AI 运行绝不会被清理。",
+      "guard_note_en": "Queued, running, and active pipeline-node AgentRuns are never deleted."
+    },
+    {
+      "key": "chat_sessions",
+      "name_zh": "过期 AI 对话会话",
+      "name_en": "Stale AI Chat Sessions",
+      "description_zh": "默认关闭；开启后清理长期未更新的历史对话会话及消息记录。",
+      "description_en": "Disabled by default; deletes inactive chat sessions and messages past retention.",
+      "default_enabled": false,
+      "default_retention_days": 180,
+      "min_retention_days": 14,
+      "max_retention_days": 3650,
+      "supports_keep_min": false,
+      "guard_note_zh": "包含活跃运行或关联活跃工作流节点的会话绝不会被清理。",
+      "guard_note_en": "Sessions with active runs or active pipeline nodes are never deleted."
+    }
+  ],
+  "workflow_spec_docs": [
+    {
+      "title": "AI Agent Pipeline Components",
+      "order": 35,
+      "markdown": "Components provided by the `ai` plugin:\n- `ai_agent_run`: Execute a project AI Agent with optional `agent_id`, `model`, `execution_mode`, `reasoning_effort`, `options`, dynamic `mcp_servers`, `enable_platform_mcp`, `run_in_workspace` (runs local CLI in the active client-agent workspace using that agent's AI machine account; full CLI stream output is also visible in client-agent task logs and defaults to `read_only`), `autotest_device_id`, `interactive_mode` (`auto` / `on_decision` / `always`), `human_wait_timeout_seconds` (max 300), and `timeout_action` (`approve_current` / `reject`), returning `run_id`, `session_id`, `chat_url`, `interaction_state`, `decision_comment`, `decision_source`, `turn_count`, `content`, `usage`, `native_session_id`, and `status`."
+    }
+  ],
   "components": [
     {
       "code": "ai_agent_run",
-      "name": "AI Agent 执行",
+      "name": "运行 AI Agent",
       "category": "AI",
-      "version": "3.8.3",
-      "description": "在工作流中运行持久化 AI Agent 会话，支持工具调用检查点与人工澄清恢复",
+      "version": "3.8.4",
+      "description": "在工作流中调用项目配置的 AI Agent，支持模型选择、客户端工作区本地 CLI 运行与运行期人工多轮对话确认。",
+      "icon": "icon-[ri--sparkling-2-line]",
       "inputs_schema": {
         "type": "object",
         "required": [
@@ -61,22 +137,92 @@
         ],
         "properties": {
           "agent_id": {
-            "type": "string"
+            "type": "string",
+            "title": "Agent ID",
+            "description": "留空使用项目默认 AI Agent"
           },
           "prompt": {
-            "type": "string"
+            "type": "string",
+            "title": "提示词",
+            "description": "发送给 AI Agent 的任务指令"
           },
           "model": {
-            "type": "string"
+            "type": "string",
+            "title": "模型",
+            "description": "可选，覆盖 Agent 默认模型"
           },
           "execution_mode": {
-            "type": "string"
+            "type": "string",
+            "title": "执行模式",
+            "description": "可选跨厂商权限预设：default / read_only / workspace_edit / auto"
           },
           "reasoning_effort": {
-            "type": "string"
+            "type": "string",
+            "title": "推理强度",
+            "description": "可选跨厂商推理强度预设：default / low / medium / high / max"
+          },
+          "options": {
+            "type": "object",
+            "title": "运行选项",
+            "description": "可选，透传厂商原生运行期 options（JSON 对象）"
+          },
+          "mcp_servers": {
+            "type": "array",
+            "title": "动态 MCP 列表",
+            "description": "可选，按次挂载的 HTTP MCP 服务列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "external_session_key": {
+            "type": "string",
+            "title": "外部会话键",
+            "description": "可选，用于同一流水线多节点复用上下文"
+          },
+          "enable_platform_mcp": {
+            "type": "boolean",
+            "title": "挂载平台 MCP",
+            "description": "开启后为本次运行临时签发任务令牌并挂载 TaskNexus 平台 MCP"
+          },
+          "platform_mcp_tools": {
+            "type": "string",
+            "title": "平台 MCP 工具白名单",
+            "description": "可选，逗号分隔的平台 MCP 工具名或 * 通配符（如 autotest_perf_*）；留空暴露全部工具"
+          },
+          "run_in_workspace": {
+            "type": "boolean",
+            "title": "在客户端工作区本地运行 CLI",
+            "description": "开启后直接在当前客户端工作区目录运行本地官方 CLI，使用该构建机配置的厂商账号直连或经本机 VPN 访问"
+          },
+          "autotest_device_id": {
+            "type": "string",
+            "title": "自动化测试真机 ID",
+            "description": "可选，指定 Android 真机 ID 自动签发短期租约并挂载 gat 真机 MCP"
           },
           "interactive_mode": {
-            "type": "string"
+            "type": "string",
+            "title": "人工确认模式",
+            "description": "auto（全自动）/ on_decision（按需人工确认）/ always（总是人工确认）"
+          },
+          "human_wait_timeout_seconds": {
+            "type": "integer",
+            "title": "人工等待超时（秒）",
+            "description": "等待人工确认的最长时间（秒），默认 300，最大 300"
+          },
+          "timeout_action": {
+            "type": "string",
+            "title": "等待超时处理策略",
+            "description": "approve_current（超时按当前方案自动通过）/ reject（超时驳回）"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "title": "超时时间（秒）",
+            "description": "可选，单次运行超时时间（秒）"
+          },
+          "fail_on_error": {
+            "type": "boolean",
+            "title": "运行失败时阻断流程",
+            "description": "默认开启；关闭时即使 AI 运行失败也继续后续节点"
           }
         }
       },
@@ -84,16 +230,64 @@
         "type": "object",
         "properties": {
           "run_id": {
-            "type": "integer"
+            "type": "integer",
+            "title": "运行 ID",
+            "description": "创建的 AgentRun ID"
           },
           "session_id": {
-            "type": "integer"
+            "type": "integer",
+            "title": "会话 ID",
+            "description": "关联的 ChatSession ID"
+          },
+          "chat_url": {
+            "type": "string",
+            "title": "对话页面链接",
+            "description": "节点运行期多轮对话页面路由"
+          },
+          "interaction_state": {
+            "type": "string",
+            "title": "交互状态",
+            "description": "running / waiting_human / approved / rejected / completed / failed / cancelled"
+          },
+          "decision_comment": {
+            "type": "string",
+            "title": "决策备注",
+            "description": "人工确认或超时的备注说明"
+          },
+          "decision_source": {
+            "type": "string",
+            "title": "决策来源",
+            "description": "human / timeout / 空字符串"
+          },
+          "turn_count": {
+            "type": "integer",
+            "title": "对话轮数",
+            "description": "本节点累计对话轮次"
+          },
+          "native_session_id": {
+            "type": "string",
+            "title": "原生会话 ID",
+            "description": "CLI 原生会话 ID"
           },
           "status": {
-            "type": "string"
+            "type": "string",
+            "title": "运行状态",
+            "description": "succeeded / failed / cancelled / timeout / rejected"
           },
           "content": {
-            "type": "string"
+            "type": "string",
+            "title": "AI 回复内容",
+            "description": "AI Agent 最终输出的助手正文"
+          },
+          "usage": {
+            "type": "object",
+            "title": "用量统计",
+            "description": "Token 与耗时统计"
+          },
+          "error": {
+            "type": "string",
+            "title": "错误信息",
+            "description": "运行失败时的错误说明"
           }
         }
       }

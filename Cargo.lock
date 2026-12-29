@@ -1870,20 +1870,27 @@ dependencies = [
 
 [[package]]
 name = "tasknexus-plugin-ai"
-version = "3.8.2"
+version = "3.8.4"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures",
+ "hex",
+ "percent-encoding",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
+ "tokio-stream",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
