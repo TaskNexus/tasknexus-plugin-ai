@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "tasknexus-plugin-ai"
-version = "3.8.5"
+version = "3.8.6"
 dependencies = [
  "axum",
  "base64 0.22.1",

@@ -1,7 +1,7 @@
 {
   "id": "ai",
   "name": "TaskNexus AI",
-  "version": "3.8.5",
+  "version": "3.8.6",
   "description": "通过 TaskNexus Agent 调度各平台 CLI Agent（由厂商插件提供），支持构建机账号管理、Agent 池调度、Web 对话、外部 PAT 接口与跨插件服务。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-ai",
@@ -127,7 +127,7 @@
       "code": "ai_agent_run",
       "name": "运行 AI Agent",
       "category": "AI",
-      "version": "3.8.5",
+      "version": "3.8.6",
       "description": "在工作流中调用项目配置的 AI Agent，支持模型选择、客户端工作区本地 CLI 运行与运行期人工多轮对话确认。",
       "icon": "icon-[ri--sparkling-2-line]",
       "inputs_schema": {

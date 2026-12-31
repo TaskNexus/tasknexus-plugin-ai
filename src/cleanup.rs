@@ -196,6 +196,17 @@ pub async fn execute_cleanup(
                     .begin()
                     .await
                     .map_err(|error| PluginError::internal(format!("开启运行清理事务失败：{error}")))?;
+                sqlx::query(
+                    "UPDATE public.chat_pipelinenodesession
+                     SET current_run_id = NULL
+                     WHERE current_run_id = ANY($1)",
+                )
+                .bind(chunk)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| {
+                    PluginError::internal(format!("解除流水线节点会话运行引用失败：{error}"))
+                })?;
                 let _ = sqlx::query("DELETE FROM public.chat_agentrunevent WHERE run_id = ANY($1)")
                     .bind(chunk)
                     .execute(&mut *transaction)
@@ -303,6 +314,115 @@ pub async fn execute_cleanup(
             "不支持的数据清理提供器：{other}。"
         ))),
     }
+}
+
+const FK_POLICY_SQL: &str = r#"
+DO $$
+DECLARE
+    fk_record RECORD;
+BEGIN
+    FOR fk_record IN
+        SELECT
+            ns.nspname AS schema_name,
+            cls.relname AS table_name,
+            c.conname AS constraint_name,
+            att.attname AS column_name,
+            ref_cls.relname AS referenced_table_name,
+            ref_att.attname AS referenced_column_name,
+            c.condeferrable,
+            c.condeferred
+        FROM pg_constraint c
+        JOIN pg_class cls ON cls.oid = c.conrelid
+        JOIN pg_namespace ns ON ns.oid = cls.relnamespace
+        JOIN pg_class ref_cls ON ref_cls.oid = c.confrelid
+        JOIN pg_namespace ref_ns ON ref_ns.oid = ref_cls.relnamespace
+        JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = c.conkey[1]
+        JOIN pg_attribute ref_att ON ref_att.attrelid = c.confrelid AND ref_att.attnum = c.confkey[1]
+        WHERE c.contype = 'f'
+          AND ns.nspname = 'public'
+          AND ref_ns.nspname = 'public'
+          AND c.confdeltype <> 'c'
+          AND array_length(c.conkey, 1) = 1
+          AND array_length(c.confkey, 1) = 1
+          AND (cls.relname, att.attname, ref_cls.relname) IN (
+              ('chat_chatsession', 'user_id', 'users_user'),
+              ('chat_chatmessage', 'session_id', 'chat_chatsession'),
+              ('chat_agentrun', 'session_id', 'chat_chatsession'),
+              ('chat_agentrun', 'user_id', 'users_user'),
+              ('chat_agentrunevent', 'run_id', 'chat_agentrun'),
+              ('chat_pipelinenodesession', 'session_id', 'chat_chatsession')
+          )
+    LOOP
+        EXECUTE format(
+            'ALTER TABLE %I.%I DROP CONSTRAINT %I, ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES public.%I(%I) ON DELETE CASCADE%s',
+            fk_record.schema_name,
+            fk_record.table_name,
+            fk_record.constraint_name,
+            fk_record.constraint_name,
+            fk_record.column_name,
+            fk_record.referenced_table_name,
+            fk_record.referenced_column_name,
+            CASE
+                WHEN fk_record.condeferrable AND fk_record.condeferred THEN ' DEFERRABLE INITIALLY DEFERRED'
+                WHEN fk_record.condeferrable THEN ' DEFERRABLE INITIALLY IMMEDIATE'
+                ELSE ''
+            END
+        );
+    END LOOP;
+
+    FOR fk_record IN
+        SELECT
+            ns.nspname AS schema_name,
+            cls.relname AS table_name,
+            c.conname AS constraint_name,
+            att.attname AS column_name,
+            ref_cls.relname AS referenced_table_name,
+            ref_att.attname AS referenced_column_name,
+            c.condeferrable,
+            c.condeferred
+        FROM pg_constraint c
+        JOIN pg_class cls ON cls.oid = c.conrelid
+        JOIN pg_namespace ns ON ns.oid = cls.relnamespace
+        JOIN pg_class ref_cls ON ref_cls.oid = c.confrelid
+        JOIN pg_namespace ref_ns ON ref_ns.oid = ref_cls.relnamespace
+        JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = c.conkey[1]
+        JOIN pg_attribute ref_att ON ref_att.attrelid = c.confrelid AND ref_att.attnum = c.confkey[1]
+        WHERE c.contype = 'f'
+          AND ns.nspname = 'public'
+          AND ref_ns.nspname = 'public'
+          AND c.confdeltype = 'a'
+          AND array_length(c.conkey, 1) = 1
+          AND array_length(c.confkey, 1) = 1
+          AND NOT att.attnotnull
+          AND (cls.relname, att.attname, ref_cls.relname) IN (
+              ('chat_agentrun', 'user_message_id', 'chat_chatmessage'),
+              ('chat_agentrun', 'assistant_message_id', 'chat_chatmessage'),
+              ('chat_pipelinenodesession', 'current_run_id', 'chat_agentrun'),
+              ('chat_pipelinenodesession', 'decided_by_id', 'users_user')
+          )
+    LOOP
+        EXECUTE format(
+            'ALTER TABLE %I.%I DROP CONSTRAINT %I, ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES public.%I(%I) ON DELETE SET NULL%s',
+            fk_record.schema_name,
+            fk_record.table_name,
+            fk_record.constraint_name,
+            fk_record.constraint_name,
+            fk_record.column_name,
+            fk_record.referenced_table_name,
+            fk_record.referenced_column_name,
+            CASE
+                WHEN fk_record.condeferrable AND fk_record.condeferred THEN ' DEFERRABLE INITIALLY DEFERRED'
+                WHEN fk_record.condeferrable THEN ' DEFERRABLE INITIALLY IMMEDIATE'
+                ELSE ''
+            END
+        );
+    END LOOP;
+END $$;
+"#;
+
+pub async fn ensure_fk_on_delete_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(FK_POLICY_SQL).execute(pool).await?;
+    Ok(())
 }
 
 pub async fn handle_task_deleted(
